@@ -1,0 +1,13 @@
+# Build outputs & binaries
+bin/
+*.exe
+*.pdb
+
+# Runtime configs & local caches
+*_config.json
+layout_cache.json
+baseline_positions.json
+icon_cache/
+lockscreen_synced.jpg
+backup/
+.vscode/

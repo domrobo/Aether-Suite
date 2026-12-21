@@ -1,0 +1,82 @@
+{
+  "contentrating": "Everyone",
+  "description": "Aether Nocturne — Custom WebGL 2.0 Interactive Aurora & Eclipse Wallpaper with real-time stereo audio visualizer, cursor parallax, and Ukrainian architectural clock HUD.",
+  "file": "index.html",
+  "general": {
+    "supportsaudioprocessing": true,
+    "properties": {
+      "schemecolor": {
+        "order": 0,
+        "text": "ui_browse_properties_scheme_color",
+        "type": "color",
+        "value": "0.035 0.05 0.09"
+      },
+      "palette": {
+        "index": 1,
+        "order": 101,
+        "text": "Палітра кольорів (Theme)",
+        "type": "combo",
+        "value": "0",
+        "options": [
+          { "label": "Cyber Aurora (Cyan & Indigo)", "value": "0" },
+          { "label": "Crimson Katana (Scarlet & Obsidian)", "value": "1" },
+          { "label": "Solar Eclipse (Amber & Violet)", "value": "2" },
+          { "label": "Monochrome Zen (Silver & Void)", "value": "3" }
+        ]
+      },
+      "showhud": {
+        "index": 2,
+        "order": 102,
+        "text": "Годинник та дата (HUD)",
+        "type": "bool",
+        "value": true
+      },
+      "showaudio": {
+        "index": 3,
+        "order": 103,
+        "text": "Аудіо-візуалізатор",
+        "type": "bool",
+        "value": true
+      },
+      "audiosens": {
+        "index": 4,
+        "order": 104,
+        "text": "Чутливість звуку",
+        "type": "slider",
+        "min": 0.3,
+        "max": 3.0,
+        "fraction": true,
+        "precision": 2,
+        "step": 0.1,
+        "value": 1.35
+      },
+      "flowspeed": {
+        "index": 5,
+        "order": 105,
+        "text": "Швидкість потоку",
+        "type": "slider",
+        "min": 0.1,
+        "max": 2.5,
+        "fraction": true,
+        "precision": 2,
+        "step": 0.05,
+        "value": 0.85
+      },
+      "particles": {
+        "index": 6,
+        "order": 106,
+        "text": "Кількість частинок",
+        "type": "slider",
+        "min": 0,
+        "max": 180,
+        "fraction": false,
+        "value": 85
+      }
+    }
+  },
+  "preview": "preview.png",
+  "tags": [ "Abstract", "Relaxing", "Music", "Technology" ],
+  "title": "Aether Nocturne [Custom Rice]",
+  "type": "web",
+  "version": 1
+}
