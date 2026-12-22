@@ -1,0 +1,2959 @@
+//! Desktop 2.0 module (`AetherSuite.exe --module desktop2`).
+//! Translucent pull-down desktop curtain with 1:1 Windows Explorer icon sync, local PNG cache,
+//! Grid auto-shift & Free drag modes, custom per-pixel alpha Aether Eclipse context menu,
+//! live Ctrl+Wheel opacity, type-to-find quick search, and smart clean-desktop top-edge sensor.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use windows::core::{Interface, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{ HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IServiceProvider, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, IFolderView, IShellBrowser, IShellWindows,
+    SHGetFileInfoW, SHGetImageList, SHGetNameFromIDList, SHParseDisplayName, ShellWindows, HDROP,
+    SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SID_STopLevelBrowser,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SVSI_POSITIONITEM,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::gdip::{
+    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
+    PointI, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
+};
+use crate::md5::compute_icon_hash;
+use crate::suite_ipc::{
+    is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
+    ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE, ACT_MODULE_QUIT,
+    MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD, MSG_SUITE_QUIT_ALL,
+};
+use crate::win_utils::{
+    acquire_single_instance, cursor_pos, exe_dir, from_wide_nul, get_system_dpi_scale,
+    is_clean_desktop_visible, is_ctrl_down, primary_screen_bounds, primary_working_area,
+    public_desktop_dir, register_window_message, scale, set_dpi_aware, shell_launch_item,
+    shell_select_in_explorer, spawn_dir_watcher, to_wide, toggle_classic_desktop_icons,
+    user_desktop_dir,
+};
+
+const HOTKEY_ID: i32 = 9002;
+const VK_OEM_3: u32 = 0xC0;
+const WA_INACTIVE: usize = 0;
+
+// Timer IDs
+const TIMER_ANIM: usize = 1;
+const TIMER_TYPE_RESET: usize = 2;
+const TIMER_TOAST: usize = 3;
+const TIMER_BOOT_CHECK: usize = 4;
+const TIMER_FSW_DEBOUNCE: usize = 5;
+const TIMER_SENSOR_VIS: usize = 6;
+const TIMER_SENSOR_DWELL: usize = 7;
+
+// Custom App Messages
+const WM_APP_FS_CHANGED: u32 = WM_APP + 10;
+const WM_APP_WINEVENT: u32 = WM_APP + 11;
+const WM_APP_COMMIT_POS: u32 = WM_APP + 12;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "PascalCase", default)]
+struct VeilConfig {
+    single_click_launch: bool,
+    glass_tint_index: i32,
+    backdrop_alpha: i32,
+    top_edge_trigger_enabled: bool,
+    grid_snap_mode: bool,
+}
+
+impl Default for VeilConfig {
+    fn default() -> Self {
+        Self {
+            single_click_launch: false,
+            glass_tint_index: 0,
+            backdrop_alpha: 135,
+            top_edge_trigger_enabled: true,
+            grid_snap_mode: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+struct SavedIconPos {
+    key: String,
+    phys_x: i32,
+    phys_y: i32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+struct CachedLayoutItem {
+    key: String,
+    display_name: String,
+    parsing_path: String,
+    phys_x: i32,
+    phys_y: i32,
+    icon_png_name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "PascalCase")]
+struct CachedLayoutFile {
+    grid_origin_x: i32,
+    grid_origin_y: i32,
+    grid_step_x: i32,
+    grid_step_y: i32,
+    items: Vec<CachedLayoutItem>,
+}
+
+struct SpatialDesktopItem {
+    key: String,
+    display_name: String,
+    parsing_path: String,
+    phys_x: i32,
+    phys_y: i32,
+    icon_png_name: String,
+    icon_bitmap: Option<Bitmap>,
+    hit_rect: RectI,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    OpenItem,
+    OpenItemAdmin,
+    ShowInExplorer,
+    RestoreBaseline,
+    SaveBaseline,
+    ToggleSingleClick,
+    ToggleTopEdge,
+    ToggleStartup,
+    CreateNewFolder,
+    ResyncExplorer,
+    ToggleClassicIcons,
+    OpenLauncher,
+    ExitApp,
+}
+
+#[derive(Clone)]
+struct AetherMenuRow {
+    kind: &'static str, // "header", "seg", "slider", "swatches", "sep", "action", "toggle"
+    text: String,
+    icon_glyph: &'static str,
+    is_accent: bool,
+    is_danger: bool,
+    action: Option<MenuAction>,
+    bounds: RectI,
+}
+
+impl AetherMenuRow {
+    fn simple(kind: &'static str) -> Self {
+        Self {
+            kind,
+            text: String::new(),
+            icon_glyph: "",
+            is_accent: false,
+            is_danger: false,
+            action: None,
+            bounds: RectI::empty(),
+        }
+    }
+}
+
+struct MenuState {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    menu_w: i32,
+    menu_h: i32,
+    shadow_pad: i32,
+    rows: Vec<AetherMenuRow>,
+    hover_row: i32,
+    hover_sub: i32,
+    dragging_slider: bool,
+    tracking_mouse: bool,
+    slider_track_rect: RectI,
+    seg_left_rect: RectI,
+    seg_right_rect: RectI,
+    swatch_rects: [RectI; 3],
+    bmp: Option<Bitmap>,
+}
+
+struct SensorState {
+    hwnd: HWND,
+    bounds: RectI,
+    bmp_idle: Option<Bitmap>,
+    bmp_hover: Option<Bitmap>,
+    tracking_mouse: bool,
+}
+
+#[allow(dead_code)]
+struct AppState {
+    veil_hwnd: HWND,
+    toggle_msg: u32,
+    cfg_path: PathBuf,
+    baseline_path: PathBuf,
+    layout_cache_path: PathBuf,
+    icon_cache_dir: PathBuf,
+
+    cfg: VeilConfig,
+    sensor: SensorState,
+    menu: Option<MenuState>,
+    context_item_idx: Option<usize>,
+
+    grid_origin_x: i32,
+    grid_origin_y: i32,
+    grid_step_x: i32,
+    grid_step_y: i32,
+    grid_cols: i32,
+    grid_rows: i32,
+
+    screen_w: i32,
+    screen_h: i32,
+    dpi: f32,
+
+    is_open: bool,
+    is_animating: bool,
+    anim_opening: bool,
+    menu_open: bool,
+    anim_start: Instant,
+
+    back_buffer: Option<Bitmap>,
+    items: Vec<SpatialDesktopItem>,
+    hover_idx: Option<usize>,
+    selected_idx: Option<usize>,
+
+    drag_idx: Option<usize>,
+    is_dragging: bool,
+    drag_start_mouse: PointI,
+    drag_orig_x: i32,
+    drag_orig_y: i32,
+    drag_cur_x: i32,
+    drag_cur_y: i32,
+
+    type_buffer: String,
+    toast_text: String,
+
+    pending_commits: Vec<(String, i32, i32)>,
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+static VEIL_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static TOGGLE_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            borrow.as_mut().map(f)
+        } else {
+            None
+        }
+    })
+}
+
+// --- Explorer Shell COM Helpers ---
+
+fn with_desktop_folder_view<F: FnOnce(&IFolderView)>(action: F) {
+    unsafe {
+        let Ok(sw): Result<IShellWindows, _> =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let loc = VARIANT::from(0i32);
+        let root = VARIANT::default();
+        let mut hwnd_out: i32 = 0;
+        let Ok(disp) = sw.FindWindowSW(
+            &loc,
+            &root,
+            SWC_DESKTOP,
+            &mut hwnd_out,
+            SWFO_NEEDDISPATCH,
+        ) else {
+            return;
+        };
+        let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+            return;
+        };
+        let Ok(sb): Result<IShellBrowser, _> = sp.QueryService(&SID_STopLevelBrowser) else {
+            return;
+        };
+        let Ok(sv) = sb.QueryActiveShellView() else {
+            return;
+        };
+        if let Ok(fv) = sv.cast::<IFolderView>() {
+            action(&fv);
+        }
+    }
+}
+
+fn sh_get_name(pidl: *const ITEMIDLIST, sigdn: windows::Win32::UI::Shell::SIGDN) -> String {
+    unsafe {
+        let Ok(pwstr): Result<PWSTR, _> = SHGetNameFromIDList(pidl, sigdn) else {
+            return String::new();
+        };
+        if pwstr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, len));
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        s
+    }
+}
+
+fn extract_from_image_list(icon_index: i32) -> Option<Bitmap> {
+    unsafe {
+        let img_list: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        let hicon = img_list.GetIcon(icon_index, ILD_TRANSPARENT.0).ok()?;
+        if hicon.is_invalid() {
+            return None;
+        }
+        let bmp = Bitmap::from_hicon(hicon);
+        crate::gdip::destroy_hicon(hicon);
+        bmp
+    }
+}
+
+fn extract_icon_bitmap_once(pidl: *const ITEMIDLIST, parse_path: &str) -> Option<Bitmap> {
+    unsafe {
+        if !parse_path.is_empty()
+            && parse_path.to_lowercase().ends_with(".url")
+            && std::path::Path::new(parse_path).exists()
+        {
+            if let Ok(text) = std::fs::read_to_string(parse_path) {
+                for line in text.lines() {
+                    if line.len() > 9 && line[..9].eq_ignore_ascii_case("IconFile=") {
+                        let icon_file = line[9..].trim();
+                        if std::path::Path::new(icon_file).exists() {
+                            let mut info = SHFILEINFOW::default();
+                            let w = to_wide(icon_file);
+                            if SHGetFileInfoW(
+                                PCWSTR(w.as_ptr()),
+                                Default::default(),
+                                Some(&mut info),
+                                std::mem::size_of::<SHFILEINFOW>() as u32,
+                                SHGFI_SYSICONINDEX,
+                            ) != 0
+                            {
+                                if let Some(bmp) = extract_from_image_list(info.iIcon) {
+                                    return Some(bmp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut shfi = SHFILEINFOW::default();
+        if SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            Default::default(),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_SYSICONINDEX,
+        ) != 0
+        {
+            if let Some(bmp) = extract_from_image_list(shfi.iIcon) {
+                return Some(bmp);
+            }
+        }
+    }
+    None
+}
+
+fn render_sensor_bar(w: i32, h: i32, line_col: Color, line_w: i32) -> Option<Bitmap> {
+    let bmp = Bitmap::new(w, h)?;
+    let g = Graphics::from_bitmap(&bmp)?;
+    g.clear_transparent_and_setup();
+    let hit = SolidBrush::new(Color::argb(2, 0, 0, 0));
+    g.fill_rect_i(&hit, RectI::new(0, 0, w, h));
+    let bar = SolidBrush::new(line_col);
+    g.fill_rect_i(&bar, RectI::new((w - line_w) / 2, 0, line_w, 3));
+    Some(bmp)
+}
+
+impl AppState {
+    fn s(&self, v: f32) -> i32 {
+        scale(v, self.dpi)
+    }
+
+    fn load_config(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.cfg_path) {
+            if let Ok(mut c) = serde_json::from_str::<VeilConfig>(&raw) {
+                if c.backdrop_alpha <= 0 {
+                    c.backdrop_alpha = 135;
+                }
+                c.backdrop_alpha = c.backdrop_alpha.clamp(2, 245);
+                self.cfg = c;
+                return;
+            }
+        }
+        self.cfg = VeilConfig::default();
+    }
+
+    fn save_config(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.cfg) {
+            let _ = std::fs::write(&self.cfg_path, json);
+        }
+    }
+
+    fn recalc_grid_bounds(&mut self) {
+        self.grid_cols = ((self.screen_w - self.grid_origin_x + (self.grid_step_x / 2))
+            / self.grid_step_x.max(1))
+        .max(1);
+        self.grid_rows =
+            ((self.screen_h - self.grid_origin_y + 40) / self.grid_step_y.max(1)).max(1);
+    }
+
+    fn compute_hit_rect(&self, phys_x: i32, phys_y: i32) -> RectI {
+        let tile_w = self.s(76.0);
+        let tile_h = self.s(84.0);
+        let cx = phys_x.clamp(0, (self.screen_w - tile_w - 4).max(0));
+        let cy = phys_y.clamp(0, (self.screen_h - tile_h - 4).max(0));
+        RectI::new(cx, cy, tile_w, tile_h)
+    }
+
+    fn update_all_hit_rects(&mut self) {
+        for i in 0..self.items.len() {
+            let hr = self.compute_hit_rect(self.items[i].phys_x, self.items[i].phys_y);
+            self.items[i].hit_rect = hr;
+        }
+    }
+
+    fn try_load_from_local_disk_cache(&mut self) -> bool {
+        let Ok(raw) = std::fs::read_to_string(&self.layout_cache_path) else {
+            return false;
+        };
+        let Ok(cache) = serde_json::from_str::<CachedLayoutFile>(&raw) else {
+            return false;
+        };
+        if cache.items.is_empty() {
+            return false;
+        }
+        if cache.grid_step_x >= 80 {
+            self.grid_step_x = cache.grid_step_x;
+        }
+        if cache.grid_step_y >= 80 {
+            self.grid_step_y = cache.grid_step_y;
+        }
+        self.grid_origin_x = cache.grid_origin_x;
+        self.grid_origin_y = cache.grid_origin_y;
+        self.recalc_grid_bounds();
+
+        self.items.clear();
+        for ci in cache.items {
+            let bmp = if !ci.icon_png_name.is_empty() {
+                let p = self.icon_cache_dir.join(&ci.icon_png_name);
+                if p.exists() {
+                    Bitmap::from_file(&p)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let hit_rect = self.compute_hit_rect(ci.phys_x, ci.phys_y);
+            self.items.push(SpatialDesktopItem {
+                key: ci.key,
+                display_name: ci.display_name,
+                parsing_path: ci.parsing_path,
+                phys_x: ci.phys_x,
+                phys_y: ci.phys_y,
+                icon_png_name: ci.icon_png_name,
+                icon_bitmap: bmp,
+                hit_rect,
+            });
+        }
+        !self.items.is_empty()
+    }
+
+    fn save_local_disk_cache(&self) {
+        let cache = CachedLayoutFile {
+            grid_origin_x: self.grid_origin_x,
+            grid_origin_y: self.grid_origin_y,
+            grid_step_x: self.grid_step_x,
+            grid_step_y: self.grid_step_y,
+            items: self
+                .items
+                .iter()
+                .map(|it| CachedLayoutItem {
+                    key: it.key.clone(),
+                    display_name: it.display_name.clone(),
+                    parsing_path: it.parsing_path.clone(),
+                    phys_x: it.phys_x,
+                    phys_y: it.phys_y,
+                    icon_png_name: it.icon_png_name.clone(),
+                })
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_string(&cache) {
+            let _ = std::fs::write(&self.layout_cache_path, json);
+        }
+    }
+
+    fn sync_with_explorer_and_save_cache(&mut self) {
+        let mut prev_icons: HashMap<String, Bitmap> = HashMap::new();
+        for mut old in self.items.drain(..) {
+            if let Some(bmp) = old.icon_bitmap.take() {
+                prev_icons.entry(old.key.to_lowercase()).or_insert(bmp);
+            }
+        }
+        self.hover_idx = None;
+        self.selected_idx = None;
+        self.drag_idx = None;
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let icon_cache_dir = self.icon_cache_dir.clone();
+        let mut new_items: Vec<SpatialDesktopItem> = Vec::new();
+        let mut step_x = self.grid_step_x;
+        let mut step_y = self.grid_step_y;
+
+        with_desktop_folder_view(|fv| unsafe {
+            let mut sp = POINT::default();
+            if fv.GetSpacing(&mut sp).is_ok() && sp.x >= 80 && sp.y >= 80 {
+                step_x = sp.x;
+                step_y = sp.y;
+            }
+            let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else {
+                return;
+            };
+            if count <= 0 {
+                return;
+            }
+
+            for i in 0..count {
+                let Ok(pidl) = fv.Item(i) else {
+                    continue;
+                };
+                if pidl.is_null() {
+                    continue;
+                }
+                let pt = fv.GetItemPosition(pidl).unwrap_or_default();
+                if pt.x >= 0 && pt.x < min_x {
+                    min_x = pt.x;
+                }
+                if pt.y >= 0 && pt.y < min_y {
+                    min_y = pt.y;
+                }
+
+                let mut disp_name = sh_get_name(pidl, SIGDN_NORMALDISPLAY);
+                let parse_path = sh_get_name(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+                if disp_name.is_empty() {
+                    disp_name = std::path::Path::new(&parse_path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+
+                let key = if !parse_path.is_empty() {
+                    parse_path.clone()
+                } else {
+                    format!("virtual:{}", disp_name)
+                };
+                let key_lower = key.to_lowercase();
+                let png_name = compute_icon_hash(&key);
+                let png_path = icon_cache_dir.join(&png_name);
+
+                let mut icon_bmp = prev_icons.remove(&key_lower);
+                if icon_bmp.is_none() && png_path.exists() {
+                    icon_bmp = Bitmap::from_file(&png_path);
+                }
+                if icon_bmp.is_none() {
+                    icon_bmp = extract_icon_bitmap_once(pidl, &parse_path);
+                    if let Some(ref b) = icon_bmp {
+                        let _ = b.save_png(&png_path);
+                    }
+                }
+
+                new_items.push(SpatialDesktopItem {
+                    key,
+                    display_name: disp_name,
+                    parsing_path: parse_path,
+                    phys_x: pt.x,
+                    phys_y: pt.y,
+                    icon_png_name: png_name,
+                    icon_bitmap: icon_bmp,
+                    hit_rect: RectI::empty(),
+                });
+
+                CoTaskMemFree(Some(pidl as *const c_void));
+            }
+        });
+
+        self.grid_step_x = step_x;
+        self.grid_step_y = step_y;
+        self.items = new_items;
+        if min_x < 300 {
+            self.grid_origin_x = min_x;
+        }
+        if min_y < 300 {
+            self.grid_origin_y = min_y;
+        }
+        self.recalc_grid_bounds();
+        self.update_all_hit_rects();
+        self.save_local_disk_cache();
+    }
+
+    fn check_if_desktop_count_changed_quietly(&mut self) {
+        let mut explorer_count: i32 = -1;
+        with_desktop_folder_view(|fv| unsafe {
+            if let Ok(c) = fv.ItemCount(SVGIO_ALLVIEW) {
+                explorer_count = c;
+            }
+        });
+        if explorer_count >= 0 && (explorer_count as usize) != self.items.len() {
+            self.sync_with_explorer_and_save_cache();
+            self.append_new_items_to_baseline();
+        }
+    }
+
+    fn save_current_as_baseline(&self) {
+        let snap: Vec<SavedIconPos> = self
+            .items
+            .iter()
+            .map(|it| SavedIconPos {
+                key: it.key.clone(),
+                phys_x: it.phys_x,
+                phys_y: it.phys_y,
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_string(&snap) {
+            let _ = std::fs::write(&self.baseline_path, json);
+        }
+    }
+
+    fn append_new_items_to_baseline(&self) {
+        if !self.baseline_path.exists() {
+            self.save_current_as_baseline();
+            return;
+        }
+        let mut snap: Vec<SavedIconPos> = std::fs::read_to_string(&self.baseline_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut seen: HashSet<String> = snap.iter().map(|p| p.key.to_lowercase()).collect();
+        let mut added = false;
+        for it in &self.items {
+            if !it.key.is_empty() && seen.insert(it.key.to_lowercase()) {
+                snap.push(SavedIconPos {
+                    key: it.key.clone(),
+                    phys_x: it.phys_x,
+                    phys_y: it.phys_y,
+                });
+                added = true;
+            }
+        }
+        if added {
+            if let Ok(json) = serde_json::to_string(&snap) {
+                let _ = std::fs::write(&self.baseline_path, json);
+            }
+        }
+    }
+
+    fn restore_baseline_positions(&mut self) {
+        let Ok(raw) = std::fs::read_to_string(&self.baseline_path) else {
+            return;
+        };
+        let Ok(snap) = serde_json::from_str::<Vec<SavedIconPos>>(&raw) else {
+            return;
+        };
+        let mut map: HashMap<String, (i32, i32)> = HashMap::new();
+        for p in snap {
+            if !p.key.is_empty() {
+                map.entry(p.key.to_lowercase())
+                    .or_insert((p.phys_x, p.phys_y));
+            }
+        }
+        let mut changed = Vec::new();
+        for i in 0..self.items.len() {
+            if let Some(&(sx, sy)) = map.get(&self.items[i].key.to_lowercase()) {
+                if self.items[i].phys_x != sx || self.items[i].phys_y != sy {
+                    self.items[i].phys_x = sx;
+                    self.items[i].phys_y = sy;
+                    self.items[i].hit_rect = self.compute_hit_rect(sx, sy);
+                    changed.push((self.items[i].parsing_path.clone(), sx, sy));
+                }
+            }
+        }
+        if self.is_open {
+            self.redraw_layered_surface(0);
+        }
+        self.save_local_disk_cache();
+        if !changed.is_empty() {
+            self.queue_commit_positions(changed);
+        }
+    }
+
+    fn queue_commit_positions(&mut self, changed: Vec<(String, i32, i32)>) {
+        self.pending_commits.extend(changed);
+        unsafe {
+            let _ = PostMessageW(self.veil_hwnd, WM_APP_COMMIT_POS, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn flush_pending_commits(&mut self) {
+        if self.pending_commits.is_empty() {
+            return;
+        }
+        let batch: Vec<(String, i32, i32)> = self.pending_commits.drain(..).collect();
+        with_desktop_folder_view(|fv| unsafe {
+            let mut pidls: Vec<*const ITEMIDLIST> = Vec::new();
+            let mut pts: Vec<POINT> = Vec::new();
+            for (path, px, py) in &batch {
+                if path.is_empty() {
+                    continue;
+                }
+                let pw = to_wide(path);
+                let mut pidl: *mut ITEMIDLIST = null_mut();
+                if SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                    && !pidl.is_null()
+                {
+                    pidls.push(pidl as *const ITEMIDLIST);
+                    pts.push(POINT { x: *px, y: *py });
+                }
+            }
+            if !pidls.is_empty() {
+                let _ = fv.SelectAndPositionItems(
+                    pidls.len() as u32,
+                    pidls.as_ptr(),
+                    Some(pts.as_ptr()),
+                    SVSI_POSITIONITEM.0 as u32,
+                );
+            }
+            for p in pidls {
+                CoTaskMemFree(Some(p as *const c_void));
+            }
+        });
+    }
+
+    // --- Grid Math & Auto-Shift ---
+
+    fn phys_to_grid_col(&self, x: i32) -> i32 {
+        let c = (((x - self.grid_origin_x) as f64) / (self.grid_step_x.max(1) as f64)).round() as i32;
+        c.clamp(0, (self.grid_cols - 1).max(0))
+    }
+
+    fn phys_to_grid_row(&self, y: i32) -> i32 {
+        let r = (((y - self.grid_origin_y) as f64) / (self.grid_step_y.max(1) as f64)).round() as i32;
+        r.clamp(0, (self.grid_rows - 1).max(0))
+    }
+
+    fn grid_col_to_phys_x(&self, c: i32) -> i32 {
+        self.grid_origin_x + c * self.grid_step_x
+    }
+
+    fn grid_row_to_phys_y(&self, r: i32) -> i32 {
+        self.grid_origin_y + r * self.grid_step_y
+    }
+
+    fn find_nearest_free_slot(cells: &[Option<usize>], start: usize) -> Option<usize> {
+        let len = cells.len();
+        for d in 1..len {
+            if start + d < len && cells[start + d].is_none() {
+                return Some(start + d);
+            }
+            if start >= d && cells[start - d].is_none() {
+                return Some(start - d);
+            }
+        }
+        None
+    }
+
+    fn place_on_grid_with_auto_shift(&mut self, moved_idx: usize, drop_x: i32, drop_y: i32) {
+        let orig_col = self.phys_to_grid_col(self.items[moved_idx].phys_x);
+        let orig_row = self.phys_to_grid_row(self.items[moved_idx].phys_y);
+        let target_col = self.phys_to_grid_col(drop_x);
+        let target_row = self.phys_to_grid_row(drop_y);
+
+        let rows = self.grid_rows.max(1) as usize;
+        let total = (self.grid_cols.max(1) as usize) * rows;
+        let mut cells: Vec<Option<usize>> = vec![None; total];
+
+        for i in 0..self.items.len() {
+            if i == moved_idx {
+                continue;
+            }
+            let idx = (self.phys_to_grid_col(self.items[i].phys_x) as usize) * rows
+                + (self.phys_to_grid_row(self.items[i].phys_y) as usize);
+            if idx < total {
+                if cells[idx].is_none() {
+                    cells[idx] = Some(i);
+                } else if let Some(free) = Self::find_nearest_free_slot(&cells, idx) {
+                    cells[free] = Some(i);
+                }
+            }
+        }
+
+        let target_idx = ((target_col as usize) * rows + (target_row as usize)).min(total - 1);
+        let orig_idx = ((orig_col as usize) * rows + (orig_row as usize)).min(total - 1);
+
+        if cells[target_idx].is_none() {
+            cells[target_idx] = Some(moved_idx);
+        } else if target_col == orig_col && cells[orig_idx].is_none() && orig_row != target_row {
+            let tc = target_col as usize;
+            let tr = target_row as usize;
+            let orow = orig_row as usize;
+            if tr < orow {
+                let mut gap_r = orow;
+                for r in (tr + 1)..=orow {
+                    if cells[tc * rows + r].is_none() {
+                        gap_r = r;
+                        break;
+                    }
+                }
+                for r in ((tr + 1)..=gap_r).rev() {
+                    cells[tc * rows + r] = cells[tc * rows + (r - 1)];
+                }
+            } else {
+                let mut gap_r = orow;
+                for r in (orow..tr).rev() {
+                    if cells[tc * rows + r].is_none() {
+                        gap_r = r;
+                        break;
+                    }
+                }
+                for r in gap_r..tr {
+                    cells[tc * rows + r] = cells[tc * rows + (r + 1)];
+                }
+            }
+            cells[target_idx] = Some(moved_idx);
+        } else if let Some(free_fwd) = ((target_idx + 1)..total).find(|&idx| cells[idx].is_none()) {
+            for idx in ((target_idx + 1)..=free_fwd).rev() {
+                cells[idx] = cells[idx - 1];
+            }
+            cells[target_idx] = Some(moved_idx);
+        } else if let Some(free_bwd) = (0..target_idx).rev().find(|&idx| cells[idx].is_none()) {
+            for idx in free_bwd..target_idx {
+                cells[idx] = cells[idx + 1];
+            }
+            cells[target_idx] = Some(moved_idx);
+        }
+
+        let mut changed = Vec::new();
+        for (idx, slot) in cells.iter().enumerate() {
+            let Some(item_idx) = *slot else {
+                continue;
+            };
+            let nx = self.grid_col_to_phys_x((idx / rows) as i32);
+            let ny = self.grid_row_to_phys_y((idx % rows) as i32);
+            if item_idx == moved_idx
+                || self.items[item_idx].phys_x != nx
+                || self.items[item_idx].phys_y != ny
+            {
+                self.items[item_idx].phys_x = nx;
+                self.items[item_idx].phys_y = ny;
+                self.items[item_idx].hit_rect = self.compute_hit_rect(nx, ny);
+                changed.push((self.items[item_idx].parsing_path.clone(), nx, ny));
+            }
+        }
+
+        self.redraw_layered_surface(0);
+        self.save_local_disk_cache();
+        if !changed.is_empty() {
+            self.queue_commit_positions(changed);
+        }
+    }
+
+    fn align_all_to_grid_now(&mut self) {
+        let rows = self.grid_rows.max(1) as usize;
+        let total = (self.grid_cols.max(1) as usize) * rows;
+        let mut cells: Vec<Option<usize>> = vec![None; total];
+        let mut changed = Vec::new();
+
+        for i in 0..self.items.len() {
+            let mut idx = ((self.phys_to_grid_col(self.items[i].phys_x) as usize) * rows
+                + (self.phys_to_grid_row(self.items[i].phys_y) as usize))
+                .min(total - 1);
+            if cells[idx].is_some() {
+                let Some(free) = Self::find_nearest_free_slot(&cells, idx) else {
+                    continue;
+                };
+                idx = free;
+            }
+            cells[idx] = Some(i);
+            let nx = self.grid_col_to_phys_x((idx / rows) as i32);
+            let ny = self.grid_row_to_phys_y((idx % rows) as i32);
+            if self.items[i].phys_x != nx || self.items[i].phys_y != ny {
+                self.items[i].phys_x = nx;
+                self.items[i].phys_y = ny;
+                self.items[i].hit_rect = self.compute_hit_rect(nx, ny);
+                changed.push((self.items[i].parsing_path.clone(), nx, ny));
+            }
+        }
+
+        if self.is_open {
+            self.redraw_layered_surface(0);
+        }
+        self.save_local_disk_cache();
+        if !changed.is_empty() {
+            self.queue_commit_positions(changed);
+        }
+    }
+
+    // --- Top Sensor Visibility ---
+
+    fn update_sensor_visibility_now(&self) {
+        if self.sensor.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.cfg.top_edge_trigger_enabled {
+                let _ = ShowWindow(self.sensor.hwnd, SW_HIDE);
+                return;
+            }
+            let clean = is_clean_desktop_visible(
+                self.veil_hwnd,
+                self.sensor.hwnd,
+                self.screen_w,
+                self.screen_h,
+            );
+            let _ = ShowWindow(
+                self.sensor.hwnd,
+                if clean { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+    }
+
+    // --- Veil Rendering ---
+
+    fn redraw_layered_surface(&mut self, current_top_y: i32) {
+        if self.veil_hwnd.0.is_null() {
+            return;
+        }
+        let need_new = match &self.back_buffer {
+            Some(b) => b.width() != self.screen_w || b.height() != self.screen_h,
+            None => true,
+        };
+        if need_new {
+            self.back_buffer = Bitmap::new(self.screen_w, self.screen_h);
+        }
+        let Some(ref bmp) = self.back_buffer else {
+            return;
+        };
+        let Some(g) = Graphics::from_bitmap(bmp) else {
+            return;
+        };
+        g.clear_transparent_and_setup();
+
+        // 1. Translucent smoked-glass gradient backdrop
+        let a_top = self.cfg.backdrop_alpha.clamp(2, 245) as u8;
+        let a_bot = (((a_top as f64) * 1.14).round() as i32).clamp(2, 252) as u8;
+        let (c_top, c_bot) = match self.cfg.glass_tint_index {
+            2 => (
+                Color::argb(a_top, 22, 13, 26),
+                Color::argb(a_bot, 11, 8, 17),
+            ),
+            3 => (Color::argb(a_top, 6, 17, 32), Color::argb(a_bot, 5, 10, 21)),
+            _ => (Color::argb(a_top, 7, 9, 17), Color::argb(a_bot, 5, 7, 14)),
+        };
+        let bg = LinearGradientBrush::new_i(
+            PointI::new(0, 0),
+            PointI::new(0, self.screen_h),
+            c_top,
+            c_bot,
+        );
+        g.fill_rect_i(&bg, RectI::new(0, 0, self.screen_w, self.screen_h));
+
+        // 2. Grid ghost preview when dragging in Grid Mode
+        if self.is_dragging && self.drag_idx.is_some() && self.cfg.grid_snap_mode {
+            let gc = self.phys_to_grid_col(self.drag_cur_x);
+            let gr = self.phys_to_grid_row(self.drag_cur_y);
+            let gx = self
+                .grid_col_to_phys_x(gc)
+                .min(self.screen_w - self.s(78.0));
+            let gy = self
+                .grid_row_to_phys_y(gr)
+                .min(self.screen_h - self.s(84.0));
+            let ghost_rect = RectI::new(gx, gy, self.s(72.0), self.s(78.0));
+            if let Some(gp) = GraphicsPath::round_rect(ghost_rect, self.s(8.0)) {
+                let gb = SolidBrush::new(Color::argb(22, 255, 255, 255));
+                let gpen = Pen::new(Color::argb(55, 255, 255, 255), 1.5);
+                g.fill_path(&gb, &gp);
+                g.draw_path(&gpen, &gp);
+            }
+        }
+
+        // 3. Draw all Desktop Icons & Clean Unboxed White Labels
+        let icon_px = self.s(44.0);
+        let font = Font::new("Segoe UI", 8.75);
+        let sf = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_NEAR, false, true);
+        let white_brush = SolidBrush::new(Color::WHITE);
+        let shadow_brush = SolidBrush::new(Color::argb(220, 0, 0, 0));
+        let dim_white = SolidBrush::new(Color::argb(48, 255, 255, 255));
+        let hover_brush = SolidBrush::new(Color::argb(24, 255, 255, 255));
+        let match_brush = SolidBrush::new(Color::argb(46, 255, 255, 255));
+
+        let filtering = !self.type_buffer.is_empty();
+        let query_lower = self.type_buffer.to_lowercase();
+
+        for (idx, it) in self.items.iter().enumerate() {
+            if self.is_dragging && self.drag_idx == Some(idx) {
+                continue;
+            }
+            let dim = filtering && !it.display_name.to_lowercase().contains(&query_lower);
+            let is_sel = filtering && self.selected_idx == Some(idx);
+            let is_hov = !self.is_dragging && self.hover_idx == Some(idx);
+
+            Self::draw_single_item(
+                &g,
+                self.dpi,
+                it,
+                it.hit_rect,
+                icon_px,
+                &font,
+                &sf,
+                &white_brush,
+                &shadow_brush,
+                &dim_white,
+                &hover_brush,
+                &match_brush,
+                dim,
+                is_sel,
+                is_hov,
+            );
+        }
+
+        if self.is_dragging {
+            if let Some(d_idx) = self.drag_idx {
+                if let Some(it) = self.items.get(d_idx) {
+                    let drag_rect = RectI::new(
+                        self.drag_cur_x,
+                        self.drag_cur_y,
+                        it.hit_rect.width,
+                        it.hit_rect.height,
+                    );
+                    Self::draw_single_item(
+                        &g,
+                        self.dpi,
+                        it,
+                        drag_rect,
+                        icon_px,
+                        &font,
+                        &sf,
+                        &white_brush,
+                        &shadow_brush,
+                        &dim_white,
+                        &hover_brush,
+                        &match_brush,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 4. Type-to-find or HUD toast pill at top-center
+        let hud_badge = if filtering {
+            self.type_buffer.as_str()
+        } else {
+            self.toast_text.as_str()
+        };
+        if !hud_badge.is_empty() {
+            let (tw, th) = g.measure_string(hud_badge, &font, 1600.0, &sf);
+            let pw = (tw as i32) + self.s(32.0);
+            let ph = (th as i32) + self.s(12.0);
+            let pill_r = RectI::new((self.screen_w - pw) / 2, self.s(20.0), pw, ph);
+            if let Some(pp) = GraphicsPath::round_rect(pill_r, ph / 2) {
+                let pb = SolidBrush::new(Color::argb(228, 14, 11, 24));
+                let ppen = Pen::new(Color::argb(145, 245, 169, 66), 1.5);
+                g.fill_path(&pb, &pp);
+                g.draw_path(&ppen, &pp);
+            }
+            g.draw_string(
+                hud_badge,
+                &font,
+                &white_brush,
+                RectF::new(
+                    pill_r.x as f32,
+                    (pill_r.y + self.s(5.0)) as f32,
+                    pill_r.width as f32,
+                    pill_r.height as f32,
+                ),
+                &sf,
+            );
+        }
+
+        set_layered_bitmap(self.veil_hwnd, bmp, 0, current_top_y);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_single_item(
+        g: &Graphics,
+        dpi: f32,
+        it: &SpatialDesktopItem,
+        rect: RectI,
+        icon_px: i32,
+        font: &Font,
+        sf: &StringFormat,
+        white_brush: &SolidBrush,
+        shadow_brush: &SolidBrush,
+        dim_white: &SolidBrush,
+        hover_brush: &SolidBrush,
+        match_brush: &SolidBrush,
+        dim: bool,
+        is_selected: bool,
+        is_hovered: bool,
+    ) {
+        if is_selected {
+            if let Some(gp) = GraphicsPath::round_rect(rect, scale(7.0, dpi)) {
+                g.fill_path(match_brush, &gp);
+            }
+        } else if is_hovered {
+            if let Some(gp) = GraphicsPath::round_rect(rect, scale(7.0, dpi)) {
+                g.fill_path(hover_brush, &gp);
+            }
+        }
+
+        let icon_x = rect.x + (rect.width - icon_px) / 2;
+        let icon_y = rect.y + scale(4.0, dpi);
+        let dst = RectI::new(icon_x, icon_y, icon_px, icon_px);
+
+        if let Some(ref bmp) = it.icon_bitmap {
+            if dim {
+                g.draw_image_with_alpha(bmp, dst, 0.2);
+            } else {
+                g.draw_image_rect(bmp, dst);
+            }
+        }
+
+        let text_top = icon_y + icon_px + scale(4.0, dpi);
+        let extra_w = scale(6.0, dpi);
+        let text_rect = RectF::new(
+            (rect.x - extra_w) as f32,
+            text_top as f32,
+            (rect.width + extra_w * 2) as f32,
+            scale(36.0, dpi) as f32,
+        );
+        let shadow_rect = RectF::new(
+            text_rect.x + 1.5,
+            text_rect.y + 1.5,
+            text_rect.width,
+            text_rect.height,
+        );
+
+        if !dim {
+            g.draw_string(&it.display_name, font, shadow_brush, shadow_rect, sf);
+        }
+        g.draw_string(
+            &it.display_name,
+            font,
+            if dim { dim_white } else { white_brush },
+            text_rect,
+            sf,
+        );
+    }
+
+    // --- Slide-Down / Slide-Up ---
+
+    fn toggle_veil(&mut self) {
+        if self.is_open {
+            self.slide_up();
+        } else {
+            self.slide_down();
+        }
+    }
+
+    fn slide_down(&mut self) {
+        if self.is_open && !self.is_animating {
+            return;
+        }
+        let wa = primary_working_area();
+        self.screen_w = wa.width;
+        self.screen_h = wa.height;
+
+        self.type_buffer.clear();
+        self.toast_text.clear();
+        self.selected_idx = None;
+        self.hover_idx = None;
+
+        self.redraw_layered_surface(-self.screen_h);
+        unsafe {
+            let _ = SetWindowPos(
+                self.veil_hwnd,
+                HWND_TOPMOST,
+                0,
+                -self.screen_h,
+                self.screen_w,
+                self.screen_h,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.veil_hwnd);
+            let _ = SetFocus(self.veil_hwnd);
+            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 7, None);
+        }
+
+        self.is_open = true;
+        self.anim_opening = true;
+        self.anim_start = Instant::now();
+        self.is_animating = true;
+    }
+
+    fn slide_up(&mut self) {
+        if !self.is_open {
+            return;
+        }
+        self.is_open = false;
+        self.anim_opening = false;
+        self.is_dragging = false;
+        self.drag_idx = None;
+        self.type_buffer.clear();
+        self.toast_text.clear();
+        self.selected_idx = None;
+        self.close_context_menu();
+
+        self.anim_start = Instant::now();
+        self.is_animating = true;
+        unsafe {
+            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 7, None);
+        }
+    }
+
+    fn on_anim_tick(&mut self) {
+        let dur = if self.anim_opening { 155.0 } else { 125.0 };
+        let t = ((self.anim_start.elapsed().as_secs_f64() * 1000.0) / dur).min(1.0);
+
+        let target_y = if self.anim_opening {
+            let inv = 1.0 - t;
+            let eased = 1.0 - (inv * inv * inv * inv);
+            ((-self.screen_h as f64) * (1.0 - eased)).round() as i32
+        } else {
+            let eased = t * t * t;
+            (((-self.screen_h - 20) as f64) * eased).round() as i32
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.veil_hwnd,
+                HWND::default(),
+                0,
+                target_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        if t >= 1.0 {
+            unsafe {
+                let _ = KillTimer(self.veil_hwnd, TIMER_ANIM);
+            }
+            self.is_animating = false;
+            if !self.anim_opening {
+                unsafe {
+                    let _ = ShowWindow(self.veil_hwnd, SW_HIDE);
+                }
+                self.back_buffer = None;
+                self.update_sensor_visibility_now();
+            }
+        }
+    }
+
+    fn hit_test(&self, pt: PointI) -> Option<usize> {
+        for i in (0..self.items.len()).rev() {
+            if self.items[i].hit_rect.contains_pt(pt) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn update_quick_search_match(&mut self) {
+        self.selected_idx = None;
+        if self.type_buffer.is_empty() {
+            return;
+        }
+        let q = self.type_buffer.to_lowercase();
+        for (i, it) in self.items.iter().enumerate() {
+            if it.display_name.to_lowercase().contains(&q) {
+                self.selected_idx = Some(i);
+                break;
+            }
+        }
+    }
+
+    fn launch_item_async(&mut self, idx: usize, as_admin: bool) {
+        let Some(it) = self.items.get(idx) else {
+            return;
+        };
+        let path = it.parsing_path.clone();
+        if path.is_empty() {
+            return;
+        }
+        self.slide_up();
+        std::thread::spawn(move || {
+            shell_launch_item(&path, as_admin);
+        });
+    }
+
+    // --- Custom Per-Pixel Alpha Context Menu ---
+
+    fn close_context_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            self.menu_open = false;
+            if !m.hwnd.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(m.hwnd);
+                }
+            }
+        }
+    }
+
+    fn show_custom_context_menu(&mut self, hit: Option<usize>, screen_pt: PointI) {
+        self.close_context_menu();
+        let mut rows: Vec<AetherMenuRow> = Vec::new();
+
+        if let Some(idx) = hit {
+            self.context_item_idx = Some(idx);
+            let disp = self.items[idx].display_name.clone();
+            let ppath = self.items[idx].parsing_path.clone();
+
+            rows.push(AetherMenuRow {
+                kind: "header",
+                text: disp,
+                ..AetherMenuRow::simple("header")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "▶",
+                text: "Відкрити".to_string(),
+                is_accent: true,
+                action: Some(MenuAction::OpenItem),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "✦",
+                text: "Запустити від адміністратора".to_string(),
+                action: Some(MenuAction::OpenItemAdmin),
+                ..AetherMenuRow::simple("action")
+            });
+            if !ppath.is_empty() && !ppath.starts_with("::") {
+                rows.push(AetherMenuRow::simple("sep"));
+                rows.push(AetherMenuRow {
+                    kind: "action",
+                    icon_glyph: "❐",
+                    text: "Показати в Провіднику".to_string(),
+                    action: Some(MenuAction::ShowInExplorer),
+                    ..AetherMenuRow::simple("action")
+                });
+            }
+        } else {
+            self.context_item_idx = None;
+            rows.push(AetherMenuRow::simple("seg"));
+            rows.push(AetherMenuRow::simple("slider"));
+            rows.push(AetherMenuRow::simple("swatches"));
+            rows.push(AetherMenuRow::simple("sep"));
+
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "↩",
+                text: "Повернути іконки на початкові місця".to_string(),
+                is_accent: true,
+                action: Some(MenuAction::RestoreBaseline),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "◈",
+                text: "Запам'ятати поточну розкладку".to_string(),
+                action: Some(MenuAction::SaveBaseline),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow::simple("sep"));
+
+            rows.push(AetherMenuRow {
+                kind: "toggle",
+                icon_glyph: "◉",
+                text: "Відкривати одним кліком".to_string(),
+                action: Some(MenuAction::ToggleSingleClick),
+                ..AetherMenuRow::simple("toggle")
+            });
+            rows.push(AetherMenuRow {
+                kind: "toggle",
+                icon_glyph: "▔",
+                text: "Верхня плашка на столі".to_string(),
+                action: Some(MenuAction::ToggleTopEdge),
+                ..AetherMenuRow::simple("toggle")
+            });
+            rows.push(AetherMenuRow {
+                kind: "toggle",
+                icon_glyph: "⚡",
+                text: "Автозапуск із Windows".to_string(),
+                action: Some(MenuAction::ToggleStartup),
+                ..AetherMenuRow::simple("toggle")
+            });
+            rows.push(AetherMenuRow::simple("sep"));
+
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "+",
+                text: "Створити папку на столі".to_string(),
+                action: Some(MenuAction::CreateNewFolder),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "↻",
+                text: "Оновити іконки з Windows".to_string(),
+                action: Some(MenuAction::ResyncExplorer),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "⊞",
+                text: "Показати/сховати іконки Windows".to_string(),
+                action: Some(MenuAction::ToggleClassicIcons),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow::simple("sep"));
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "⚙",
+                text: "Лаунчер і налаштування Suite".to_string(),
+                is_accent: true,
+                action: Some(MenuAction::OpenLauncher),
+                ..AetherMenuRow::simple("action")
+            });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: "✕",
+                text: "Вийти з Desktop 2.0".to_string(),
+                is_danger: true,
+                action: Some(MenuAction::ExitApp),
+                ..AetherMenuRow::simple("action")
+            });
+        }
+
+        let shadow_pad = self.s(12.0);
+        let menu_w = self.s(286.0);
+        let pad_x = self.s(10.0);
+        let mut y = shadow_pad + self.s(10.0);
+        let inner_w = menu_w - pad_x * 2;
+
+        for r in &mut rows {
+            let h = match r.kind {
+                "header" => self.s(26.0),
+                "seg" => self.s(38.0),
+                "slider" => self.s(54.0),
+                "swatches" => self.s(36.0),
+                "sep" => self.s(11.0),
+                _ => self.s(34.0),
+            };
+            r.bounds = RectI::new(shadow_pad + pad_x, y, inner_w, h);
+            y += h;
+        }
+        let menu_h = (y - shadow_pad) + self.s(10.0);
+        let total_w = menu_w + shadow_pad * 2;
+        let total_h = menu_h + shadow_pad * 2;
+
+        let wa = primary_working_area();
+        let mut x = screen_pt.x - shadow_pad;
+        let mut py = screen_pt.y - shadow_pad;
+        if x + menu_w + shadow_pad > wa.right() - self.s(8.0) {
+            x = screen_pt.x - menu_w - shadow_pad;
+        }
+        if py + menu_h + shadow_pad > wa.bottom() - self.s(8.0) {
+            py = screen_pt.y - menu_h - shadow_pad;
+        }
+        if x < wa.left() - shadow_pad + self.s(8.0) {
+            x = wa.left() - shadow_pad + self.s(8.0);
+        }
+        if py < wa.top() - shadow_pad + self.s(8.0) {
+            py = wa.top() - shadow_pad + self.s(8.0);
+        }
+
+        let cls = to_wide("AetherDesktop2MenuClass");
+        let title = to_wide("");
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                x,
+                py,
+                total_w,
+                total_h,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+
+        self.menu_open = true;
+        self.menu = Some(MenuState {
+            hwnd,
+            x,
+            y: py,
+            w: total_w,
+            h: total_h,
+            menu_w,
+            menu_h,
+            shadow_pad,
+            rows,
+            hover_row: -1,
+            hover_sub: -1,
+            dragging_slider: false,
+            tracking_mouse: false,
+            slider_track_rect: RectI::empty(),
+            seg_left_rect: RectI::empty(),
+            seg_right_rect: RectI::empty(),
+            swatch_rects: [RectI::empty(); 3],
+            bmp: None,
+        });
+
+        self.render_menu();
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                py,
+                total_w,
+                total_h,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+    }
+
+    fn execute_menu_action(&mut self, act: MenuAction) {
+        match act {
+            MenuAction::OpenItem => {
+                if let Some(idx) = self.context_item_idx {
+                    self.launch_item_async(idx, false);
+                }
+            }
+            MenuAction::OpenItemAdmin => {
+                if let Some(idx) = self.context_item_idx {
+                    self.launch_item_async(idx, true);
+                }
+            }
+            MenuAction::ShowInExplorer => {
+                if let Some(idx) = self.context_item_idx {
+                    if let Some(it) = self.items.get(idx) {
+                        let p = it.parsing_path.clone();
+                        if !p.is_empty() {
+                            self.slide_up();
+                            std::thread::spawn(move || shell_select_in_explorer(&p));
+                        }
+                    }
+                }
+            }
+            MenuAction::RestoreBaseline => {
+                self.restore_baseline_positions();
+            }
+            MenuAction::SaveBaseline => {
+                self.save_current_as_baseline();
+                self.toast_text = "Розкладку збережено як базову".to_string();
+                unsafe {
+                    let _ = KillTimer(self.veil_hwnd, TIMER_TOAST);
+                    let _ = SetTimer(self.veil_hwnd, TIMER_TOAST, 1500, None);
+                }
+                if self.is_open {
+                    self.redraw_layered_surface(0);
+                }
+            }
+            MenuAction::ToggleSingleClick => {
+                self.cfg.single_click_launch = !self.cfg.single_click_launch;
+                self.save_config();
+            }
+            MenuAction::ToggleTopEdge => {
+                self.cfg.top_edge_trigger_enabled = !self.cfg.top_edge_trigger_enabled;
+                self.save_config();
+                self.update_sensor_visibility_now();
+            }
+            MenuAction::ToggleStartup => {
+                let cur = is_suite_autostart_enabled();
+                set_suite_autostart_enabled(!cur);
+            }
+            MenuAction::CreateNewFolder => {
+                if let Some(desk) = user_desktop_dir() {
+                    let mut target = desk.join("Нова папка");
+                    let mut n = 2;
+                    while target.exists() {
+                        target = desk.join(format!("Нова папка ({})", n));
+                        n += 1;
+                    }
+                    let _ = std::fs::create_dir_all(target);
+                }
+            }
+            MenuAction::ResyncExplorer => {
+                self.sync_with_explorer_and_save_cache();
+                if self.is_open {
+                    self.redraw_layered_surface(0);
+                }
+            }
+            MenuAction::ToggleClassicIcons => {
+                toggle_classic_desktop_icons();
+            }
+            MenuAction::OpenLauncher => {
+                self.slide_up();
+                open_launcher_window();
+            }
+            MenuAction::ExitApp => unsafe {
+                PostQuitMessage(0);
+            },
+        }
+    }
+
+    fn render_menu(&mut self) {
+        let dpi = self.dpi;
+        let is_grid = self.cfg.grid_snap_mode;
+        let cur_alpha = self.cfg.backdrop_alpha;
+        let cur_tint = self.cfg.glass_tint_index;
+
+        // Precompute toggle checked states to avoid borrow conflict
+        let checked_single = self.cfg.single_click_launch;
+        let checked_top = self.cfg.top_edge_trigger_enabled;
+        let checked_startup = is_suite_autostart_enabled();
+
+        let Some(ref mut m) = self.menu else {
+            return;
+        };
+        if m.hwnd.0.is_null() {
+            return;
+        }
+        if m.bmp.is_none() {
+            m.bmp = Bitmap::new(m.w, m.h);
+        }
+        let Some(ref bmp) = m.bmp else {
+            return;
+        };
+        let Some(g) = Graphics::from_bitmap(bmp) else {
+            return;
+        };
+        g.clear_transparent_and_setup();
+
+        let s = |v: f32| scale(v, dpi);
+        let card = RectI::new(m.shadow_pad, m.shadow_pad, m.menu_w, m.menu_h);
+        let rad = s(13.0);
+
+        // Soft multi-layer ambient shadow
+        for i in (1..=4).rev() {
+            let spread = s(i as f32 * 2.2);
+            let sr = RectI::new(
+                card.x - spread / 2,
+                card.y + s(i as f32 * 1.1),
+                card.width + spread,
+                card.height + spread / 2,
+            );
+            if let Some(sp) = GraphicsPath::round_rect(sr, rad + spread / 2) {
+                let sb = SolidBrush::new(Color::argb(24, 3, 2, 10));
+                g.fill_path(&sb, &sp);
+            }
+        }
+
+        // Deep Aether Eclipse glass panel background
+        if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+            let bg = LinearGradientBrush::new_i(
+                PointI::new(card.x, card.y),
+                PointI::new(card.x, card.bottom()),
+                Color::argb(242, 18, 14, 30),
+                Color::argb(246, 11, 9, 19),
+            );
+            g.fill_path(&bg, &card_path);
+
+            let sheen = LinearGradientBrush::new_i(
+                PointI::new(card.x, card.y),
+                PointI::new(card.right(), card.y + s(56.0)),
+                Color::argb(22, 245, 169, 66),
+                Color::argb(0, 180, 142, 242),
+            );
+            g.fill_path(&sheen, &card_path);
+
+            let border_pen = Pen::new(Color::argb(52, 210, 195, 255), 1.2);
+            g.draw_path(&border_pen, &card_path);
+        }
+
+        let f_main = Font::new("Segoe UI", 9.0);
+        let f_bold = Font::new("Segoe UI Semibold", 9.0);
+        let f_small = Font::new("Segoe UI Semibold", 8.0);
+        let f_glyph = Font::new("Segoe UI Symbol", 9.5);
+        let sf_left = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_center = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+
+        for i in 0..m.rows.len() {
+            let r = m.rows[i].clone();
+            let is_hov = (i as i32) == m.hover_row;
+
+            match r.kind {
+                "header" => {
+                    let hb = SolidBrush::new(Color::argb(150, 184, 174, 212));
+                    g.draw_string(
+                        &r.text,
+                        &f_small,
+                        &hb,
+                        RectF::new(
+                            (r.bounds.x + s(10.0)) as f32,
+                            r.bounds.y as f32,
+                            (r.bounds.width - s(20.0)) as f32,
+                            r.bounds.height as f32,
+                        ),
+                        &sf_left,
+                    );
+                }
+                "sep" => {
+                    let ly = (r.bounds.y + r.bounds.height / 2) as f32;
+                    let sp = Pen::new(Color::argb(30, 210, 195, 255), 1.0);
+                    g.draw_line(
+                        &sp,
+                        (r.bounds.x + s(6.0)) as f32,
+                        ly,
+                        (r.bounds.right() - s(6.0)) as f32,
+                        ly,
+                    );
+                }
+                "seg" => {
+                    let pill_bg = RectI::new(
+                        r.bounds.x + s(4.0),
+                        r.bounds.y + s(3.0),
+                        r.bounds.width - s(8.0),
+                        r.bounds.height - s(6.0),
+                    );
+                    if let Some(pp) = GraphicsPath::round_rect(pill_bg, s(9.0)) {
+                        let pb = SolidBrush::new(Color::argb(200, 9, 7, 16));
+                        let ppen = Pen::new(Color::argb(32, 210, 195, 255), 1.0);
+                        g.fill_path(&pb, &pp);
+                        g.draw_path(&ppen, &pp);
+                    }
+                    let half_w = (pill_bg.width - s(6.0)) / 2;
+                    m.seg_left_rect = RectI::new(
+                        pill_bg.x + s(3.0),
+                        pill_bg.y + s(3.0),
+                        half_w,
+                        pill_bg.height - s(6.0),
+                    );
+                    m.seg_right_rect = RectI::new(
+                        m.seg_left_rect.right(),
+                        pill_bg.y + s(3.0),
+                        pill_bg.width - s(6.0) - half_w,
+                        pill_bg.height - s(6.0),
+                    );
+
+                    draw_seg_tab(
+                        &g,
+                        dpi,
+                        m.seg_left_rect,
+                        "▦  Сітка",
+                        is_grid,
+                        is_hov && m.hover_sub == 0,
+                        &f_bold,
+                        &sf_center,
+                    );
+                    draw_seg_tab(
+                        &g,
+                        dpi,
+                        m.seg_right_rect,
+                        "✦  Вільно",
+                        !is_grid,
+                        is_hov && m.hover_sub == 1,
+                        &f_bold,
+                        &sf_center,
+                    );
+                }
+                "slider" => {
+                    let pct = (((1.0 - (cur_alpha as f64 / 245.0)) * 100.0).round() as i32)
+                        .clamp(0, 100);
+                    let tb = SolidBrush::new(Color::rgb(228, 224, 240));
+                    g.draw_string(
+                        "Прозорість фону",
+                        &f_bold,
+                        &tb,
+                        RectF::new(
+                            (r.bounds.x + s(10.0)) as f32,
+                            (r.bounds.y + s(4.0)) as f32,
+                            (r.bounds.width - s(72.0)) as f32,
+                            s(20.0) as f32,
+                        ),
+                        &sf_left,
+                    );
+
+                    let badge_r = RectI::new(
+                        r.bounds.right() - s(52.0),
+                        r.bounds.y + s(5.0),
+                        s(42.0),
+                        s(19.0),
+                    );
+                    if let Some(bp) = GraphicsPath::round_rect(badge_r, s(6.0)) {
+                        let bb = SolidBrush::new(Color::argb(38, 245, 169, 66));
+                        let bt = SolidBrush::new(Color::rgb(245, 185, 88));
+                        g.fill_path(&bb, &bp);
+                        g.draw_string(
+                            &format!("{}%", pct),
+                            &f_small,
+                            &bt,
+                            RectF::from_rect(badge_r),
+                            &sf_center,
+                        );
+                    }
+
+                    let track_y = r.bounds.y + s(34.0);
+                    let track_h = s(6.0);
+                    m.slider_track_rect = RectI::new(
+                        r.bounds.x + s(12.0),
+                        track_y,
+                        r.bounds.width - s(24.0),
+                        track_h,
+                    );
+                    if let Some(tp) = GraphicsPath::round_rect(m.slider_track_rect, track_h / 2) {
+                        let tr_b = SolidBrush::new(Color::argb(50, 210, 195, 255));
+                        g.fill_path(&tr_b, &tp);
+                    }
+
+                    let fill_w =
+                        ((m.slider_track_rect.width as f64 * (pct as f64 / 100.0)).round() as i32)
+                            .max(track_h);
+                    let fill_r =
+                        RectI::new(m.slider_track_rect.x, m.slider_track_rect.y, fill_w, track_h);
+                    if let Some(fp) = GraphicsPath::round_rect(fill_r, track_h / 2) {
+                        let fb = LinearGradientBrush::new_i(
+                            PointI::new(m.slider_track_rect.x, track_y),
+                            PointI::new(m.slider_track_rect.right(), track_y),
+                            Color::rgb(180, 142, 242),
+                            Color::rgb(245, 169, 66),
+                        );
+                        g.fill_path(&fb, &fp);
+                    }
+
+                    let thumb_d = s(14.0);
+                    let thumb_x = m.slider_track_rect.x
+                        + (((m.slider_track_rect.width - thumb_d) as f64 * (pct as f64 / 100.0))
+                            .round() as i32);
+                    let thumb_y = track_y + (track_h - thumb_d) / 2;
+                    let thumb_r = RectI::new(thumb_x, thumb_y, thumb_d, thumb_d);
+                    let glow = SolidBrush::new(Color::argb(70, 245, 169, 66));
+                    g.fill_ellipse_i(
+                        &glow,
+                        RectI::new(
+                            thumb_r.x - s(3.0),
+                            thumb_r.y - s(3.0),
+                            thumb_r.width + s(6.0),
+                            thumb_r.height + s(6.0),
+                        ),
+                    );
+                    let th = SolidBrush::new(Color::rgb(255, 245, 224));
+                    let th_pen = Pen::new(Color::rgb(245, 169, 66), s(1.8) as f32);
+                    g.fill_ellipse_i(&th, thumb_r);
+                    g.draw_ellipse_i(&th_pen, thumb_r);
+                }
+                "swatches" => {
+                    let tb = SolidBrush::new(Color::rgb(215, 210, 232));
+                    g.draw_string(
+                        "Відтінок скла",
+                        &f_main,
+                        &tb,
+                        RectF::new(
+                            (r.bounds.x + s(10.0)) as f32,
+                            r.bounds.y as f32,
+                            s(120.0) as f32,
+                            r.bounds.height as f32,
+                        ),
+                        &sf_left,
+                    );
+
+                    let tids = [0, 2, 3];
+                    let cols = [
+                        Color::rgb(34, 38, 56),
+                        Color::rgb(128, 72, 118),
+                        Color::rgb(28, 86, 132),
+                    ];
+                    let dot_d = s(20.0);
+                    let gap = s(10.0);
+                    let start_x = r.bounds.right() - s(10.0) - (dot_d * 3 + gap * 2);
+                    let dot_y = r.bounds.y + (r.bounds.height - dot_d) / 2;
+
+                    for k in 0..3 {
+                        let dr = RectI::new(start_x + (k as i32) * (dot_d + gap), dot_y, dot_d, dot_d);
+                        m.swatch_rects[k] = RectI::new(
+                            dr.x - s(3.0),
+                            dr.y - s(3.0),
+                            dr.width + s(6.0),
+                            dr.height + s(6.0),
+                        );
+                        let active = cur_tint == tids[k];
+                        let sub_hov = is_hov && m.hover_sub == (k as i32);
+
+                        let cb = SolidBrush::new(cols[k]);
+                        g.fill_ellipse_i(&cb, dr);
+                        if active {
+                            let ap = Pen::new(Color::rgb(245, 169, 66), s(2.0) as f32);
+                            g.draw_ellipse_i(
+                                &ap,
+                                RectI::new(
+                                    dr.x - s(2.0),
+                                    dr.y - s(2.0),
+                                    dr.width + s(4.0),
+                                    dr.height + s(4.0),
+                                ),
+                            );
+                        } else if sub_hov {
+                            let hp = Pen::new(Color::argb(140, 255, 255, 255), s(1.4) as f32);
+                            g.draw_ellipse_i(
+                                &hp,
+                                RectI::new(
+                                    dr.x - s(1.0),
+                                    dr.y - s(1.0),
+                                    dr.width + s(2.0),
+                                    dr.height + s(2.0),
+                                ),
+                            );
+                        } else {
+                            let bp = Pen::new(Color::argb(65, 255, 255, 255), 1.0);
+                            g.draw_ellipse_i(&bp, dr);
+                        }
+                    }
+                }
+                _ => {
+                    // "toggle" or "action"
+                    if is_hov {
+                        let hov_col = if r.is_danger {
+                            Color::argb(46, 244, 63, 94)
+                        } else if r.is_accent {
+                            Color::argb(38, 245, 169, 66)
+                        } else {
+                            Color::argb(30, 210, 195, 255)
+                        };
+                        if let Some(hp) = GraphicsPath::round_rect(r.bounds, s(8.0)) {
+                            let hb = SolidBrush::new(hov_col);
+                            g.fill_path(&hb, &hp);
+                        }
+                    }
+
+                    let mut text_left = r.bounds.x + s(10.0);
+                    if !r.icon_glyph.is_empty() {
+                        let glyph_col = if r.is_danger {
+                            Color::rgb(251, 113, 133)
+                        } else if r.is_accent {
+                            Color::rgb(245, 169, 66)
+                        } else {
+                            Color::rgb(180, 162, 224)
+                        };
+                        let gb = SolidBrush::new(glyph_col);
+                        g.draw_string(
+                            r.icon_glyph,
+                            &f_glyph,
+                            &gb,
+                            RectF::new(
+                                (r.bounds.x + s(8.0)) as f32,
+                                r.bounds.y as f32,
+                                s(22.0) as f32,
+                                r.bounds.height as f32,
+                            ),
+                            &sf_center,
+                        );
+                        text_left = r.bounds.x + s(33.0);
+                    }
+
+                    let txt_col = if r.is_danger {
+                        if is_hov {
+                            Color::rgb(255, 164, 178)
+                        } else {
+                            Color::rgb(244, 128, 146)
+                        }
+                    } else if r.is_accent {
+                        Color::rgb(250, 215, 150)
+                    } else {
+                        Color::rgb(234, 230, 245)
+                    };
+
+                    let right_pad = if r.kind == "toggle" { s(48.0) } else { s(10.0) };
+                    let tb = SolidBrush::new(txt_col);
+                    g.draw_string(
+                        &r.text,
+                        if r.is_accent { &f_bold } else { &f_main },
+                        &tb,
+                        RectF::new(
+                            text_left as f32,
+                            r.bounds.y as f32,
+                            (r.bounds.right() - text_left - right_pad) as f32,
+                            r.bounds.height as f32,
+                        ),
+                        &sf_left,
+                    );
+
+                    if r.kind == "toggle" {
+                        let on = match r.action {
+                            Some(MenuAction::ToggleSingleClick) => checked_single,
+                            Some(MenuAction::ToggleTopEdge) => checked_top,
+                            Some(MenuAction::ToggleStartup) => checked_startup,
+                            _ => false,
+                        };
+                        let sw_w = s(32.0);
+                        let sw_h = s(18.0);
+                        let sw_r = RectI::new(
+                            r.bounds.right() - s(10.0) - sw_w,
+                            r.bounds.y + (r.bounds.height - sw_h) / 2,
+                            sw_w,
+                            sw_h,
+                        );
+                        if let Some(sp) = GraphicsPath::round_rect(sw_r, sw_h / 2) {
+                            let sb = SolidBrush::new(if on {
+                                Color::argb(235, 245, 169, 66)
+                            } else {
+                                Color::argb(46, 210, 195, 255)
+                            });
+                            g.fill_path(&sb, &sp);
+                        }
+                        let kn_d = sw_h - s(4.0);
+                        let kn_x = if on {
+                            sw_r.right() - kn_d - s(2.0)
+                        } else {
+                            sw_r.x + s(2.0)
+                        };
+                        let kb = SolidBrush::new(if on {
+                            Color::rgb(16, 12, 26)
+                        } else {
+                            Color::rgb(220, 215, 235)
+                        });
+                        g.fill_ellipse_i(&kb, RectI::new(kn_x, sw_r.y + s(2.0), kn_d, kn_d));
+                    }
+                }
+            }
+        }
+
+        set_layered_bitmap(m.hwnd, bmp, m.x, m.y);
+    }
+
+    fn update_menu_slider(&mut self, mx: i32) {
+        let track = match &self.menu {
+            Some(m) => m.slider_track_rect,
+            None => return,
+        };
+        if track.width <= 0 {
+            return;
+        }
+        let ratio = (((mx - track.x) as f64) / (track.width as f64)).clamp(0.0, 1.0);
+        let pct = (ratio * 100.0).round();
+        let alpha = ((245.0 * (1.0 - (pct / 100.0))).round() as i32).clamp(2, 245);
+        self.cfg.backdrop_alpha = alpha;
+        self.save_config();
+        if self.is_open {
+            self.redraw_layered_surface(0);
+        }
+        self.render_menu();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_seg_tab(
+    g: &Graphics,
+    dpi: f32,
+    rect: RectI,
+    label: &str,
+    active: bool,
+    hov: bool,
+    f: &Font,
+    sf: &StringFormat,
+) {
+    let rad = scale(7.0, dpi);
+    if active {
+        if let Some(gp) = GraphicsPath::round_rect(rect, rad) {
+            let gb = LinearGradientBrush::new_i(
+                PointI::new(rect.x, rect.y),
+                PointI::new(rect.right(), rect.bottom()),
+                Color::argb(62, 245, 169, 66),
+                Color::argb(44, 180, 142, 242),
+            );
+            let gp_pen = Pen::new(Color::argb(115, 245, 169, 66), 1.0);
+            g.fill_path(&gb, &gp);
+            g.draw_path(&gp_pen, &gp);
+        }
+    } else if hov {
+        if let Some(gp) = GraphicsPath::round_rect(rect, rad) {
+            let hb = SolidBrush::new(Color::argb(22, 255, 255, 255));
+            g.fill_path(&hb, &gp);
+        }
+    }
+    let tb = SolidBrush::new(if active {
+        Color::rgb(255, 240, 205)
+    } else {
+        Color::rgb(158, 150, 182)
+    });
+    g.draw_string(label, f, &tb, RectF::from_rect(rect), sf);
+}
+
+// --- WinEvent Hook Callback ---
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || hwnd.0.is_null() {
+        return;
+    }
+    let v = VEIL_HWND_ATOMIC.load(Ordering::Relaxed);
+    if v != 0 {
+        let _ = PostMessageW(HWND(v as *mut c_void), WM_APP_WINEVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+// --- Window Procedures ---
+
+fn unpack_pt(lparam: LPARAM) -> PointI {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    PointI::new(x, y)
+}
+
+unsafe extern "system" fn veil_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                with_app(|app| app.toggle_veil());
+                return LRESULT(0);
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE {
+                with_app(|app| {
+                    if app.is_open && !app.is_animating && !app.menu_open {
+                        app.slide_up();
+                    }
+                });
+            }
+        }
+        WM_TIMER => {
+            let tid = wparam.0;
+            with_app(|app| match tid {
+                TIMER_ANIM => app.on_anim_tick(),
+                TIMER_TYPE_RESET => {
+                    let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
+                    if !app.type_buffer.is_empty() {
+                        app.type_buffer.clear();
+                        app.selected_idx = None;
+                        if app.is_open {
+                            app.redraw_layered_surface(0);
+                        }
+                    }
+                }
+                TIMER_TOAST => {
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    if !app.toast_text.is_empty() {
+                        app.toast_text.clear();
+                        if app.is_open {
+                            app.redraw_layered_surface(0);
+                        }
+                    }
+                }
+                TIMER_BOOT_CHECK => {
+                    let _ = KillTimer(hwnd, TIMER_BOOT_CHECK);
+                    if !app.is_open && app.drag_idx.is_none() {
+                        app.check_if_desktop_count_changed_quietly();
+                    }
+                }
+                TIMER_FSW_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_FSW_DEBOUNCE);
+                    if app.drag_idx.is_none() {
+                        app.sync_with_explorer_and_save_cache();
+                        app.append_new_items_to_baseline();
+                        if app.is_open {
+                            app.redraw_layered_surface(0);
+                        }
+                    }
+                }
+                TIMER_SENSOR_VIS => {
+                    let _ = KillTimer(hwnd, TIMER_SENSOR_VIS);
+                    app.update_sensor_visibility_now();
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_APP_FS_CHANGED => {
+            let _ = KillTimer(hwnd, TIMER_FSW_DEBOUNCE);
+            let _ = SetTimer(hwnd, TIMER_FSW_DEBOUNCE, 1200, None);
+            return LRESULT(0);
+        }
+        WM_APP_WINEVENT => {
+            let _ = KillTimer(hwnd, TIMER_SENSOR_VIS);
+            let _ = SetTimer(hwnd, TIMER_SENSOR_VIS, 65, None);
+            return LRESULT(0);
+        }
+        WM_APP_COMMIT_POS => {
+            with_app(|app| app.flush_pending_commits());
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let pt = unpack_pt(lparam);
+            let left_down = (wparam.0 & 0x0001) != 0;
+            with_app(|app| {
+                if !app.is_open || app.is_animating {
+                    return;
+                }
+                if let Some(d_idx) = app.drag_idx {
+                    if left_down {
+                        let dx = pt.x - app.drag_start_mouse.x;
+                        let dy = pt.y - app.drag_start_mouse.y;
+                        if !app.is_dragging && (dx.abs() > 8 || dy.abs() > 8) {
+                            app.is_dragging = true;
+                        }
+                        if app.is_dragging {
+                            let hw = app.items[d_idx].hit_rect.width;
+                            let hh = app.items[d_idx].hit_rect.height;
+                            app.drag_cur_x = (app.drag_orig_x + dx).clamp(0, app.screen_w - hw);
+                            app.drag_cur_y = (app.drag_orig_y + dy).clamp(0, app.screen_h - hh);
+                            app.redraw_layered_surface(0);
+                        }
+                        return;
+                    }
+                }
+                let hit = app.hit_test(pt);
+                if hit != app.hover_idx {
+                    app.hover_idx = hit;
+                    app.redraw_layered_surface(0);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                if !app.is_open {
+                    return;
+                }
+                let hit = app.hit_test(pt);
+                let Some(idx) = hit else {
+                    app.slide_up();
+                    return;
+                };
+                app.drag_idx = Some(idx);
+                app.is_dragging = false;
+                app.drag_start_mouse = pt;
+                app.drag_orig_x = app.items[idx].hit_rect.x;
+                app.drag_orig_y = app.items[idx].hit_rect.y;
+                app.drag_cur_x = app.drag_orig_x;
+                app.drag_cur_y = app.drag_orig_y;
+                let _ = SetCapture(hwnd);
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with_app(|app| {
+                let Some(idx) = app.drag_idx.take() else {
+                    return;
+                };
+                let was_drag = app.is_dragging;
+                app.is_dragging = false;
+
+                if was_drag {
+                    let cx = app.drag_cur_x;
+                    let cy = app.drag_cur_y;
+                    if app.cfg.grid_snap_mode {
+                        app.place_on_grid_with_auto_shift(idx, cx, cy);
+                    } else {
+                        app.items[idx].phys_x = cx;
+                        app.items[idx].phys_y = cy;
+                        app.items[idx].hit_rect = app.compute_hit_rect(cx, cy);
+                        let ppath = app.items[idx].parsing_path.clone();
+                        app.redraw_layered_surface(0);
+                        app.save_local_disk_cache();
+                        app.queue_commit_positions(vec![(ppath, cx, cy)]);
+                    }
+                } else if app.cfg.single_click_launch {
+                    app.launch_item_async(idx, false);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                if app.cfg.single_click_launch {
+                    return;
+                }
+                if let Some(idx) = app.hit_test(pt) {
+                    app.drag_idx = None;
+                    app.is_dragging = false;
+                    app.launch_item_async(idx, false);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            let screen_pt = cursor_pos();
+            with_app(|app| {
+                if !app.is_open {
+                    return;
+                }
+                let hit = app.hit_test(pt);
+                app.show_custom_context_menu(hit, screen_pt);
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if is_ctrl_down() {
+                    let step = if delta > 0 { -12 } else { 12 };
+                    app.cfg.backdrop_alpha = (app.cfg.backdrop_alpha + step).clamp(2, 245);
+                    app.save_config();
+                    let pct = ((1.0 - (app.cfg.backdrop_alpha as f64 / 245.0)) * 100.0).round() as i32;
+                    app.toast_text = format!("Прозорість фону: {}%", pct);
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    let _ = SetTimer(hwnd, TIMER_TOAST, 1500, None);
+                    app.redraw_layered_surface(0);
+                } else if delta > 0 && app.is_open {
+                    app.slide_up();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            with_app(|app| {
+                if !app.is_open {
+                    return;
+                }
+                if vk == VK_ESCAPE.0 {
+                    if !app.type_buffer.is_empty() {
+                        app.type_buffer.clear();
+                        app.selected_idx = None;
+                        app.redraw_layered_surface(0);
+                    } else {
+                        app.slide_up();
+                    }
+                } else if vk == VK_RETURN.0 {
+                    if let Some(sel) = app.selected_idx {
+                        app.launch_item_async(sel, false);
+                    }
+                } else if vk == VK_BACK.0 && !app.type_buffer.is_empty() {
+                    app.type_buffer.pop();
+                    app.update_quick_search_match();
+                    app.redraw_layered_surface(0);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    with_app(|app| {
+                        if !app.is_open {
+                            return;
+                        }
+                        app.type_buffer.push(ch);
+                        let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
+                        let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);
+                        app.update_quick_search_match();
+                        app.redraw_layered_surface(0);
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            if let Some(desk) = user_desktop_dir() {
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 {
+                        let mut buf = vec![0u16; (len as usize) + 2];
+                        DragQueryFileW(hdrop, i, Some(&mut buf));
+                        let src_str = from_wide_nul(&buf);
+                        let src_path = PathBuf::from(&src_str);
+                        if let Some(name) = src_path.file_name() {
+                            let dest = desk.join(name);
+                            if src_path.is_file() && !dest.exists() {
+                                let _ = std::fs::copy(&src_path, &dest);
+                            }
+                        }
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                let _ = SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_DESTROY => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {
+            let tm = TOGGLE_MSG_ATOMIC.load(Ordering::Relaxed);
+            if tm != 0 && msg == tm {
+                with_app(|app| app.toggle_veil());
+                return LRESULT(0);
+            }
+            let rm = RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
+            if rm != 0 && msg == rm {
+                with_app(|app| {
+                    let prev_grid = app.cfg.grid_snap_mode;
+                    app.load_config();
+                    if !prev_grid && app.cfg.grid_snap_mode {
+                        app.align_all_to_grid_now();
+                    }
+                    app.update_sensor_visibility_now();
+                    if app.is_open {
+                        app.redraw_layered_surface(0);
+                    }
+                });
+                return LRESULT(0);
+            }
+            let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);
+            if am != 0 && msg == am {
+                match wparam.0 {
+                    ACT_D2_RESTORE_BASELINE => {
+                        with_app(|app| app.restore_baseline_positions());
+                    }
+                    ACT_D2_SAVE_BASELINE => {
+                        with_app(|app| app.save_current_as_baseline());
+                    }
+                    ACT_D2_RESYNC => {
+                        with_app(|app| {
+                            app.sync_with_explorer_and_save_cache();
+                            if app.is_open {
+                                app.redraw_layered_surface(0);
+                            }
+                        });
+                    }
+                    ACT_MODULE_QUIT => {
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
+            if qm != 0 && msg == qm {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn sensor_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            with_app(|app| {
+                if !app.sensor.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.sensor.tracking_mouse = true;
+                    if let Some(ref b) = app.sensor.bmp_hover {
+                        set_layered_bitmap(hwnd, b, app.sensor.bounds.x, app.sensor.bounds.y);
+                    }
+                    if !app.is_open {
+                        let _ = SetTimer(hwnd, TIMER_SENSOR_DWELL, 90, None);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            let _ = KillTimer(hwnd, TIMER_SENSOR_DWELL);
+            with_app(|app| {
+                app.sensor.tracking_mouse = false;
+                if let Some(ref b) = app.sensor.bmp_idle {
+                    set_layered_bitmap(hwnd, b, app.sensor.bounds.x, app.sensor.bounds.y);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SENSOR_DWELL {
+                let _ = KillTimer(hwnd, TIMER_SENSOR_DWELL);
+                with_app(|app| {
+                    if app.sensor.bounds.contains_pt(cursor_pos()) && !app.is_open {
+                        app.slide_down();
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let _ = KillTimer(hwnd, TIMER_SENSOR_DWELL);
+            with_app(|app| app.toggle_veil());
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                let dragging = match app.menu.as_mut() {
+                    Some(m) => {
+                        if !m.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            m.tracking_mouse = true;
+                        }
+                        m.dragging_slider
+                    }
+                    None => return,
+                };
+                if dragging {
+                    app.update_menu_slider(pt.x);
+                    return;
+                }
+
+                let mut need_render = false;
+                if let Some(ref mut m) = app.menu {
+                    let mut found_row = -1i32;
+                    let mut found_sub = -1i32;
+                    for (i, r) in m.rows.iter().enumerate() {
+                        if r.bounds.contains_pt(pt) {
+                            found_row = i as i32;
+                            if r.kind == "seg" {
+                                if m.seg_left_rect.contains_pt(pt) {
+                                    found_sub = 0;
+                                } else if m.seg_right_rect.contains_pt(pt) {
+                                    found_sub = 1;
+                                }
+                            } else if r.kind == "swatches" {
+                                for k in 0..3 {
+                                    if m.swatch_rects[k].contains_pt(pt) {
+                                        found_sub = k as i32;
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if found_row != m.hover_row || found_sub != m.hover_sub {
+                        m.hover_row = found_row;
+                        m.hover_sub = found_sub;
+                        need_render = true;
+                    }
+                }
+                if need_render {
+                    app.render_menu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                let mut need_render = false;
+                if let Some(ref mut m) = app.menu {
+                    m.tracking_mouse = false;
+                    if !m.dragging_slider && (m.hover_row != -1 || m.hover_sub != -1) {
+                        m.hover_row = -1;
+                        m.hover_sub = -1;
+                        need_render = true;
+                    }
+                }
+                if need_render {
+                    app.render_menu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                let mut clicked_kind: &'static str = "";
+                let mut clicked_act: Option<MenuAction> = None;
+                let mut seg_choice: Option<bool> = None;
+                let mut swatch_choice: Option<i32> = None;
+
+                if let Some(ref mut m) = app.menu {
+                    for r in &m.rows {
+                        if !r.bounds.contains_pt(pt) {
+                            continue;
+                        }
+                        clicked_kind = r.kind;
+                        clicked_act = r.action;
+                        if r.kind == "slider" {
+                            m.dragging_slider = true;
+                            let _ = SetCapture(hwnd);
+                        } else if r.kind == "seg" {
+                            if m.seg_left_rect.contains_pt(pt) {
+                                seg_choice = Some(true);
+                            } else if m.seg_right_rect.contains_pt(pt) {
+                                seg_choice = Some(false);
+                            }
+                        } else if r.kind == "swatches" {
+                            let tids = [0, 2, 3];
+                            for k in 0..3 {
+                                if m.swatch_rects[k].contains_pt(pt) {
+                                    swatch_choice = Some(tids[k]);
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                match clicked_kind {
+                    "slider" => app.update_menu_slider(pt.x),
+                    "seg" => {
+                        if let Some(is_grid) = seg_choice {
+                            app.cfg.grid_snap_mode = is_grid;
+                            app.save_config();
+                            if is_grid {
+                                app.align_all_to_grid_now();
+                            }
+                            app.render_menu();
+                        }
+                    }
+                    "swatches" => {
+                        if let Some(t) = swatch_choice {
+                            app.cfg.glass_tint_index = t;
+                            app.save_config();
+                            if app.is_open {
+                                app.redraw_layered_surface(0);
+                            }
+                            app.render_menu();
+                        }
+                    }
+                    "toggle" => {
+                        if let Some(act) = clicked_act {
+                            app.execute_menu_action(act);
+                            app.render_menu();
+                        }
+                    }
+                    "action" => {
+                        let veil_hwnd = app.veil_hwnd;
+                        app.close_context_menu();
+                        if let Some(act) = clicked_act {
+                            app.execute_menu_action(act);
+                        }
+                        if app.is_open {
+                            let _ = SetForegroundWindow(veil_hwnd);
+                            let _ = SetFocus(veil_hwnd);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with_app(|app| {
+                if let Some(ref mut m) = app.menu {
+                    m.dragging_slider = false;
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            with_app(|app| {
+                let veil = app.veil_hwnd;
+                app.close_context_menu();
+                if app.is_open {
+                    let _ = SetForegroundWindow(veil);
+                    let _ = SetFocus(veil);
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn run() {
+    set_dpi_aware();
+    let Some(_instance_guard) = acquire_single_instance(
+        "Local\\AetherDesktop2PortalMutex",
+        "WM_AETHER_DESKTOP2_TOGGLE",
+    ) else {
+        return;
+    };
+    RELOAD_MSG_ATOMIC.store(register_window_message(MSG_DESKTOP2_RELOAD), Ordering::Relaxed);
+    ACTION_MSG_ATOMIC.store(register_window_message(MSG_DESKTOP2_ACTION), Ordering::Relaxed);
+    QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let base_dir = exe_dir();
+    let icon_cache_dir = base_dir.join("icon_cache");
+    let _ = std::fs::create_dir_all(&icon_cache_dir);
+
+    let dpi = get_system_dpi_scale();
+    let wa = primary_working_area();
+    let screen_bounds = primary_screen_bounds();
+
+    unsafe {
+        let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+
+        let veil_cls = to_wide("AetherDesktop2VeilClass");
+        let wc_veil = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(veil_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(veil_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_veil);
+
+        let sensor_cls = to_wide("AetherDesktop2SensorClass");
+        let wc_sensor = WNDCLASSW {
+            lpfnWndProc: Some(sensor_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(sensor_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_sensor);
+
+        let menu_cls = to_wide("AetherDesktop2MenuClass");
+        let wc_menu = WNDCLASSW {
+            lpfnWndProc: Some(menu_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(menu_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_menu);
+
+        let title = to_wide("Aether Translucent Desktop");
+        let veil_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            PCWSTR(veil_cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            -wa.height - 20,
+            wa.width,
+            wa.height,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if veil_hwnd.0.is_null() {
+            return;
+        }
+
+        VEIL_HWND_ATOMIC.store(veil_hwnd.0 as isize, Ordering::Relaxed);
+        TOGGLE_MSG_ATOMIC.store(_instance_guard.toggle_msg, Ordering::Relaxed);
+
+        let _ = RegisterHotKey(veil_hwnd, HOTKEY_ID, MOD_ALT, VK_OEM_3);
+        DragAcceptFiles(veil_hwnd, true);
+        let _ = ShowWindow(veil_hwnd, SW_HIDE);
+
+        let sensor_w = 560;
+        let sensor_h = 10;
+        let sensor_bounds = RectI::new((screen_bounds.width - sensor_w) / 2, 0, sensor_w, sensor_h);
+        let sensor_title = to_wide("");
+        let sensor_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            PCWSTR(sensor_cls.as_ptr()),
+            PCWSTR(sensor_title.as_ptr()),
+            WS_POPUP,
+            sensor_bounds.x,
+            sensor_bounds.y,
+            sensor_bounds.width,
+            sensor_bounds.height,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        let bmp_idle = render_sensor_bar(sensor_w, sensor_h, Color::argb(75, 248, 250, 252), 240);
+        let bmp_hover = render_sensor_bar(sensor_w, sensor_h, Color::argb(210, 251, 191, 36), 340);
+        if !sensor_hwnd.0.is_null() {
+            if let Some(ref b) = bmp_idle {
+                set_layered_bitmap(sensor_hwnd, b, sensor_bounds.x, sensor_bounds.y);
+            }
+        }
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let hooks = vec![
+            SetWinEventHook(0x0003, 0x0003, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x0016, 0x0017, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x8002, 0x8003, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x8017, 0x8018, None, Some(win_event_proc), 0, 0, flags),
+        ];
+
+        let mut state = AppState {
+            veil_hwnd,
+            toggle_msg: _instance_guard.toggle_msg,
+            cfg_path: base_dir.join("veil_config.json"),
+            baseline_path: base_dir.join("baseline_positions.json"),
+            layout_cache_path: base_dir.join("layout_cache.json"),
+            icon_cache_dir,
+            cfg: VeilConfig::default(),
+            sensor: SensorState {
+                hwnd: sensor_hwnd,
+                bounds: sensor_bounds,
+                bmp_idle,
+                bmp_hover,
+                tracking_mouse: false,
+            },
+            menu: None,
+            context_item_idx: None,
+            grid_origin_x: 44,
+            grid_origin_y: 3,
+            grid_step_x: 150,
+            grid_step_y: 164,
+            grid_cols: 19,
+            grid_rows: 9,
+            screen_w: wa.width,
+            screen_h: wa.height,
+            dpi,
+            is_open: false,
+            is_animating: false,
+            anim_opening: false,
+            menu_open: false,
+            anim_start: Instant::now(),
+            back_buffer: None,
+            items: Vec::new(),
+            hover_idx: None,
+            selected_idx: None,
+            drag_idx: None,
+            is_dragging: false,
+            drag_start_mouse: PointI::default(),
+            drag_orig_x: 0,
+            drag_orig_y: 0,
+            drag_cur_x: 0,
+            drag_cur_y: 0,
+            type_buffer: String::new(),
+            toast_text: String::new(),
+            pending_commits: Vec::new(),
+            hooks,
+        };
+
+        state.load_config();
+        if !state.try_load_from_local_disk_cache() {
+            state.sync_with_explorer_and_save_cache();
+        }
+        if !state.baseline_path.exists() && !state.items.is_empty() {
+            state.save_current_as_baseline();
+        }
+        state.update_sensor_visibility_now();
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+
+        let _ = SetTimer(veil_hwnd, TIMER_BOOT_CHECK, 8000, None);
+        if let Some(d) = user_desktop_dir() {
+            spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false);
+        }
+        if let Some(d) = public_desktop_dir() {
+            spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        with_app(|app| {
+            app.close_context_menu();
+            for h in app.hooks.drain(..) {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+            if !app.sensor.hwnd.0.is_null() {
+                let _ = DestroyWindow(app.sensor.hwnd);
+            }
+        });
+    }
+}

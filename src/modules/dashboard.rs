@@ -1,0 +1,2706 @@
+//! Aether Control Center module (`AetherSuite.exe --module dashboard`).
+//! Slide-in Liquid Glass top-right dashboard (Alt + S or top-right corner hover with fullscreen game/video guard)
+//! featuring Ukrainian clock & live weather, week calendar, WinRT SMTC media controls, CPU/RAM/Battery ring gauges,
+//! CoreAudio volume & WMI brightness sliders, quick actions, 6 themes, and Wallpaper Engine `scene.pkg` + Lock Screen sync.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Foundation::{AsyncActionCompletedHandler, AsyncStatus, IAsyncAction};
+use windows::Storage::StorageFile;
+use windows::System::UserProfile::LockScreen;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, HICON, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::gdip::{
+    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
+    PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
+    COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, SMOOTHING_HIGH_QUALITY, STRING_ALIGN_CENTER,
+    STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
+};
+use crate::smtc::{wait_winrt_op, MediaSnapshot, SmtcBridge};
+use crate::suite_ipc::{
+    is_mutex_alive, is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
+    ACT_MODULE_QUIT, MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD, MSG_SUITE_QUIT_ALL,
+    MUTEX_LAUNCHER,
+};
+use crate::sys_controls::{
+    fetch_wttr_weather, get_laptop_brightness, get_master_volume, lock_workstation,
+    set_laptop_brightness, set_master_volume, suspend_system, toggle_master_mute, SystemTelemetry,
+};
+use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
+use crate::win_utils::{
+    acquire_single_instance, any_mouse_button_down, cursor_pos, exe_dir, get_system_dpi_scale,
+    is_fullscreen_game_or_video_active, my_pictures_dir, primary_screen_bounds,
+    primary_working_area, reg_read_hkcu_string, register_window_message, scale, set_dpi_aware,
+    shell_open_uri, spawn_dir_watcher, to_wide, unix_millis_stamp, LocalClock,
+};
+
+const HOTKEY_ID: i32 = 9077;
+const VK_S: u32 = 0x53;
+const WA_INACTIVE: usize = 0;
+
+// Timers
+const TIMER_ANIM: usize = 1;
+const TIMER_LIVE: usize = 2;
+const TIMER_WEATHER: usize = 3;
+const TIMER_WE_POLL: usize = 4;
+const TIMER_WP_DEBOUNCE: usize = 5;
+const TIMER_CORNER_DWELL: usize = 6;
+
+// Custom messages
+const WM_APP_TRAY: u32 = WM_APP + 30;
+const WM_APP_LIVE_DATA: u32 = WM_APP + 31;
+const WM_APP_WEATHER: u32 = WM_APP + 32;
+const WM_APP_ADAPTIVE_THEME: u32 = WM_APP + 33;
+const WM_APP_WE_FS_EVENT: u32 = WM_APP + 34;
+const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 35;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct DashboardConfig {
+    theme_index: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+struct DashTheme {
+    name: &'static str,
+    swatch_color: Color,
+    is_liquid_glass: bool,
+    bg_top: Color,
+    bg_bot: Color,
+    sub_top: Color,
+    sub_bot: Color,
+    rim_top: Color,
+    rim_mid: Color,
+    rim_bot: Color,
+    sub_rim: Color,
+    accent1: Color,
+    accent2: Color,
+    cpu_col: Color,
+    ram_col: Color,
+    bat_col: Color,
+    text_main: Color,
+    text_sub: Color,
+}
+
+struct LiveSample {
+    cpu_pct: i32,
+    ram_pct: i32,
+    bat_pct: i32,
+    bat_charging: bool,
+    vol_pct: i32,
+    vol_muted: bool,
+    bright_pct: Option<i32>,
+    media: MediaSnapshot,
+}
+
+enum WorkerCmd {
+    Sample { read_brightness: bool },
+    Prev,
+    TogglePlay,
+    Next,
+    SetVol(i32),
+    ToggleMute,
+    SetBright(i32),
+}
+
+#[allow(dead_code)]
+struct HotZoneState {
+    hwnd: HWND,
+    bounds: RectI,
+    hit_bmp: Option<Bitmap>,
+    tracking_mouse: bool,
+}
+
+#[allow(dead_code)]
+struct DashApp {
+    hwnd: HWND,
+    toggle_msg: u32,
+    cfg_path: PathBuf,
+    cfg: DashboardConfig,
+    themes: [DashTheme; 6],
+
+    hot_zone: HotZoneState,
+    _tray: Option<TrayIcon>,
+
+    dpi: f32,
+    pad: i32,
+    card_w: i32,
+    card_h: i32,
+    width: i32,
+    height: i32,
+    open_x: i32,
+    closed_x: i32,
+    top_y: i32,
+
+    is_open: bool,
+    is_animating: bool,
+    anim_opening: bool,
+    anim_start: Instant,
+
+    back_buffer: Option<Bitmap>,
+    cover_bmp: Option<Bitmap>,
+    cover_accent: Color,
+    media: MediaSnapshot,
+
+    cpu_pct: i32,
+    ram_pct: i32,
+    bat_pct: i32,
+    bat_charging: bool,
+
+    vol_pct: i32,
+    vol_muted: bool,
+    bright_pct: i32,
+    weather_text: String,
+    last_bright_write: Option<Instant>,
+    eq_phase: f32,
+
+    worker_tx: mpsc::Sender<WorkerCmd>,
+    latest_live: Arc<Mutex<Option<LiveSample>>>,
+    latest_weather: Arc<Mutex<Option<String>>>,
+    latest_adaptive: Arc<Mutex<Option<DashTheme>>>,
+
+    r_prev: RectI,
+    r_play: RectI,
+    r_next: RectI,
+    r_vol_icon: RectI,
+    r_vol_track: RectI,
+    r_bright_track: RectI,
+    r_actions: [RectI; 4],
+    r_themes: [RectI; 6],
+    hover_id: i32,
+    drag_slider: i32, // 0=none, 1=vol, 2=bright
+    on_slider_hover: bool,
+    tracking_mouse: bool,
+
+    we_cfg_path: Option<PathBuf>,
+    last_we_cfg_mtime: Option<SystemTime>,
+    last_synced_wallpaper: Arc<Mutex<String>>,
+    wp_sync_busy: Arc<Mutex<bool>>,
+
+    mouse_hook: HHOOK,
+}
+
+static DASH_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static TOGGLE_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
+static LL_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static DASH_OPEN_ATOMIC: AtomicBool = AtomicBool::new(false);
+static DRAG_SLIDER_ATOMIC: AtomicBool = AtomicBool::new(false);
+static CARD_L_ATOMIC: AtomicI32 = AtomicI32::new(0);
+static CARD_T_ATOMIC: AtomicI32 = AtomicI32::new(0);
+static CARD_R_ATOMIC: AtomicI32 = AtomicI32::new(0);
+static CARD_B_ATOMIC: AtomicI32 = AtomicI32::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<DashApp>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut DashApp) -> R) -> Option<R> {
+    APP.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            b.as_mut().map(f)
+        } else {
+            None
+        }
+    })
+}
+
+fn build_themes() -> [DashTheme; 6] {
+    [
+        DashTheme {
+            name: "Авто (шпалери)",
+            swatch_color: Color::rgb(128, 224, 186),
+            is_liquid_glass: true,
+            bg_top: Color::argb(196, 15, 26, 24),
+            bg_bot: Color::argb(218, 10, 18, 16),
+            sub_top: Color::argb(38, 200, 245, 225),
+            sub_bot: Color::argb(15, 128, 224, 186),
+            rim_top: Color::argb(215, 220, 250, 238),
+            rim_mid: Color::argb(56, 128, 224, 186),
+            rim_bot: Color::argb(165, 200, 245, 225),
+            sub_rim: Color::argb(88, 210, 248, 232),
+            accent1: Color::argb(225, 128, 224, 186),
+            accent2: Color::argb(248, 220, 250, 238),
+            cpu_col: Color::rgb(128, 224, 186),
+            ram_col: Color::rgb(148, 212, 255),
+            bat_col: Color::rgb(142, 242, 188),
+            text_main: Color::WHITE,
+            text_sub: Color::argb(205, 210, 240, 228),
+        },
+        DashTheme {
+            name: "Liquid Glass",
+            swatch_color: Color::rgb(224, 240, 255),
+            is_liquid_glass: true,
+            bg_top: Color::argb(172, 16, 22, 34),
+            bg_bot: Color::argb(196, 10, 14, 24),
+            sub_top: Color::argb(36, 255, 255, 255),
+            sub_bot: Color::argb(14, 210, 232, 255),
+            rim_top: Color::argb(225, 255, 255, 255),
+            rim_mid: Color::argb(54, 215, 236, 255),
+            rim_bot: Color::argb(185, 255, 255, 255),
+            sub_rim: Color::argb(95, 255, 255, 255),
+            accent1: Color::argb(205, 195, 232, 255),
+            accent2: Color::argb(248, 255, 255, 255),
+            cpu_col: Color::rgb(130, 215, 255),
+            ram_col: Color::rgb(198, 160, 255),
+            bat_col: Color::rgb(142, 242, 188),
+            text_main: Color::WHITE,
+            text_sub: Color::argb(205, 224, 238, 255),
+        },
+        DashTheme {
+            name: "Aether Eclipse",
+            swatch_color: Color::rgb(245, 169, 66),
+            is_liquid_glass: false,
+            bg_top: Color::argb(236, 19, 14, 32),
+            bg_bot: Color::argb(244, 11, 8, 20),
+            sub_top: Color::argb(34, 180, 142, 242),
+            sub_bot: Color::argb(14, 245, 169, 66),
+            rim_top: Color::argb(175, 245, 169, 66),
+            rim_mid: Color::argb(55, 180, 142, 242),
+            rim_bot: Color::argb(125, 180, 142, 242),
+            sub_rim: Color::argb(65, 210, 185, 255),
+            accent1: Color::argb(230, 180, 142, 242),
+            accent2: Color::argb(248, 245, 169, 66),
+            cpu_col: Color::rgb(245, 169, 66),
+            ram_col: Color::rgb(180, 142, 242),
+            bat_col: Color::rgb(166, 227, 161),
+            text_main: Color::rgb(250, 246, 255),
+            text_sub: Color::rgb(196, 184, 224),
+        },
+        DashTheme {
+            name: "Misty Forest",
+            swatch_color: Color::rgb(110, 205, 152),
+            is_liquid_glass: true,
+            bg_top: Color::argb(210, 15, 28, 24),
+            bg_bot: Color::argb(228, 10, 19, 16),
+            sub_top: Color::argb(36, 186, 240, 212),
+            sub_bot: Color::argb(14, 110, 185, 150),
+            rim_top: Color::argb(190, 209, 250, 229),
+            rim_mid: Color::argb(52, 134, 239, 172),
+            rim_bot: Color::argb(140, 167, 243, 208),
+            sub_rim: Color::argb(72, 187, 247, 208),
+            accent1: Color::argb(215, 110, 215, 165),
+            accent2: Color::argb(245, 209, 250, 229),
+            cpu_col: Color::rgb(134, 239, 172),
+            ram_col: Color::rgb(125, 211, 252),
+            bat_col: Color::rgb(253, 224, 71),
+            text_main: Color::rgb(242, 252, 246),
+            text_sub: Color::rgb(182, 218, 200),
+        },
+        DashTheme {
+            name: "Catppuccin Mocha",
+            swatch_color: Color::rgb(203, 166, 247),
+            is_liquid_glass: false,
+            bg_top: Color::argb(238, 30, 30, 46),
+            bg_bot: Color::argb(245, 24, 24, 37),
+            sub_top: Color::argb(46, 69, 71, 90),
+            sub_bot: Color::argb(28, 49, 50, 68),
+            rim_top: Color::argb(170, 203, 166, 247),
+            rim_mid: Color::argb(55, 137, 180, 250),
+            rim_bot: Color::argb(140, 250, 179, 135),
+            sub_rim: Color::argb(68, 180, 190, 254),
+            accent1: Color::argb(230, 203, 166, 247),
+            accent2: Color::argb(245, 250, 179, 135),
+            cpu_col: Color::rgb(137, 220, 235),
+            ram_col: Color::rgb(203, 166, 247),
+            bat_col: Color::rgb(166, 227, 161),
+            text_main: Color::rgb(205, 214, 244),
+            text_sub: Color::rgb(166, 173, 200),
+        },
+        DashTheme {
+            name: "Tokyo Night",
+            swatch_color: Color::rgb(122, 162, 247),
+            is_liquid_glass: false,
+            bg_top: Color::argb(238, 20, 24, 39),
+            bg_bot: Color::argb(245, 15, 17, 28),
+            sub_top: Color::argb(40, 65, 92, 160),
+            sub_bot: Color::argb(18, 36, 46, 82),
+            rim_top: Color::argb(185, 125, 207, 255),
+            rim_mid: Color::argb(55, 122, 162, 247),
+            rim_bot: Color::argb(150, 187, 154, 247),
+            sub_rim: Color::argb(72, 122, 162, 247),
+            accent1: Color::argb(230, 122, 162, 247),
+            accent2: Color::argb(248, 125, 207, 255),
+            cpu_col: Color::rgb(125, 207, 255),
+            ram_col: Color::rgb(187, 154, 247),
+            bat_col: Color::rgb(158, 206, 106),
+            text_main: Color::rgb(215, 226, 255),
+            text_sub: Color::rgb(154, 165, 206),
+        },
+    ]
+}
+
+fn make_tray_icon() -> Option<HICON> {
+    let bmp = Bitmap::new_argb(32, 32)?;
+    let g = Graphics::from_bitmap(&bmp)?;
+    g.clear_transparent_and_setup();
+    let bg = SolidBrush::new(Color::argb(245, 22, 28, 40));
+    g.fill_ellipse_i(&bg, RectI::new(1, 1, 30, 30));
+    let rim = Pen::new(Color::argb(240, 220, 240, 255), 2.2);
+    g.draw_ellipse_i(&rim, RectI::new(3, 3, 26, 26));
+    let dot = SolidBrush::new(Color::WHITE);
+    g.fill_ellipse_i(&dot, RectI::new(9, 10, 6, 6));
+    g.fill_ellipse_i(&dot, RectI::new(17, 10, 6, 6));
+    g.fill_ellipse_i(&dot, RectI::new(9, 17, 6, 6));
+    g.fill_ellipse_i(&dot, RectI::new(17, 17, 6, 6));
+    bmp.to_hicon()
+}
+
+fn sample_accent(bmp: &Bitmap) -> Color {
+    let mut r: i64 = 0;
+    let mut g: i64 = 0;
+    let mut b: i64 = 0;
+    let mut c: i64 = 0;
+    let step = (bmp.width() / 10).max(1);
+    let mut y = 0;
+    while y < bmp.height() {
+        let mut x = 0;
+        while x < bmp.width() {
+            let px = bmp.get_pixel(x, y);
+            let mx = px.r().max(px.g()).max(px.b());
+            if mx >= 45 {
+                r += px.r() as i64;
+                g += px.g() as i64;
+                b += px.b() as i64;
+                c += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if c == 0 {
+        return Color::rgb(145, 200, 255);
+    }
+    Color::rgb(
+        (r / c).clamp(90, 255) as u8,
+        (g / c).clamp(90, 255) as u8,
+        (b / c).clamp(100, 255) as u8,
+    )
+}
+
+// --- Wallpaper Engine Auto-Sync & Lock Screen Updater ---
+
+fn find_wallpaper_engine_dir() -> Option<PathBuf> {
+    if let Some(inst) = reg_read_hkcu_string("Software\\WallpaperEngine", "installDirectory") {
+        let p = PathBuf::from(&inst);
+        if p.is_dir() {
+            return Some(p);
+        }
+        // installDirectory sometimes points to wallpaper32.exe/wallpaper64.exe
+        if let Some(parent) = p.parent() {
+            if parent.join("config.json").exists() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(sp) = reg_read_hkcu_string("Software\\Valve\\Steam", "SteamPath") {
+        let cand = PathBuf::from(sp.replace('/', "\\"))
+            .join("steamapps")
+            .join("common")
+            .join("wallpaper_engine");
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    let def = PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine");
+    if def.is_dir() {
+        Some(def)
+    } else {
+        None
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    if from >= haystack.len() {
+        return None;
+    }
+    let sub = &haystack[from..];
+    let n_lower = needle.to_ascii_lowercase();
+    sub.to_ascii_lowercase()
+        .find(&n_lower)
+        .map(|off| from + off)
+}
+
+fn read_active_wallpaper_file_from_config(cfg_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let sw_idx = find_ascii_ci(&raw, "\"selectedwallpapers\"", 0).unwrap_or(0);
+    let mon_idx = find_ascii_ci(&raw, "\"Monitor0\"", sw_idx)?;
+    let f_idx = find_ascii_ci(&raw, "\"file\"", mon_idx)?;
+    let after_file = &raw[f_idx + 6..];
+    let colon = after_file.find(':')?;
+    let after_colon = &after_file[colon + 1..];
+    let s1 = after_colon.find('"')?;
+    let rest = &after_colon[s1 + 1..];
+
+    // Parse JSON string handling escaped backslashes/slashes
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            break;
+        }
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                match esc {
+                    '\\' | '/' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                }
+            }
+        } else if ch == '/' {
+            out.push('\\');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn extract_largest_image_from_pkg(pkg_path: &Path) -> Option<Bitmap> {
+    let meta = std::fs::metadata(pkg_path).ok()?;
+    let file_len = meta.len();
+    if file_len <= 64 || file_len > 180 * 1024 * 1024 {
+        return None;
+    }
+    let b = std::fs::read(pkg_path).ok()?;
+    if b.len() < 32 {
+        return None;
+    }
+
+    let mut best_offset: Option<usize> = None;
+    let mut best_len: usize = 0;
+    let mut best_pixels: i64 = 0;
+
+    let mut i = 0usize;
+    while i + 24 < b.len() {
+        // PNG signature: 89 50 4E 47 0D 0A
+        if b[i] == 0x89
+            && b[i + 1] == 0x50
+            && b[i + 2] == 0x4E
+            && b[i + 3] == 0x47
+            && b[i + 4] == 0x0D
+            && b[i + 5] == 0x0A
+        {
+            let decl_len = if i >= 4 {
+                i32::from_le_bytes([b[i - 4], b[i - 3], b[i - 2], b[i - 1]]) as isize
+            } else {
+                0
+            };
+            let mut len = 0usize;
+            if decl_len > 64
+                && i + (decl_len as usize) <= b.len()
+                && b[i + (decl_len as usize) - 8] == 0x49
+                && b[i + (decl_len as usize) - 7] == 0x45
+            {
+                len = decl_len as usize;
+            } else {
+                let mut j = i + 32;
+                while j + 8 < b.len() {
+                    if b[j] == 0x49
+                        && b[j + 1] == 0x45
+                        && b[j + 2] == 0x4E
+                        && b[j + 3] == 0x44
+                        && b[j + 4] == 0xAE
+                    {
+                        len = (j + 8) - i;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            if len > 4096 && i + len <= b.len() {
+                let w = u32::from_be_bytes([b[i + 16], b[i + 17], b[i + 18], b[i + 19]]) as i64;
+                let h = u32::from_be_bytes([b[i + 20], b[i + 21], b[i + 22], b[i + 23]]) as i64;
+                let px = w.saturating_mul(h);
+                if w >= 400 && h >= 400 && px > best_pixels {
+                    best_pixels = px;
+                    best_offset = Some(i);
+                    best_len = len;
+                }
+                i += len;
+                continue;
+            }
+        } else if b[i] == 0xFF
+            && b[i + 1] == 0xD8
+            && b[i + 2] == 0xFF
+            && (b[i + 3] == 0xE0 || b[i + 3] == 0xE1 || b[i + 3] == 0xDB)
+        {
+            let decl_len = if i >= 4 {
+                i32::from_le_bytes([b[i - 4], b[i - 3], b[i - 2], b[i - 1]]) as isize
+            } else {
+                0
+            };
+            if decl_len > 4096 && i + (decl_len as usize) <= b.len() {
+                let dlen = decl_len as usize;
+                if let Some(probe) = Bitmap::from_bytes(&b[i..i + dlen]) {
+                    let px = (probe.width() as i64) * (probe.height() as i64);
+                    if probe.width() >= 400 && probe.height() >= 400 && px > best_pixels {
+                        best_pixels = px;
+                        best_offset = Some(i);
+                        best_len = dlen;
+                    }
+                    i += dlen;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let off = best_offset?;
+    Bitmap::from_bytes(&b[off..off + best_len])
+}
+
+fn load_best_wallpaper_bitmap(active_file: &str) -> Option<Bitmap> {
+    let active_path = Path::new(active_file);
+    let dir = active_path.parent();
+    let lower = active_file.to_lowercase();
+
+    let pkg_path = if lower.ends_with(".pkg") {
+        Some(active_path.to_path_buf())
+    } else {
+        dir.map(|d| d.join("scene.pkg"))
+    };
+
+    if let Some(ref pkg) = pkg_path {
+        if pkg.is_file() {
+            if let Some(bmp) = extract_largest_image_from_pkg(pkg) {
+                return Some(bmp);
+            }
+        }
+    }
+
+    if active_path.is_file()
+        && (lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png"))
+    {
+        if let Some(bmp) = Bitmap::from_file(active_path) {
+            return Some(bmp);
+        }
+    }
+
+    if let Some(d) = dir {
+        if d.is_dir() {
+            let mut best_img: Option<PathBuf> = None;
+            let mut best_len: u64 = 0;
+            if let Ok(entries) = std::fs::read_dir(d) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+                        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len > best_len {
+                            best_len = len;
+                            best_img = Some(p);
+                        }
+                    }
+                }
+            }
+            if best_img.is_none() {
+                let gif = d.join("preview.gif");
+                if gif.is_file() {
+                    best_img = Some(gif);
+                }
+            }
+            if let Some(img) = best_img {
+                return Bitmap::from_file(&img);
+            }
+        }
+    }
+    None
+}
+
+fn build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> DashTheme {
+    let mut sum_r: i64 = 0;
+    let mut sum_g: i64 = 0;
+    let mut sum_b: i64 = 0;
+    let mut cnt: i64 = 0;
+    let mut acc_r: i64 = 0;
+    let mut acc_g: i64 = 0;
+    let mut acc_b: i64 = 0;
+    let mut acc_w: i64 = 0;
+
+    let step_x = (bmp.width() / 32).max(1);
+    let step_y = (bmp.height() / 20).max(1);
+
+    let mut y = 0;
+    while y < bmp.height() {
+        let mut x = 0;
+        while x < bmp.width() {
+            let c = bmp.get_pixel(x, y);
+            sum_r += c.r() as i64;
+            sum_g += c.g() as i64;
+            sum_b += c.b() as i64;
+            cnt += 1;
+
+            let max = c.r().max(c.g()).max(c.b()) as i64;
+            let min = c.r().min(c.g()).min(c.b()) as i64;
+            let sat = max - min;
+            if max > 18 && max < 252 {
+                let w = 1 + (sat * sat) / 140;
+                acc_r += (c.r() as i64) * w;
+                acc_g += (c.g() as i64) * w;
+                acc_b += (c.b() as i64) * w;
+                acc_w += w;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let avg_r = if cnt > 0 { (sum_r / cnt) as i32 } else { 18 };
+    let avg_g = if cnt > 0 { (sum_g / cnt) as i32 } else { 20 };
+    let avg_b = if cnt > 0 { (sum_b / cnt) as i32 } else { 26 };
+
+    let ar = if acc_w > 0 { (acc_r / acc_w) as i32 } else { 200 };
+    let ag = if acc_w > 0 { (acc_g / acc_w) as i32 } else { 215 };
+    let ab = if acc_w > 0 { (acc_b / acc_w) as i32 } else { 235 };
+
+    let a_max = ar.max(ag).max(ab).max(1) as f64;
+    let boost = (236.0 / a_max).min(3.2);
+    let br = ((ar as f64 * boost).round() as i32).clamp(36, 255);
+    let bg = ((ag as f64 * boost).round() as i32).clamp(36, 255);
+    let bb = ((ab as f64 * boost).round() as i32).clamp(36, 255);
+
+    let dr = ((avg_r as f64 * 0.12 + br as f64 * 0.08) as i32 + 6).clamp(10, 38);
+    let dg = ((avg_g as f64 * 0.12 + bg as f64 * 0.08) as i32 + 6).clamp(10, 38);
+    let db = ((avg_b as f64 * 0.12 + bb as f64 * 0.08) as i32 + 8).clamp(12, 42);
+
+    let accent = Color::rgb(br as u8, bg as u8, bb as u8);
+    let sr = (br + 42).min(255) as u8;
+    let sg = (bg + 42).min(255) as u8;
+    let sb = (bb + 42).min(255) as u8;
+
+    DashTheme {
+        name: "Авто (шпалери)",
+        swatch_color: accent,
+        is_liquid_glass: true,
+        bg_top: Color::argb(204, dr as u8, dg as u8, db as u8),
+        bg_bot: Color::argb(
+            224,
+            (dr - 5).max(6) as u8,
+            (dg - 5).max(6) as u8,
+            (db - 5).max(8) as u8,
+        ),
+        sub_top: Color::argb(40, sr, sg, sb),
+        sub_bot: Color::argb(16, br as u8, bg as u8, bb as u8),
+        rim_top: Color::argb(220, sr, sg, sb),
+        rim_mid: Color::argb(65, br as u8, bg as u8, bb as u8),
+        rim_bot: Color::argb(170, sr, sg, sb),
+        sub_rim: Color::argb(95, sr, sg, sb),
+        accent1: Color::argb(230, br as u8, bg as u8, bb as u8),
+        accent2: Color::argb(248, sr, sg, sb),
+        cpu_col: accent,
+        ram_col: Color::rgb(sr, sg, sb),
+        bat_col: Color::rgb(142, 242, 188),
+        text_main: Color::WHITE,
+        text_sub: Color::argb(
+            215,
+            ((br + 460) / 3).min(255) as u8,
+            ((bg + 460) / 3).min(255) as u8,
+            ((bb + 460) / 3).min(255) as u8,
+        ),
+    }
+}
+
+fn wait_winrt_action(act: IAsyncAction, timeout_ms: u64) {
+    if act.Status().ok() == Some(AsyncStatus::Completed) {
+        return;
+    }
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let pair2 = Arc::clone(&pair);
+    let _ = act.SetCompleted(&AsyncActionCompletedHandler::new(move |_, _| {
+        if let Ok(mut d) = pair2.0.lock() {
+            *d = true;
+            pair2.1.notify_all();
+        }
+        Ok(())
+    }));
+    if act.Status().ok() == Some(AsyncStatus::Completed) {
+        return;
+    }
+    if let Ok(guard) = pair.0.lock() {
+        let _ = pair
+            .1
+            .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |d| !*d);
+    };
+}
+
+fn save_and_apply_lock_screen_bitmap(bmp: &Bitmap) {
+    let Some(pics) = my_pictures_dir() else {
+        return;
+    };
+    let ls_dir = pics.join("AetherLockScreen");
+    let _ = std::fs::create_dir_all(&ls_dir);
+    let out_path = ls_dir.join(format!("lockscreen_{}.jpg", unix_millis_stamp()));
+
+    let mon = primary_screen_bounds();
+    let target_w = mon.width.max(1920);
+    let target_h = mon.height.max(1080);
+
+    let Some(wide) = Bitmap::new_rgb24(target_w, target_h) else {
+        return;
+    };
+    if let Some(g) = Graphics::from_bitmap(&wide) {
+        g.clear_transparent_and_setup();
+        g.set_smoothing(SMOOTHING_HIGH_QUALITY);
+        let sc = (target_w as f64 / bmp.width().max(1) as f64)
+            .max(target_h as f64 / bmp.height().max(1) as f64);
+        let dw = (bmp.width() as f64 * sc).round() as i32;
+        let dh = (bmp.height() as f64 * sc).round() as i32;
+        let dx = (target_w - dw) / 2;
+        let dy = (target_h - dh) / 2;
+        g.draw_image_rect(bmp, RectI::new(dx, dy, dw, dh));
+    }
+    if !wide.save_jpeg(&out_path) {
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&ls_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p != out_path {
+                if let Some(name) = p.file_name().map(|n| n.to_string_lossy()) {
+                    if name.starts_with("lockscreen_") && name.ends_with(".jpg") {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    let path_str = out_path.to_string_lossy().into_owned();
+    if let Ok(op) = StorageFile::GetFileFromPathAsync(&HSTRING::from(path_str)) {
+        if let Some(sf) = wait_winrt_op(op, 5000) {
+            if let Ok(act) = LockScreen::SetImageFileAsync(&sf) {
+                wait_winrt_action(act, 6000);
+            }
+        }
+    }
+}
+
+impl DashApp {
+    fn s(&self, v: f32) -> i32 {
+        scale(v, self.dpi)
+    }
+
+    fn current_theme(&self) -> DashTheme {
+        let idx = self.cfg.theme_index.min(self.themes.len() - 1);
+        self.themes[idx].clone()
+    }
+
+    fn load_config(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.cfg_path) {
+            if let Ok(c) = serde_json::from_str::<DashboardConfig>(&raw) {
+                self.cfg.theme_index = c.theme_index.min(self.themes.len() - 1);
+                return;
+            }
+        }
+        self.cfg = DashboardConfig::default();
+    }
+
+    fn save_config(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.cfg) {
+            let _ = std::fs::write(&self.cfg_path, json);
+        }
+    }
+
+    fn select_theme(&mut self, idx: usize) {
+        self.cfg.theme_index = idx.min(self.themes.len() - 1);
+        self.save_config();
+        if self.is_open && !self.is_animating {
+            self.render_dashboard(self.open_x);
+        }
+    }
+
+    fn request_live_sample(&self) {
+        let read_brightness = self
+            .last_bright_write
+            .map(|t| t.elapsed() > Duration::from_millis(800))
+            .unwrap_or(true);
+        let _ = self
+            .worker_tx
+            .send(WorkerCmd::Sample { read_brightness });
+    }
+
+    fn spawn_weather_fetch(&self) {
+        let hwnd_val = self.hwnd.0 as isize;
+        let slot = Arc::clone(&self.latest_weather);
+        std::thread::spawn(move || {
+            let res = fetch_wttr_weather();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res.unwrap_or_default());
+            }
+            let target = HWND(hwnd_val as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(target, WM_APP_WEATHER, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn spawn_wallpaper_sync(&self) {
+        let Some(cfg_path) = self.we_cfg_path.clone() else {
+            return;
+        };
+        if let Ok(mut busy) = self.wp_sync_busy.lock() {
+            if *busy {
+                return;
+            }
+            *busy = true;
+        }
+        let busy_flag = Arc::clone(&self.wp_sync_busy);
+        let last_wp = Arc::clone(&self.last_synced_wallpaper);
+        let adaptive_slot = Arc::clone(&self.latest_adaptive);
+        let hwnd_val = self.hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            if let Some(active_file) = read_active_wallpaper_file_from_config(&cfg_path) {
+                let changed = if let Ok(mut prev) = last_wp.lock() {
+                    let diff = !prev.eq_ignore_ascii_case(&active_file);
+                    *prev = active_file.clone();
+                    diff
+                } else {
+                    false
+                };
+
+                if let Some(bmp) = load_best_wallpaper_bitmap(&active_file) {
+                    let adaptive = build_adaptive_theme_from_bitmap(&bmp);
+                    if let Ok(mut slot) = adaptive_slot.lock() {
+                        *slot = Some(adaptive);
+                    }
+                    let target = HWND(hwnd_val as *mut std::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(target, WM_APP_ADAPTIVE_THEME, WPARAM(0), LPARAM(0));
+                    }
+                    if changed {
+                        save_and_apply_lock_screen_bitmap(&bmp);
+                    }
+                }
+            }
+            if let Ok(mut b) = busy_flag.lock() {
+                *b = false;
+            }
+        });
+    }
+
+    fn update_cover(&mut self, bytes: Option<&[u8]>) {
+        self.cover_bmp = None;
+        self.cover_accent = Color::rgb(145, 200, 255);
+        let Some(raw_bytes) = bytes else {
+            return;
+        };
+        let Some(raw) = Bitmap::from_bytes(raw_bytes) else {
+            return;
+        };
+        let sz = self.s(58.0);
+        let Some(res) = Bitmap::new_argb(sz, sz) else {
+            return;
+        };
+        if let Some(g) = Graphics::from_bitmap(&res) {
+            g.clear_transparent_and_setup();
+            let m = raw.width().min(raw.height());
+            g.draw_image_crop(
+                &res_crop_target(&raw, sz),
+                RectI::new(0, 0, sz, sz),
+                RectI::new((raw.width() - m) / 2, (raw.height() - m) / 2, m, m),
+            );
+        }
+        self.cover_accent = sample_accent(&res);
+        self.cover_bmp = Some(res);
+    }
+
+    // --- Outside-Click Hook ---
+
+    fn install_outside_click_hook(&mut self) {
+        if !self.mouse_hook.is_invalid() {
+            return;
+        }
+        unsafe {
+            let hmod = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) {
+                self.mouse_hook = h;
+                LL_HOOK_ATOMIC.store(h.0 as isize, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn remove_outside_click_hook(&mut self) {
+        if !self.mouse_hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.mouse_hook);
+            }
+            self.mouse_hook = HHOOK::default();
+            LL_HOOK_ATOMIC.store(0, Ordering::Relaxed);
+        }
+    }
+
+    // --- Open / Close Animation ---
+
+    fn toggle_open(&mut self) {
+        if self.is_open {
+            self.slide_close();
+        } else {
+            self.slide_open();
+        }
+    }
+
+    fn slide_open(&mut self) {
+        if self.is_open && !self.is_animating {
+            return;
+        }
+        let wa = primary_working_area();
+        let mon = primary_screen_bounds();
+        self.open_x = wa.right() - self.card_w - self.pad - self.s(14.0);
+        self.closed_x = mon.right() + self.s(12.0);
+        self.top_y = wa.top() + self.s(12.0) - self.pad;
+
+        CARD_L_ATOMIC.store(self.open_x + self.pad, Ordering::Relaxed);
+        CARD_T_ATOMIC.store(self.top_y + self.pad, Ordering::Relaxed);
+        CARD_R_ATOMIC.store(self.open_x + self.pad + self.card_w, Ordering::Relaxed);
+        CARD_B_ATOMIC.store(self.top_y + self.pad + self.card_h, Ordering::Relaxed);
+
+        let (v, m) = get_master_volume();
+        self.vol_pct = v;
+        self.vol_muted = m;
+        self.request_live_sample();
+
+        self.render_dashboard(self.closed_x);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.closed_x,
+                self.top_y,
+                self.width,
+                self.height,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 7, None);
+            let _ = SetTimer(self.hwnd, TIMER_LIVE, 950, None);
+        }
+
+        self.is_open = true;
+        DASH_OPEN_ATOMIC.store(true, Ordering::Relaxed);
+        self.anim_opening = true;
+        self.anim_start = Instant::now();
+        self.is_animating = true;
+        self.install_outside_click_hook();
+    }
+
+    fn slide_close(&mut self) {
+        if !self.is_open {
+            return;
+        }
+        self.is_open = false;
+        DASH_OPEN_ATOMIC.store(false, Ordering::Relaxed);
+        DRAG_SLIDER_ATOMIC.store(false, Ordering::Relaxed);
+        self.anim_opening = false;
+        self.drag_slider = 0;
+        self.hover_id = 0;
+        self.remove_outside_click_hook();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_LIVE);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 7, None);
+        }
+        self.anim_start = Instant::now();
+        self.is_animating = true;
+    }
+
+    fn on_anim_tick(&mut self) {
+        let dur = if self.anim_opening { 165.0 } else { 125.0 };
+        let t = ((self.anim_start.elapsed().as_secs_f64() * 1000.0) / dur).min(1.0);
+        let cur_x = if self.anim_opening {
+            let inv = 1.0 - t;
+            let eased = 1.0 - (inv * inv * inv * inv);
+            (self.closed_x as f64 + ((self.open_x - self.closed_x) as f64) * eased).round() as i32
+        } else {
+            let eased = t * t * t;
+            (self.open_x as f64 + ((self.closed_x - self.open_x) as f64) * eased).round() as i32
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                cur_x,
+                self.top_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        if t >= 1.0 {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+            self.is_animating = false;
+            if !self.anim_opening {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.back_buffer = None;
+            }
+        }
+    }
+
+    // --- Liquid Glass Dashboard Rendering ---
+
+    fn render_dashboard(&mut self, win_x: i32) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let need_new = match &self.back_buffer {
+            Some(b) => b.width() != self.width || b.height() != self.height,
+            None => true,
+        };
+        if need_new {
+            self.back_buffer = Bitmap::new(self.width, self.height);
+        }
+        let Some(bmp) = self.back_buffer.take() else {
+            return;
+        };
+
+        if let Some(g) = Graphics::from_bitmap(&bmp) {
+            g.clear_transparent_and_setup();
+
+            let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+            let rad = self.s(24.0);
+
+            for i in (1..=4).rev() {
+                let sp = self.s(i as f32 * 2.8);
+                let sr = RectI::new(
+                    card.x - sp / 2,
+                    card.y + self.s(i as f32 * 1.4),
+                    card.width + sp,
+                    card.height + sp / 2,
+                );
+                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                    let sb = SolidBrush::new(Color::argb(20, 3, 6, 14));
+                    g.fill_path(&sb, &p);
+                }
+            }
+
+            let th = self.current_theme();
+
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+                let scrim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    th.bg_top,
+                    th.bg_bot,
+                );
+                g.fill_rect_i(&scrim, card);
+
+                // Album-art chromatic glow near middle
+                if let Some(gp) = GraphicsPath::ellipse(
+                    card.x - self.s(40.0),
+                    card.y + self.s(90.0),
+                    self.s(280.0),
+                    self.s(220.0),
+                ) {
+                    let acc = self.cover_accent;
+                    let ca = if th.is_liquid_glass { 46 } else { 36 };
+                    if let Some(pgb) = PathGradientBrush::from_path(
+                        &gp,
+                        Color::argb(ca, acc.r(), acc.g(), acc.b()),
+                        Color::argb(0, acc.r(), acc.g(), acc.b()),
+                    ) {
+                        g.fill_path(&pgb, &gp);
+                    }
+                }
+
+                // Liquid Glass dome specular gradient
+                let top_sheen_a: u8 = if th.is_liquid_glass { 64 } else { 26 };
+                let bot_sheen_a: u8 = if th.is_liquid_glass { 26 } else { 10 };
+                let l_grad = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.x, card.bottom()),
+                    Color::argb(top_sheen_a, 255, 255, 255),
+                    Color::argb(bot_sheen_a, 210, 235, 255),
+                );
+                l_grad.set_blend(
+                    &[
+                        Color::argb(top_sheen_a, 255, 255, 255),
+                        Color::argb(top_sheen_a / 4, 240, 248, 255),
+                        Color::argb(bot_sheen_a / 3, 220, 238, 255),
+                        Color::argb(bot_sheen_a, 215, 236, 255),
+                    ],
+                    &[0.0, 0.22, 0.78, 1.0],
+                );
+                g.fill_rect_i(&l_grad, card);
+
+                if th.is_liquid_glass {
+                    let gloss = RectI::new(
+                        card.x + self.s(14.0),
+                        card.y + self.s(2.0),
+                        card.width - self.s(28.0),
+                        self.s(24.0),
+                    );
+                    if let Some(gp) = GraphicsPath::round_rect(gloss, self.s(12.0)) {
+                        let gb = LinearGradientBrush::new_i(
+                            PointI::new(gloss.x, gloss.y),
+                            PointI::new(gloss.x, gloss.bottom()),
+                            Color::argb(58, 255, 255, 255),
+                            Color::argb(0, 255, 255, 255),
+                        );
+                        g.fill_path(&gb, &gp);
+                    }
+                }
+
+                // --- MODULES ---
+                let mx = card.x + self.s(16.0);
+                let mw = card.width - self.s(32.0);
+                let mut y = card.y + self.s(16.0);
+
+                self.draw_header_and_weather(&g, &th, mx, y, mw);
+                y += self.s(54.0);
+
+                self.draw_week_calendar(&g, &th, RectI::new(mx, y, mw, self.s(54.0)));
+                y += self.s(64.0);
+
+                self.draw_media_card(&g, &th, RectI::new(mx, y, mw, self.s(96.0)));
+                y += self.s(106.0);
+
+                self.draw_system_gauges(&g, &th, RectI::new(mx, y, mw, self.s(86.0)));
+                y += self.s(96.0);
+
+                self.draw_sliders_card(&g, &th, RectI::new(mx, y, mw, self.s(88.0)));
+                y += self.s(98.0);
+
+                self.draw_quick_actions(&g, RectI::new(mx, y, mw, self.s(68.0)));
+                y += self.s(76.0);
+
+                self.draw_theme_bar(&g, &th, RectI::new(mx, y, mw, self.s(26.0)));
+
+                g.reset_clip();
+
+                let rim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    th.rim_top,
+                    th.rim_bot,
+                );
+                rim.set_blend(
+                    &[th.rim_top, th.rim_mid, th.rim_mid, th.rim_bot],
+                    &[0.0, 0.35, 0.65, 1.0],
+                );
+                let p = Pen::from_brush(&rim, (1.35 * self.dpi).max(1.0));
+                g.draw_path(&p, &card_path);
+            }
+        }
+
+        set_layered_bitmap(self.hwnd, &bmp, win_x, self.top_y);
+        self.back_buffer = Some(bmp);
+    }
+
+    fn draw_sub_glass(&self, g: &Graphics, th: &DashTheme, r: RectI, rad: i32) {
+        if let Some(p) = GraphicsPath::round_rect(r, rad) {
+            let b = LinearGradientBrush::new_i(
+                PointI::new(r.x, r.y),
+                PointI::new(r.x, r.bottom()),
+                th.sub_top,
+                th.sub_bot,
+            );
+            g.fill_path(&b, &p);
+            let rim = LinearGradientBrush::new_i(
+                PointI::new(r.x, r.y),
+                PointI::new(r.right(), r.bottom()),
+                th.sub_rim,
+                Color::argb(28, th.sub_rim.r(), th.sub_rim.g(), th.sub_rim.b()),
+            );
+            let pen = Pen::from_brush(&rim, 1.0);
+            g.draw_path(&pen, &p);
+        }
+    }
+
+    fn draw_header_and_weather(&self, g: &Graphics, th: &DashTheme, x: i32, y: i32, w: i32) {
+        let clock = LocalClock::now();
+        let f_time = Font::new("Segoe UI Light", 21.0);
+        let f_date = Font::new("Segoe UI", 8.5);
+        let f_weath = Font::new("Segoe UI Semibold", 8.2);
+        let wb = SolidBrush::new(Color::WHITE);
+        let sub_b = SolidBrush::new(Color::argb(205, 224, 238, 255));
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+
+        g.draw_string(
+            &clock.hh_mm(),
+            &f_time,
+            &wb,
+            RectF::new(
+                x as f32,
+                (y - self.s(4.0)) as f32,
+                self.s(130.0) as f32,
+                self.s(34.0) as f32,
+            ),
+            &sf_l,
+        );
+        g.draw_string(
+            &clock.uk_date_label(),
+            &f_date,
+            &sub_b,
+            RectF::new(
+                (x + self.s(2.0)) as f32,
+                (y + self.s(30.0)) as f32,
+                self.s(160.0) as f32,
+                self.s(18.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        let wp = RectI::new(
+            x + w - self.s(156.0),
+            y + self.s(6.0),
+            self.s(156.0),
+            self.s(30.0),
+        );
+        self.draw_sub_glass(g, th, wp, self.s(15.0));
+        g.draw_string(
+            &format!("☁ {}", self.weather_text),
+            &f_weath,
+            &wb,
+            RectF::new(
+                (wp.x + self.s(8.0)) as f32,
+                wp.y as f32,
+                (wp.width - self.s(16.0)) as f32,
+                wp.height as f32,
+            ),
+            &sf_c,
+        );
+    }
+
+    fn draw_week_calendar(&self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        let days = LocalClock::now().week_days_mon_to_sun();
+        const SHORT_UK: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
+
+        let col_w = (r.width - self.s(12.0)) / 7;
+        let f_dow = Font::new("Segoe UI", 7.4);
+        let f_day = Font::new("Segoe UI Semibold", 9.0);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+
+        for (i, &(day_num, is_today)) in days.iter().enumerate() {
+            let cx = r.x + self.s(6.0) + (i as i32) * col_w;
+            let cell = RectI::new(
+                cx + self.s(2.0),
+                r.y + self.s(5.0),
+                col_w - self.s(4.0),
+                r.height - self.s(10.0),
+            );
+
+            if is_today {
+                if let Some(tp) = GraphicsPath::round_rect(cell, self.s(10.0)) {
+                    let tb = LinearGradientBrush::new_i(
+                        PointI::new(cell.x, cell.y),
+                        PointI::new(cell.x, cell.bottom()),
+                        Color::argb(115, 255, 255, 255),
+                        Color::argb(48, 200, 230, 255),
+                    );
+                    let tpen = Pen::new(Color::argb(190, 255, 255, 255), 1.0);
+                    g.fill_path(&tb, &tp);
+                    g.draw_path(&tpen, &tp);
+                }
+            }
+
+            let db = SolidBrush::new(if is_today {
+                Color::WHITE
+            } else {
+                Color::argb(165, 210, 228, 250)
+            });
+            g.draw_string(
+                SHORT_UK[i],
+                &f_dow,
+                &db,
+                RectF::new(
+                    cell.x as f32,
+                    (cell.y + self.s(3.0)) as f32,
+                    cell.width as f32,
+                    self.s(15.0) as f32,
+                ),
+                &sf_c,
+            );
+            let nb = SolidBrush::new(if is_today {
+                Color::WHITE
+            } else {
+                Color::argb(230, 238, 250, 255)
+            });
+            g.draw_string(
+                &day_num.to_string(),
+                &f_day,
+                &nb,
+                RectF::new(
+                    cell.x as f32,
+                    (cell.y + self.s(18.0)) as f32,
+                    cell.width as f32,
+                    self.s(22.0) as f32,
+                ),
+                &sf_c,
+            );
+        }
+    }
+
+    fn draw_media_card(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(16.0));
+
+        let art_sz = self.s(58.0);
+        let art_r = RectI::new(r.x + self.s(12.0), r.y + self.s(14.0), art_sz, art_sz);
+        if let Some(ap) = GraphicsPath::round_rect(art_r, self.s(11.0)) {
+            let saved = g.save();
+            g.set_clip_path(&ap, COMBINE_MODE_INTERSECT);
+            if let Some(ref bmp) = self.cover_bmp {
+                g.draw_image_rect(bmp, art_r);
+            } else {
+                let fb = LinearGradientBrush::new_i(
+                    PointI::new(art_r.x, art_r.y),
+                    PointI::new(art_r.right(), art_r.bottom()),
+                    Color::argb(80, 255, 255, 255),
+                    Color::argb(24, 195, 225, 255),
+                );
+                g.fill_rect_i(&fb, art_r);
+                let fn_sym = Font::new("Segoe UI Symbol", 18.0);
+                let nb = SolidBrush::new(Color::WHITE);
+                let sf = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+                g.draw_string("♫", &fn_sym, &nb, RectF::from_rect(art_r), &sf);
+            }
+            g.restore(saved);
+            let bp = Pen::new(Color::argb(130, 255, 255, 255), 1.0);
+            g.draw_path(&bp, &ap);
+        }
+
+        let ix = art_r.right() + self.s(12.0);
+        let iw = r.right() - ix - self.s(12.0);
+        let f_t = Font::new("Segoe UI Semibold", 9.6);
+        let f_a = Font::new("Segoe UI", 8.2);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let tb = SolidBrush::new(Color::WHITE);
+        g.draw_string(
+            &self.media.title,
+            &f_t,
+            &tb,
+            RectF::new(
+                ix as f32,
+                (r.y + self.s(12.0)) as f32,
+                iw as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        let ab = SolidBrush::new(Color::argb(195, 220, 236, 255));
+        g.draw_string(
+            &self.media.artist,
+            &f_a,
+            &ab,
+            RectF::new(
+                ix as f32,
+                (r.y + self.s(31.0)) as f32,
+                iw as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        let cy = r.y + self.s(50.0);
+        let b_sz = self.s(24.0);
+        let p_sz = self.s(28.0);
+        self.r_prev = RectI::new(ix, cy + self.s(2.0), b_sz, b_sz);
+        self.r_play = RectI::new(self.r_prev.right() + self.s(8.0), cy, p_sz, p_sz);
+        self.r_next = RectI::new(
+            self.r_play.right() + self.s(8.0),
+            cy + self.s(2.0),
+            b_sz,
+            b_sz,
+        );
+
+        self.draw_media_skip(g, self.r_prev, false, self.hover_id == 1);
+        self.draw_media_play_orb(g, self.r_play, self.media.is_playing, self.hover_id == 2);
+        self.draw_media_skip(g, self.r_next, true, self.hover_id == 3);
+
+        let bar_h = self.s(3.5).max(2);
+        let bar = RectI::new(
+            r.x + self.s(12.0),
+            r.bottom() - self.s(10.0),
+            r.width - self.s(24.0),
+            bar_h,
+        );
+        if let Some(tp) = GraphicsPath::round_rect(bar, self.s(2.0)) {
+            let tr_b = SolidBrush::new(Color::argb(45, 255, 255, 255));
+            g.fill_path(&tr_b, &tp);
+        }
+        if self.media.duration_sec > 1.0 {
+            let frac = (self.media.live_position_sec() / self.media.duration_sec).clamp(0.0, 1.0);
+            if frac > 0.01 {
+                let fw = ((bar.width as f64 * frac).round() as i32).max(bar.height);
+                if let Some(fp) =
+                    GraphicsPath::round_rect(RectI::new(bar.x, bar.y, fw, bar.height), self.s(2.0))
+                {
+                    let fb = SolidBrush::new(Color::argb(240, 255, 255, 255));
+                    g.fill_path(&fb, &fp);
+                }
+            }
+        }
+    }
+
+    fn draw_media_play_orb(&self, g: &Graphics, r: RectI, playing: bool, hov: bool) {
+        let bg = LinearGradientBrush::new_i(
+            PointI::new(r.x, r.y),
+            PointI::new(r.x, r.bottom()),
+            Color::argb(if hov { 135 } else { 95 }, 255, 255, 255),
+            Color::argb(if hov { 65 } else { 38 }, 200, 230, 255),
+        );
+        g.fill_ellipse_i(&bg, r);
+        let rim = Pen::new(Color::argb(215, 255, 255, 255), 1.1);
+        g.draw_ellipse_i(&rim, r);
+
+        let b = SolidBrush::new(Color::WHITE);
+        let cx = r.x + r.width / 2;
+        let cy = r.y + r.height / 2;
+        if playing {
+            let bw = self.s(2.8).max(2);
+            let bh = self.s(9.5).max(4);
+            let gap = self.s(1.4).max(1);
+            g.fill_rect_i(&b, RectI::new(cx - bw - gap, cy - bh / 2, bw, bh));
+            g.fill_rect_i(&b, RectI::new(cx + gap, cy - bh / 2, bw, bh));
+        } else {
+            let cxf = cx as f32;
+            let cyf = cy as f32;
+            let d = self.dpi;
+            let tri = [
+                PointF::new(cxf - 2.8 * d, cyf - 4.8 * d),
+                PointF::new(cxf + 5.0 * d, cyf),
+                PointF::new(cxf - 2.8 * d, cyf + 4.8 * d),
+            ];
+            g.fill_polygon(&b, &tri);
+        }
+    }
+
+    fn draw_media_skip(&self, g: &Graphics, r: RectI, next: bool, hov: bool) {
+        if hov {
+            let hb = SolidBrush::new(Color::argb(48, 255, 255, 255));
+            g.fill_ellipse_i(&hb, r);
+        }
+        let cx = (r.x + r.width / 2) as f32;
+        let cy = (r.y + r.height / 2) as f32;
+        let d = self.dpi;
+        let b = SolidBrush::new(if hov {
+            Color::WHITE
+        } else {
+            Color::argb(220, 235, 248, 255)
+        });
+        if next {
+            let tri = [
+                PointF::new(cx - 4.2 * d, cy - 4.0 * d),
+                PointF::new(cx + 2.2 * d, cy),
+                PointF::new(cx - 4.2 * d, cy + 4.0 * d),
+            ];
+            g.fill_polygon(&b, &tri);
+            g.fill_rect_f(&b, RectF::new(cx + 2.8 * d, cy - 4.0 * d, 1.8 * d, 8.0 * d));
+        } else {
+            let tri = [
+                PointF::new(cx + 4.2 * d, cy - 4.0 * d),
+                PointF::new(cx - 2.2 * d, cy),
+                PointF::new(cx + 4.2 * d, cy + 4.0 * d),
+            ];
+            g.fill_polygon(&b, &tri);
+            g.fill_rect_f(&b, RectF::new(cx - 4.6 * d, cy - 4.0 * d, 1.8 * d, 8.0 * d));
+        }
+    }
+
+    fn draw_system_gauges(&self, g: &Graphics, th: &DashTheme, r: RectI) {
+        let gap = self.s(10.0);
+        let cw = (r.width - gap * 2) / 3;
+        self.draw_single_gauge(
+            g,
+            th,
+            RectI::new(r.x, r.y, cw, r.height),
+            "CPU",
+            self.cpu_pct,
+            th.cpu_col,
+        );
+        self.draw_single_gauge(
+            g,
+            th,
+            RectI::new(r.x + cw + gap, r.y, cw, r.height),
+            "RAM",
+            self.ram_pct,
+            th.ram_col,
+        );
+        self.draw_single_gauge(
+            g,
+            th,
+            RectI::new(r.x + (cw + gap) * 2, r.y, r.width - (cw + gap) * 2, r.height),
+            if self.bat_charging {
+                "⚡ БАТ"
+            } else {
+                "БАТАРЕЯ"
+            },
+            self.bat_pct,
+            th.bat_col,
+        );
+    }
+
+    fn draw_single_gauge(
+        &self,
+        g: &Graphics,
+        th: &DashTheme,
+        r: RectI,
+        label: &str,
+        pct: i32,
+        arc_col: Color,
+    ) {
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        let ring_sz = self.s(46.0);
+        let ring_r = RectI::new(r.x + (r.width - ring_sz) / 2, r.y + self.s(10.0), ring_sz, ring_sz);
+
+        let stroke_w = (4.2 * self.dpi).max(2.0);
+        let bg_pen = Pen::new(Color::argb(40, 255, 255, 255), stroke_w);
+        g.draw_arc(&bg_pen, ring_r, 0.0, 360.0);
+
+        let sweep = ((pct as f32 / 100.0) * 360.0).max(4.0);
+        let fg_pen = Pen::new(arc_col, stroke_w);
+        fg_pen.set_round_caps();
+        g.draw_arc(&fg_pen, ring_r, -90.0, sweep);
+
+        let f_val = Font::new("Segoe UI Semibold", 8.5);
+        let f_lbl = Font::new("Segoe UI", 7.4);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let vb = SolidBrush::new(Color::WHITE);
+        g.draw_string(
+            &format!("{}%", pct),
+            &f_val,
+            &vb,
+            RectF::from_rect(ring_r),
+            &sf_c,
+        );
+        let lb = SolidBrush::new(Color::argb(195, 220, 236, 255));
+        g.draw_string(
+            label,
+            &f_lbl,
+            &lb,
+            RectF::new(
+                r.x as f32,
+                (ring_r.bottom() + self.s(6.0)) as f32,
+                r.width as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_c,
+        );
+    }
+
+    fn draw_sliders_card(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(16.0));
+        let pad_x = self.s(14.0);
+        let row_h = r.height / 2;
+
+        let vr = RectI::new(
+            r.x + pad_x,
+            r.y + self.s(6.0),
+            r.width - pad_x * 2,
+            row_h - self.s(8.0),
+        );
+        self.r_vol_icon = RectI::new(vr.x, vr.y, self.s(26.0), vr.height);
+        self.r_vol_track = RectI::new(
+            vr.x + self.s(32.0),
+            vr.y + (vr.height - self.s(8.0)) / 2,
+            vr.width - self.s(74.0),
+            self.s(8.0),
+        );
+        self.draw_slider_row(
+            g,
+            th,
+            vr,
+            if self.vol_muted { "🔇" } else { "🔊" },
+            self.vol_pct,
+            self.r_vol_track,
+            self.hover_id == 4,
+        );
+
+        let br = RectI::new(
+            r.x + pad_x,
+            r.y + row_h + self.s(2.0),
+            r.width - pad_x * 2,
+            row_h - self.s(8.0),
+        );
+        self.r_bright_track = RectI::new(
+            br.x + self.s(32.0),
+            br.y + (br.height - self.s(8.0)) / 2,
+            br.width - self.s(74.0),
+            self.s(8.0),
+        );
+        self.draw_slider_row(g, th, br, "☀", self.bright_pct, self.r_bright_track, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider_row(
+        &self,
+        g: &Graphics,
+        th: &DashTheme,
+        row_r: RectI,
+        glyph: &str,
+        pct: i32,
+        track: RectI,
+        icon_hov: bool,
+    ) {
+        let f_g = Font::new("Segoe UI Symbol", 10.5);
+        let f_p = Font::new("Segoe UI Semibold", 8.2);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+
+        if icon_hov {
+            let hb = SolidBrush::new(Color::argb(42, 255, 255, 255));
+            g.fill_ellipse_i(
+                &hb,
+                RectI::new(row_r.x, row_r.y + self.s(2.0), self.s(24.0), self.s(24.0)),
+            );
+        }
+        let gb = SolidBrush::new(Color::WHITE);
+        g.draw_string(
+            glyph,
+            &f_g,
+            &gb,
+            RectF::new(
+                row_r.x as f32,
+                row_r.y as f32,
+                self.s(24.0) as f32,
+                row_r.height as f32,
+            ),
+            &sf_c,
+        );
+
+        if let Some(tp) = GraphicsPath::round_rect(track, track.height / 2) {
+            let tb = SolidBrush::new(Color::argb(46, 255, 255, 255));
+            g.fill_path(&tb, &tp);
+        }
+
+        let fw = ((track.width as f64 * (pct as f64 / 100.0)).round() as i32).max(track.height);
+        let fr = RectI::new(track.x, track.y, fw, track.height);
+        if let Some(fp) = GraphicsPath::round_rect(fr, track.height / 2) {
+            let fb = LinearGradientBrush::new_i(
+                PointI::new(track.x, track.y),
+                PointI::new(track.right(), track.y),
+                th.accent1,
+                th.accent2,
+            );
+            g.fill_path(&fb, &fp);
+        }
+
+        let td = self.s(14.0);
+        let tx =
+            track.x + (((track.width - td) as f64 * (pct as f64 / 100.0)).round() as i32);
+        let tr = RectI::new(tx, track.y + (track.height - td) / 2, td, td);
+        let th_b = SolidBrush::new(Color::WHITE);
+        let tp_pen = Pen::new(Color::argb(140, 180, 220, 255), 1.2);
+        g.fill_ellipse_i(&th_b, tr);
+        g.draw_ellipse_i(&tp_pen, tr);
+
+        let pb = SolidBrush::new(Color::argb(225, 235, 248, 255));
+        g.draw_string(
+            &format!("{}%", pct),
+            &f_p,
+            &pb,
+            RectF::new(
+                (track.right() + self.s(4.0)) as f32,
+                row_r.y as f32,
+                self.s(36.0) as f32,
+                row_r.height as f32,
+            ),
+            &sf_r,
+        );
+    }
+
+    fn draw_quick_actions(&mut self, g: &Graphics, r: RectI) {
+        const GLYPHS: [&str; 4] = ["✂", "⊞", "🔒", "☾"];
+        const LABELS: [&str; 4] = ["Скрин", "Стіл 2.0", "Блок", "Сон"];
+        let gap = self.s(9.0);
+        let tw = (r.width - gap * 3) / 4;
+
+        let f_g = Font::new("Segoe UI Symbol", 13.5);
+        let f_l = Font::new("Segoe UI", 7.8);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let gb = SolidBrush::new(Color::WHITE);
+        let lb = SolidBrush::new(Color::argb(220, 232, 246, 255));
+
+        for i in 0..4 {
+            let tile = RectI::new(r.x + (i as i32) * (tw + gap), r.y, tw, r.height);
+            self.r_actions[i] = tile;
+            let hov = self.hover_id == (10 + i as i32);
+
+            if let Some(tp) = GraphicsPath::round_rect(tile, self.s(14.0)) {
+                let bg = LinearGradientBrush::new_i(
+                    PointI::new(tile.x, tile.y),
+                    PointI::new(tile.x, tile.bottom()),
+                    Color::argb(if hov { 82 } else { 38 }, 255, 255, 255),
+                    Color::argb(if hov { 38 } else { 16 }, 200, 228, 255),
+                );
+                g.fill_path(&bg, &tp);
+                let rim = Pen::new(Color::argb(if hov { 190 } else { 88 }, 255, 255, 255), 1.1);
+                g.draw_path(&rim, &tp);
+            }
+
+            g.draw_string(
+                GLYPHS[i],
+                &f_g,
+                &gb,
+                RectF::new(
+                    tile.x as f32,
+                    (tile.y + self.s(8.0)) as f32,
+                    tile.width as f32,
+                    self.s(28.0) as f32,
+                ),
+                &sf_c,
+            );
+            g.draw_string(
+                LABELS[i],
+                &f_l,
+                &lb,
+                RectF::new(
+                    tile.x as f32,
+                    (tile.y + self.s(40.0)) as f32,
+                    tile.width as f32,
+                    self.s(18.0) as f32,
+                ),
+                &sf_c,
+            );
+        }
+    }
+
+    fn draw_theme_bar(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        let f = Font::new("Segoe UI Semibold", 7.8);
+        let tb = SolidBrush::new(th.text_sub);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        g.draw_string(
+            &format!("Тема: {}", th.name),
+            &f,
+            &tb,
+            RectF::new(
+                (r.x + self.s(4.0)) as f32,
+                r.y as f32,
+                self.s(175.0) as f32,
+                r.height as f32,
+            ),
+            &sf_l,
+        );
+
+        let dot_d = self.s(15.0);
+        let gap = self.s(9.0);
+        let count = self.themes.len() as i32;
+        let total_w = count * dot_d + (count - 1) * gap;
+        let sx = r.right() - self.s(4.0) - total_w;
+        let sy = r.y + (r.height - dot_d) / 2;
+
+        for i in 0..self.themes.len() {
+            let dr = RectI::new(sx + (i as i32) * (dot_d + gap), sy, dot_d, dot_d);
+            self.r_themes[i] = RectI::new(
+                dr.x - self.s(3.0),
+                dr.y - self.s(3.0),
+                dr.width + self.s(6.0),
+                dr.height + self.s(6.0),
+            );
+            let active = self.cfg.theme_index == i;
+            let hov = self.hover_id == (20 + i as i32);
+
+            let cb = SolidBrush::new(self.themes[i].swatch_color);
+            g.fill_ellipse_i(&cb, dr);
+
+            if active {
+                let ap = Pen::new(Color::WHITE, (1.8 * self.dpi).max(1.2));
+                let off = 2.2 * self.dpi;
+                g.draw_ellipse_f(
+                    &ap,
+                    RectF::new(
+                        dr.x as f32 - off,
+                        dr.y as f32 - off,
+                        dr.width as f32 + off * 2.0,
+                        dr.height as f32 + off * 2.0,
+                    ),
+                );
+            } else if hov {
+                let hp = Pen::new(Color::argb(165, 255, 255, 255), (1.2 * self.dpi).max(1.0));
+                let off = 1.2 * self.dpi;
+                g.draw_ellipse_f(
+                    &hp,
+                    RectF::new(
+                        dr.x as f32 - off,
+                        dr.y as f32 - off,
+                        dr.width as f32 + off * 2.0,
+                        dr.height as f32 + off * 2.0,
+                    ),
+                );
+            } else {
+                let bp = Pen::new(Color::argb(80, 255, 255, 255), 1.0);
+                g.draw_ellipse_i(&bp, dr);
+            }
+        }
+    }
+
+    fn hit_test(&self, pt: PointI) -> i32 {
+        if self.r_prev.contains_pt(pt) {
+            return 1;
+        }
+        if self.r_play.contains_pt(pt) {
+            return 2;
+        }
+        if self.r_next.contains_pt(pt) {
+            return 3;
+        }
+        if self.r_vol_icon.contains_pt(pt) {
+            return 4;
+        }
+        for i in 0..4 {
+            if self.r_actions[i].contains_pt(pt) {
+                return 10 + i as i32;
+            }
+        }
+        for i in 0..self.themes.len() {
+            if self.r_themes[i].contains_pt(pt) {
+                return 20 + i as i32;
+            }
+        }
+        0
+    }
+
+    fn expand_hit(&self, r: RectI) -> RectI {
+        RectI::new(
+            r.x - self.s(6.0),
+            r.y - self.s(10.0),
+            r.width + self.s(12.0),
+            r.height + self.s(20.0),
+        )
+    }
+
+    fn apply_slider_at(&mut self, slider_id: i32, mx: i32) {
+        let tr = if slider_id == 1 {
+            self.r_vol_track
+        } else {
+            self.r_bright_track
+        };
+        if tr.width <= 0 {
+            return;
+        }
+        let ratio = (((mx - tr.x) as f64) / (tr.width as f64)).clamp(0.0, 1.0);
+        let pct = (ratio * 100.0).round() as i32;
+        if slider_id == 1 {
+            self.vol_pct = pct;
+            self.vol_muted = pct == 0;
+            self.render_dashboard(self.open_x);
+            let _ = self.worker_tx.send(WorkerCmd::SetVol(pct));
+        } else if slider_id == 2 {
+            self.bright_pct = pct;
+            self.last_bright_write = Some(Instant::now());
+            self.render_dashboard(self.open_x);
+            let _ = self.worker_tx.send(WorkerCmd::SetBright(pct));
+        }
+    }
+}
+
+fn res_crop_target<'a>(raw: &'a Bitmap, _sz: i32) -> &'a Bitmap {
+    raw
+}
+
+// --- Low-Level Mouse Hook & Window Procs ---
+
+unsafe extern "system" fn low_level_mouse_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let next_hook = HHOOK(LL_HOOK_ATOMIC.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    if n_code >= 0
+        && DASH_OPEN_ATOMIC.load(Ordering::Relaxed)
+        && !DRAG_SLIDER_ATOMIC.load(Ordering::Relaxed)
+    {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let l = CARD_L_ATOMIC.load(Ordering::Relaxed);
+            let t = CARD_T_ATOMIC.load(Ordering::Relaxed);
+            let r = CARD_R_ATOMIC.load(Ordering::Relaxed);
+            let b = CARD_B_ATOMIC.load(Ordering::Relaxed);
+            let inside = info.pt.x >= l && info.pt.x < r && info.pt.y >= t && info.pt.y < b;
+            if !inside {
+                let hw = DASH_HWND_ATOMIC.load(Ordering::Relaxed);
+                if hw != 0 {
+                    let _ = PostMessageW(
+                        HWND(hw as *mut std::ffi::c_void),
+                        WM_APP_OUTSIDE_CLICK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    CallNextHookEx(next_hook, n_code, wparam, lparam)
+}
+
+fn unpack_pt(lparam: LPARAM) -> PointI {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    PointI::new(x, y)
+}
+
+unsafe extern "system" fn hotzone_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            with_app(|app| {
+                if !app.hot_zone.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.hot_zone.tracking_mouse = true;
+                    if !app.is_open && !any_mouse_button_down() {
+                        let _ = SetTimer(hwnd, TIMER_CORNER_DWELL, 180, None);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            let _ = KillTimer(hwnd, TIMER_CORNER_DWELL);
+            with_app(|app| {
+                app.hot_zone.tracking_mouse = false;
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let _ = KillTimer(hwnd, TIMER_CORNER_DWELL);
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_CORNER_DWELL {
+                let _ = KillTimer(hwnd, TIMER_CORNER_DWELL);
+                with_app(|app| {
+                    if app.is_open {
+                        return;
+                    }
+                    if !app.hot_zone.bounds.contains_pt(cursor_pos()) {
+                        return;
+                    }
+                    if any_mouse_button_down() {
+                        return;
+                    }
+                    if is_fullscreen_game_or_video_active(app.hwnd, hwnd) {
+                        return;
+                    }
+                    app.slide_open();
+                });
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn dash_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                with_app(|app| app.toggle_open());
+                return LRESULT(0);
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE {
+                with_app(|app| {
+                    if app.is_open && !app.is_animating && app.drag_slider == 0 {
+                        app.slide_close();
+                    }
+                });
+            }
+        }
+        WM_APP_OUTSIDE_CLICK => {
+            with_app(|app| {
+                if app.is_open && app.drag_slider == 0 {
+                    app.slide_close();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let tid = wparam.0;
+            with_app(|app| match tid {
+                TIMER_ANIM => app.on_anim_tick(),
+                TIMER_LIVE => {
+                    if app.is_open && !app.is_animating {
+                        app.request_live_sample();
+                    }
+                }
+                TIMER_WEATHER => app.spawn_weather_fetch(),
+                TIMER_WE_POLL => {
+                    if let Some(ref cfg_p) = app.we_cfg_path {
+                        if let Ok(meta) = std::fs::metadata(cfg_p) {
+                            if let Ok(wt) = meta.modified() {
+                                if app.last_we_cfg_mtime != Some(wt) {
+                                    app.last_we_cfg_mtime = Some(wt);
+                                    let _ = KillTimer(hwnd, TIMER_WP_DEBOUNCE);
+                                    let _ = SetTimer(hwnd, TIMER_WP_DEBOUNCE, 650, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                TIMER_WP_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_WP_DEBOUNCE);
+                    app.spawn_wallpaper_sync();
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_APP_WE_FS_EVENT => {
+            let _ = KillTimer(hwnd, TIMER_WP_DEBOUNCE);
+            let _ = SetTimer(hwnd, TIMER_WP_DEBOUNCE, 650, None);
+            return LRESULT(0);
+        }
+        WM_APP_LIVE_DATA => {
+            with_app(|app| {
+                let sample = app.latest_live.lock().ok().and_then(|mut g| g.take());
+                if let Some(s) = sample {
+                    app.cpu_pct = s.cpu_pct;
+                    app.ram_pct = s.ram_pct;
+                    app.bat_pct = s.bat_pct;
+                    app.bat_charging = s.bat_charging;
+                    if app.drag_slider != 1 {
+                        app.vol_pct = s.vol_pct;
+                        app.vol_muted = s.vol_muted;
+                    }
+                    if app.drag_slider != 2 {
+                        if let Some(br) = s.bright_pct {
+                            app.bright_pct = br;
+                        }
+                    }
+                    let changed = s.media.track_key != app.media.track_key;
+                    let thumb = s.media.thumb_bytes.clone();
+                    app.media = s.media;
+                    if changed || (app.cover_bmp.is_none() && thumb.is_some()) {
+                        app.update_cover(thumb.as_deref());
+                    }
+                    app.eq_phase += 0.85;
+                    if app.is_open && !app.is_animating {
+                        app.render_dashboard(app.open_x);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_WEATHER => {
+            with_app(|app| {
+                let res = app.latest_weather.lock().ok().and_then(|mut g| g.take());
+                if let Some(txt) = res {
+                    if !txt.is_empty() {
+                        app.weather_text = txt;
+                    } else if app.weather_text == "Завантаження..." {
+                        app.weather_text = "Погода офлайн".to_string();
+                    }
+                    if app.is_open && !app.is_animating {
+                        app.render_dashboard(app.open_x);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_ADAPTIVE_THEME => {
+            with_app(|app| {
+                let ad = app.latest_adaptive.lock().ok().and_then(|mut g| g.take());
+                if let Some(theme) = ad {
+                    app.themes[0] = theme;
+                    if app.is_open && !app.is_animating && app.cfg.theme_index == 0 {
+                        app.render_dashboard(app.open_x);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP {
+                with_app(|app| app.toggle_open());
+            } else if ev == WM_RBUTTONUP {
+                let mut entries = Vec::new();
+                with_app(|app| {
+                    entries.push(TrayMenuEntry::Item {
+                        id: 1,
+                        label: "Відкрити панель (Alt + S)".to_string(),
+                        checked: false,
+                    });
+                    let mut theme_items = Vec::new();
+                    for (i, th) in app.themes.iter().enumerate() {
+                        theme_items.push((
+                            100 + i as u32,
+                            th.name.to_string(),
+                            app.cfg.theme_index == i,
+                        ));
+                    }
+                    entries.push(TrayMenuEntry::SubMenu {
+                        label: "Тема оформлення".to_string(),
+                        items: theme_items,
+                    });
+                    entries.push(TrayMenuEntry::Item {
+                        id: 2,
+                        label: "Автозапуск із Windows".to_string(),
+                        checked: is_suite_autostart_enabled(),
+                    });
+                    entries.push(TrayMenuEntry::Item {
+                        id: 4,
+                        label: "Лаунчер і налаштування Suite".to_string(),
+                        checked: false,
+                    });
+                    entries.push(TrayMenuEntry::Separator);
+                    entries.push(TrayMenuEntry::Item {
+                        id: 3,
+                        label: "Вийти з панелі".to_string(),
+                        checked: false,
+                    });
+                });
+
+                if let Some(cmd) = show_tray_popup_menu(hwnd, &entries) {
+                    with_app(|app| match cmd {
+                        1 => app.toggle_open(),
+                        2 => {
+                            let cur = is_suite_autostart_enabled();
+                            set_suite_autostart_enabled(!cur);
+                        }
+                        3 => PostQuitMessage(0),
+                        4 => open_launcher_window(),
+                        100..=105 => app.select_theme((cmd - 100) as usize),
+                        _ => {}
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.tracking_mouse = true;
+                }
+                if !app.is_open || app.is_animating {
+                    return;
+                }
+                if app.drag_slider != 0 {
+                    app.apply_slider_at(app.drag_slider, pt.x);
+                    return;
+                }
+                let h = app.hit_test(pt);
+                app.on_slider_hover = app.expand_hit(app.r_vol_track).contains_pt(pt)
+                    || app.expand_hit(app.r_bright_track).contains_pt(pt);
+                USE_HAND_ATOMIC.store(h != 0 || app.on_slider_hover, Ordering::Relaxed);
+                if h != app.hover_id {
+                    app.hover_id = h;
+                    app.render_dashboard(app.open_x);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            USE_HAND_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                app.tracking_mouse = false;
+                app.on_slider_hover = false;
+                if app.drag_slider == 0 && app.hover_id != 0 {
+                    app.hover_id = 0;
+                    if app.is_open && !app.is_animating {
+                        app.render_dashboard(app.open_x);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let hand = USE_HAND_ATOMIC.load(Ordering::Relaxed)
+                || DRAG_SLIDER_ATOMIC.load(Ordering::Relaxed);
+            if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                let _ = SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                if !app.is_open || app.is_animating {
+                    return;
+                }
+                if app.expand_hit(app.r_vol_track).contains_pt(pt) {
+                    app.drag_slider = 1;
+                    DRAG_SLIDER_ATOMIC.store(true, Ordering::Relaxed);
+                    let _ = SetCapture(hwnd);
+                    app.apply_slider_at(1, pt.x);
+                    return;
+                }
+                if app.expand_hit(app.r_bright_track).contains_pt(pt) {
+                    app.drag_slider = 2;
+                    DRAG_SLIDER_ATOMIC.store(true, Ordering::Relaxed);
+                    let _ = SetCapture(hwnd);
+                    app.apply_slider_at(2, pt.x);
+                    return;
+                }
+
+                let h = app.hit_test(pt);
+                match h {
+                    1 => {
+                        let _ = app.worker_tx.send(WorkerCmd::Prev);
+                    }
+                    2 => {
+                        app.media.is_playing = !app.media.is_playing;
+                        app.render_dashboard(app.open_x);
+                        let _ = app.worker_tx.send(WorkerCmd::TogglePlay);
+                    }
+                    3 => {
+                        let _ = app.worker_tx.send(WorkerCmd::Next);
+                    }
+                    4 => {
+                        app.vol_muted = !app.vol_muted;
+                        app.render_dashboard(app.open_x);
+                        let _ = app.worker_tx.send(WorkerCmd::ToggleMute);
+                    }
+                    10 => {
+                        // Screenshot
+                        app.slide_close();
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(180));
+                            shell_open_uri("ms-screenclip:");
+                        });
+                    }
+                    11 => {
+                        // Desktop 2.0 toggle
+                        app.slide_close();
+                        let d2_msg = register_window_message("WM_AETHER_DESKTOP2_TOGGLE");
+                        if d2_msg != 0 {
+                            let _ = PostMessageW(HWND_BROADCAST, d2_msg, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    12 => {
+                        // Lock
+                        app.slide_close();
+                        lock_workstation();
+                    }
+                    13 => {
+                        // Sleep
+                        app.slide_close();
+                        suspend_system();
+                    }
+                    20..=25 => {
+                        app.select_theme((h - 20) as usize);
+                    }
+                    _ => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            DRAG_SLIDER_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                app.drag_slider = 0;
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                with_app(|app| {
+                    if app.is_open {
+                        app.slide_close();
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            with_app(|app| app.remove_outside_click_hook());
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {
+            let tm = TOGGLE_MSG_ATOMIC.load(Ordering::Relaxed);
+            if tm != 0 && msg == tm {
+                with_app(|app| app.toggle_open());
+                return LRESULT(0);
+            }
+            let rm = RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
+            if rm != 0 && msg == rm {
+                with_app(|app| {
+                    app.load_config();
+                    if app.is_open && !app.is_animating {
+                        app.render_dashboard(app.open_x);
+                    }
+                });
+                return LRESULT(0);
+            }
+            let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);
+            if am != 0 && msg == am {
+                if wparam.0 == ACT_MODULE_QUIT {
+                    PostQuitMessage(0);
+                }
+                return LRESULT(0);
+            }
+            let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
+            if qm != 0 && msg == qm {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn run() {
+    set_dpi_aware();
+    let Some(instance_guard) = acquire_single_instance(
+        "Local\\AetherDashboardMutex",
+        "WM_AETHER_DASHBOARD_TOGGLE",
+    ) else {
+        return;
+    };
+    RELOAD_MSG_ATOMIC.store(register_window_message(MSG_DASHBOARD_RELOAD), Ordering::Relaxed);
+    ACTION_MSG_ATOMIC.store(register_window_message(MSG_DASHBOARD_ACTION), Ordering::Relaxed);
+    QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let dpi = get_system_dpi_scale();
+    let base_dir = exe_dir();
+    let wa = primary_working_area();
+    let mon = primary_screen_bounds();
+
+    let pad = scale(16.0, dpi);
+    let card_w = scale(374.0, dpi);
+    let card_h = scale(550.0, dpi);
+    let total_w = card_w + pad * 2;
+    let total_h = card_h + pad * 2;
+    let open_x = wa.right() - card_w - pad - scale(14.0, dpi);
+    let closed_x = mon.right() + scale(12.0, dpi);
+    let top_y = wa.top() + scale(12.0, dpi) - pad;
+
+    unsafe {
+        let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+
+        let dash_cls = to_wide("AetherDashboardMainClass");
+        let wc_dash = WNDCLASSW {
+            lpfnWndProc: Some(dash_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(dash_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_dash);
+
+        let hz_cls = to_wide("AetherDashboardHotZoneClass");
+        let wc_hz = WNDCLASSW {
+            lpfnWndProc: Some(hotzone_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(hz_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_hz);
+
+        let title = to_wide("Aether Control Center");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            PCWSTR(dash_cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            closed_x,
+            top_y,
+            total_w,
+            total_h,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+
+        DASH_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Relaxed);
+        TOGGLE_MSG_ATOMIC.store(instance_guard.toggle_msg, Ordering::Relaxed);
+
+        let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, VK_S);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+
+        // Top-right corner 18x14 invisible hot-zone
+        let hz_w = 18;
+        let hz_h = 14;
+        let hz_bounds = RectI::new(mon.right() - hz_w, 0, hz_w, hz_h);
+        let hz_title = to_wide("");
+        let hz_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            PCWSTR(hz_cls.as_ptr()),
+            PCWSTR(hz_title.as_ptr()),
+            WS_POPUP,
+            hz_bounds.x,
+            hz_bounds.y,
+            hz_bounds.width,
+            hz_bounds.height,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        let hit_bmp = Bitmap::new(hz_w, hz_h);
+        if let Some(ref b) = hit_bmp {
+            if let Some(g) = Graphics::from_bitmap(b) {
+                g.clear_transparent_and_setup();
+                let br = SolidBrush::new(Color::argb(1, 0, 0, 0));
+                g.fill_rect_i(&br, RectI::new(0, 0, hz_w, hz_h));
+            }
+            if !hz_hwnd.0.is_null() {
+                set_layered_bitmap(hz_hwnd, b, hz_bounds.x, hz_bounds.y);
+                let _ = ShowWindow(hz_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        let tray = if !is_mutex_alive(MUTEX_LAUNCHER) {
+            make_tray_icon().map(|hic| {
+                TrayIcon::new(
+                    hwnd,
+                    1,
+                    WM_APP_TRAY,
+                    "Aether Control Center (Правий верхній кут / Alt + S)",
+                    hic,
+                )
+            })
+        } else {
+            None
+        };
+
+        let (worker_tx, worker_rx) = mpsc::channel::<WorkerCmd>();
+        let latest_live: Arc<Mutex<Option<LiveSample>>> = Arc::new(Mutex::new(None));
+        let live_writer = Arc::clone(&latest_live);
+        let hwnd_val = hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            let mut smtc = SmtcBridge::new(true);
+            let mut sys = SystemTelemetry::new();
+            sys.sample();
+
+            while let Ok(cmd) = worker_rx.recv() {
+                match cmd {
+                    WorkerCmd::SetVol(v) => {
+                        set_master_volume(v);
+                        continue;
+                    }
+                    WorkerCmd::ToggleMute => {
+                        toggle_master_mute();
+                        continue;
+                    }
+                    WorkerCmd::SetBright(b) => {
+                        set_laptop_brightness(b);
+                        continue;
+                    }
+                    WorkerCmd::Prev => {
+                        smtc.prev_track();
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
+                    WorkerCmd::TogglePlay => {
+                        smtc.toggle_play_pause();
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
+                    WorkerCmd::Next => {
+                        smtc.next_track();
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
+                    WorkerCmd::Sample { .. } => {}
+                }
+
+                let read_br = match cmd {
+                    WorkerCmd::Sample { read_brightness } => read_brightness,
+                    _ => false,
+                };
+
+                sys.sample();
+                let (vol_pct, vol_muted) = get_master_volume();
+                let bright_pct = if read_br {
+                    Some(get_laptop_brightness())
+                } else {
+                    None
+                };
+                let media = smtc.poll();
+
+                if let Ok(mut g) = live_writer.lock() {
+                    *g = Some(LiveSample {
+                        cpu_pct: sys.cpu_pct,
+                        ram_pct: sys.ram_pct,
+                        bat_pct: sys.bat_pct,
+                        bat_charging: sys.bat_charging,
+                        vol_pct,
+                        vol_muted,
+                        bright_pct,
+                        media,
+                    });
+                }
+                let target = HWND(hwnd_val as *mut std::ffi::c_void);
+                let _ = PostMessageW(target, WM_APP_LIVE_DATA, WPARAM(0), LPARAM(0));
+            }
+        });
+
+        let we_dir = find_wallpaper_engine_dir();
+        let we_cfg_path = we_dir.as_ref().map(|d| d.join("config.json"));
+        let last_we_cfg_mtime = we_cfg_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+
+        let mut app = DashApp {
+            hwnd,
+            toggle_msg: instance_guard.toggle_msg,
+            cfg_path: base_dir.join("dashboard_config.json"),
+            cfg: DashboardConfig::default(),
+            themes: build_themes(),
+            hot_zone: HotZoneState {
+                hwnd: hz_hwnd,
+                bounds: hz_bounds,
+                hit_bmp,
+                tracking_mouse: false,
+            },
+            _tray: tray,
+            dpi,
+            pad,
+            card_w,
+            card_h,
+            width: total_w,
+            height: total_h,
+            open_x,
+            closed_x,
+            top_y,
+            is_open: false,
+            is_animating: false,
+            anim_opening: false,
+            anim_start: Instant::now(),
+            back_buffer: None,
+            cover_bmp: None,
+            cover_accent: Color::rgb(140, 195, 255),
+            media: MediaSnapshot::default_dashboard(),
+            cpu_pct: 0,
+            ram_pct: 0,
+            bat_pct: 100,
+            bat_charging: false,
+            vol_pct: 50,
+            vol_muted: false,
+            bright_pct: 75,
+            weather_text: "Завантаження...".to_string(),
+            last_bright_write: None,
+            eq_phase: 0.0,
+            worker_tx,
+            latest_live,
+            latest_weather: Arc::new(Mutex::new(None)),
+            latest_adaptive: Arc::new(Mutex::new(None)),
+            r_prev: RectI::empty(),
+            r_play: RectI::empty(),
+            r_next: RectI::empty(),
+            r_vol_icon: RectI::empty(),
+            r_vol_track: RectI::empty(),
+            r_bright_track: RectI::empty(),
+            r_actions: [RectI::empty(); 4],
+            r_themes: [RectI::empty(); 6],
+            hover_id: 0,
+            drag_slider: 0,
+            on_slider_hover: false,
+            tracking_mouse: false,
+            we_cfg_path,
+            last_we_cfg_mtime,
+            last_synced_wallpaper: Arc::new(Mutex::new(String::new())),
+            wp_sync_busy: Arc::new(Mutex::new(false)),
+            mouse_hook: HHOOK::default(),
+        };
+
+        app.load_config();
+        app.spawn_weather_fetch();
+        app.spawn_wallpaper_sync();
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(app);
+        });
+
+        let _ = SetTimer(hwnd, TIMER_WEATHER, 20 * 60 * 1000, None);
+        let _ = SetTimer(hwnd, TIMER_WE_POLL, 1200, None);
+        if let Some(d) = we_dir {
+            spawn_dir_watcher(d, hwnd.0 as isize, WM_APP_WE_FS_EVENT, true);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        with_app(|app| {
+            app.remove_outside_click_hook();
+            if !app.hot_zone.hwnd.0.is_null() {
+                let _ = DestroyWindow(app.hot_zone.hwnd);
+            }
+        });
+    }
+}

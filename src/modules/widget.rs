@@ -1,0 +1,2181 @@
+//! Aether Media Widget module (`AetherSuite.exe --module widget`).
+//! Draggable Liquid Glass desktop music player connected natively to Windows Media Controls (SMTC)
+//! with album-art chromatic refraction aura, live equalizer, smooth marquee, compact mode,
+//! smart desktop-only visibility (stays above Wallpaper Engine, hides under app windows),
+//! and custom Liquid Glass context menu.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::gdip::{
+    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
+    PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
+    COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
+    STRING_ALIGN_NEAR,
+};
+use crate::smtc::{MediaSnapshot, SmtcBridge};
+use crate::suite_ipc::{
+    is_mutex_alive, is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
+    ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS, MSG_SUITE_QUIT_ALL, MSG_WIDGET_ACTION,
+    MSG_WIDGET_RELOAD, MUTEX_LAUNCHER,
+};
+use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
+use crate::win_utils::{
+    acquire_single_instance, cursor_pos, exe_dir, get_system_dpi_scale, is_widget_area_clear,
+    primary_working_area, register_window_message, scale, set_dpi_aware, to_wide,
+};
+
+const HOTKEY_ID: i32 = 9055;
+const VK_M: u32 = 0x4D;
+const WA_INACTIVE: usize = 0;
+
+// Timers
+const TIMER_POLL: usize = 1;
+const TIMER_ANIM: usize = 2;
+const TIMER_VIS_DEBOUNCE: usize = 3;
+
+// Custom messages
+const WM_APP_TRAY: u32 = WM_APP + 20;
+const WM_APP_SMTC_SNAP: u32 = WM_APP + 21;
+const WM_APP_WINEVENT: u32 = WM_APP + 22;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "PascalCase", default)]
+struct WidgetConfig {
+    pos_x: i32,
+    pos_y: i32,
+    has_custom_pos: bool,
+    card_alpha: i32,
+    always_on_top: bool,
+    compact_mode: bool,
+    is_hidden: bool,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            pos_x: 0,
+            pos_y: 0,
+            has_custom_pos: false,
+            card_alpha: 115,
+            always_on_top: false,
+            compact_mode: false,
+            is_hidden: false,
+        }
+    }
+}
+
+enum SmtcCmd {
+    Poll,
+    Prev,
+    TogglePlay,
+    Next,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidgetMenuAct {
+    ToggleCompact,
+    ToggleAlwaysOnTop,
+    ToggleStartup,
+    OpenLauncher,
+    HideToTray,
+    ExitWidget,
+}
+
+#[derive(Clone)]
+struct WidgetMenuRow {
+    kind: &'static str, // "slider", "toggle", "action", "sep"
+    text: &'static str,
+    glyph: &'static str,
+    is_danger: bool,
+    act: Option<WidgetMenuAct>,
+    bounds: RectI,
+}
+
+struct WidgetMenuState {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    menu_w: i32,
+    menu_h: i32,
+    pad: i32,
+    rows: Vec<WidgetMenuRow>,
+    hover_row: i32,
+    dragging_slider: bool,
+    tracking_mouse: bool,
+    slider_track_rect: RectI,
+    bmp: Option<Bitmap>,
+}
+
+#[allow(dead_code)]
+struct WidgetApp {
+    hwnd: HWND,
+    toggle_msg: u32,
+    cfg_path: std::path::PathBuf,
+    cfg: WidgetConfig,
+
+    dpi: f32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    shadow_pad: i32,
+    card_w: i32,
+    card_h: i32,
+
+    back_buffer: Option<Bitmap>,
+    cover_bmp: Option<Bitmap>,
+    cover_accent: Color,
+
+    snap: MediaSnapshot,
+    smtc_tx: mpsc::Sender<SmtcCmd>,
+    latest_snap: Arc<Mutex<Option<MediaSnapshot>>>,
+
+    hover_btn: i32, // 0=none, 1=prev, 2=play, 3=next, 4=hide
+    btn_prev: RectI,
+    btn_play: RectI,
+    btn_next: RectI,
+    btn_hide: RectI,
+
+    dragging: bool,
+    tracking_mouse: bool,
+    drag_start_screen: PointI,
+    drag_orig_pos: PointI,
+
+    eq_phase: f32,
+    marquee_offset: f32,
+    marquee_wait: i32,
+
+    is_auto_hidden_by_app: bool,
+    menu: Option<WidgetMenuState>,
+    _tray: Option<TrayIcon>,
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+static WIDGET_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static TOGGLE_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static IS_DRAGGING_ATOMIC: AtomicBool = AtomicBool::new(false);
+static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static APP: RefCell<Option<WidgetApp>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut WidgetApp) -> R) -> Option<R> {
+    APP.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            b.as_mut().map(f)
+        } else {
+            None
+        }
+    })
+}
+
+fn build_tray_icon() -> Option<HICON> {
+    let bmp = Bitmap::new_argb(32, 32)?;
+    let g = Graphics::from_bitmap(&bmp)?;
+    g.clear_transparent_and_setup();
+    let bg = SolidBrush::new(Color::rgb(18, 14, 30));
+    g.fill_ellipse_i(&bg, RectI::new(1, 1, 30, 30));
+    let ring = Pen::new(Color::rgb(245, 169, 66), 2.5);
+    g.draw_ellipse_i(&ring, RectI::new(3, 3, 26, 26));
+    let tri = SolidBrush::new(Color::rgb(245, 169, 66));
+    let pts = [
+        PointF::new(13.0, 10.0),
+        PointF::new(23.0, 16.0),
+        PointF::new(13.0, 22.0),
+    ];
+    g.fill_polygon(&tri, &pts);
+    bmp.to_hicon()
+}
+
+fn extract_accent_color(bmp: &Bitmap) -> Color {
+    let mut r_sum: i64 = 0;
+    let mut g_sum: i64 = 0;
+    let mut b_sum: i64 = 0;
+    let mut count: i64 = 0;
+    let step = (bmp.width() / 12).max(1);
+    let mut y = 0;
+    while y < bmp.height() {
+        let mut x = 0;
+        while x < bmp.width() {
+            let c = bmp.get_pixel(x, y);
+            let max = c.r().max(c.g()).max(c.b()) as i64;
+            let min = c.r().min(c.g()).min(c.b()) as i64;
+            if max >= 45 {
+                let weight = 1 + (max - min) / 28;
+                r_sum += (c.r() as i64) * weight;
+                g_sum += (c.g() as i64) * weight;
+                b_sum += (c.b() as i64) * weight;
+                count += weight;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if count == 0 {
+        return Color::rgb(245, 169, 66);
+    }
+    let r = (r_sum / count).clamp(90, 255) as u8;
+    let g = (g_sum / count).clamp(70, 255) as u8;
+    let b = (b_sum / count).clamp(90, 255) as u8;
+    Color::rgb(r, g, b)
+}
+
+fn format_time(sec: f64) -> String {
+    let total = sec.max(0.0).floor() as i32;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{}:{:02}", m, s)
+}
+
+impl WidgetApp {
+    fn s(&self, v: f32) -> i32 {
+        scale(v, self.dpi)
+    }
+
+    fn load_config(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.cfg_path) {
+            if let Ok(mut c) = serde_json::from_str::<WidgetConfig>(&raw) {
+                c.card_alpha = c.card_alpha.clamp(30, 230);
+                self.cfg = c;
+                return;
+            }
+        }
+        self.cfg = WidgetConfig::default();
+    }
+
+    fn save_config(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.cfg) {
+            let _ = std::fs::write(&self.cfg_path, json);
+        }
+    }
+
+    fn update_dimensions(&mut self) {
+        self.shadow_pad = self.s(14.0);
+        self.card_w = if self.cfg.compact_mode {
+            self.s(286.0)
+        } else {
+            self.s(346.0)
+        };
+        self.card_h = if self.cfg.compact_mode {
+            self.s(64.0)
+        } else {
+            self.s(116.0)
+        };
+        self.width = self.card_w + self.shadow_pad * 2;
+        self.height = self.card_h + self.shadow_pad * 2;
+        self.back_buffer = None;
+    }
+
+    fn apply_initial_position(&mut self) {
+        let wa = primary_working_area();
+        if self.cfg.has_custom_pos {
+            self.left = self
+                .cfg
+                .pos_x
+                .clamp(wa.left() - self.shadow_pad, wa.right() - self.card_w - self.shadow_pad);
+            self.top = self
+                .cfg
+                .pos_y
+                .clamp(wa.top() - self.shadow_pad, wa.bottom() - self.card_h - self.shadow_pad);
+        } else {
+            self.left = wa.right() - self.card_w - self.shadow_pad - self.s(22.0);
+            self.top = wa.bottom() - self.card_h - self.shadow_pad - self.s(22.0);
+        }
+    }
+
+    fn request_poll(&self) {
+        if !self.cfg.is_hidden && !self.is_auto_hidden_by_app {
+            let _ = self.smtc_tx.send(SmtcCmd::Poll);
+        }
+    }
+
+    fn toggle_visibility(&mut self) {
+        self.cfg.is_hidden = !self.cfg.is_hidden;
+        self.save_config();
+        self.update_desktop_visibility_now();
+        if !self.cfg.is_hidden {
+            self.request_poll();
+        }
+    }
+
+    fn update_desktop_visibility_now(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if self.cfg.is_hidden {
+                self.is_auto_hidden_by_app = false;
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                return;
+            }
+            if self.cfg.always_on_top {
+                self.is_auto_hidden_by_app = false;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.left,
+                    self.top,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                self.render_widget();
+                return;
+            }
+
+            let card_screen = RectI::new(
+                self.left + self.shadow_pad,
+                self.top + self.shadow_pad,
+                self.card_w,
+                self.card_h,
+            );
+            let clear = is_widget_area_clear(self.hwnd, card_screen);
+            let was_hidden = self.is_auto_hidden_by_app;
+            self.is_auto_hidden_by_app = !clear;
+            if clear {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.left,
+                    self.top,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                self.render_widget();
+                if was_hidden {
+                    self.request_poll();
+                }
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, next: MediaSnapshot) {
+        let track_changed = next.track_key != self.snap.track_key;
+        let thumb_bytes = next.thumb_bytes.clone();
+        self.snap = next;
+
+        if track_changed {
+            self.marquee_offset = 0.0;
+            self.marquee_wait = 45;
+            self.update_cover_bitmap(thumb_bytes.as_deref());
+        } else if self.cover_bmp.is_none() && thumb_bytes.is_some() {
+            self.update_cover_bitmap(thumb_bytes.as_deref());
+        }
+
+        if !self.cfg.is_hidden && !self.is_auto_hidden_by_app {
+            self.render_widget();
+        }
+    }
+
+    fn update_cover_bitmap(&mut self, bytes: Option<&[u8]>) {
+        self.cover_bmp = None;
+        self.cover_accent = Color::rgb(245, 169, 66);
+        let Some(raw_bytes) = bytes else {
+            return;
+        };
+        let Some(raw) = Bitmap::from_bytes(raw_bytes) else {
+            return;
+        };
+        let sz = self.s(78.0);
+        let Some(resized) = Bitmap::new_argb(sz, sz) else {
+            return;
+        };
+        if let Some(g) = Graphics::from_bitmap(&resized) {
+            g.clear_transparent_and_setup();
+            let min_side = raw.width().min(raw.height());
+            let sx = (raw.width() - min_side) / 2;
+            let sy = (raw.height() - min_side) / 2;
+            g.draw_image_crop(
+                &raw,
+                RectI::new(0, 0, sz, sz),
+                RectI::new(sx, sy, min_side, min_side),
+            );
+        }
+        self.cover_accent = extract_accent_color(&resized);
+        self.cover_bmp = Some(resized);
+    }
+
+    // --- Liquid Glass Widget Rendering ---
+
+    fn render_widget(&mut self) {
+        if self.hwnd.0.is_null() || self.cfg.is_hidden || self.is_auto_hidden_by_app {
+            return;
+        }
+        let need_new = match &self.back_buffer {
+            Some(b) => b.width() != self.width || b.height() != self.height,
+            None => true,
+        };
+        if need_new {
+            self.back_buffer = Bitmap::new(self.width, self.height);
+        }
+        let Some(bmp) = self.back_buffer.take() else {
+            return;
+        };
+
+        if let Some(g) = Graphics::from_bitmap(&bmp) {
+            g.clear_transparent_and_setup();
+
+            let card = RectI::new(self.shadow_pad, self.shadow_pad, self.card_w, self.card_h);
+            let rad = if self.cfg.compact_mode {
+                self.s(22.0)
+            } else {
+                self.s(24.0)
+            };
+
+            // Soft floating glass ambient shadow
+            for i in (1..=4).rev() {
+                let sp = self.s(i as f32 * 2.5);
+                let sr = RectI::new(
+                    card.x - sp / 2,
+                    card.y + self.s(i as f32 * 1.4),
+                    card.width + sp,
+                    card.height + sp / 2,
+                );
+                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                    let sb = SolidBrush::new(Color::argb(14, 4, 8, 16));
+                    g.fill_path(&sb, &p);
+                }
+            }
+
+            let base_a = self.cfg.card_alpha.clamp(30, 230);
+            let tint_a = ((base_a as f64 * 0.68) as i32).clamp(22, 155);
+            let sheen_top_a = ((base_a as f64 * 0.58) as i32 + 24).clamp(42, 120);
+            let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
+
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+                // 1. Neutral-cool adaptive glass scrim
+                let scrim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    Color::argb(tint_a as u8, 18, 24, 34),
+                    Color::argb((tint_a + 22).min(210) as u8, 10, 15, 22),
+                );
+                g.fill_rect_i(&scrim, card);
+
+                // 2. Dynamic liquid album-art chromatic refraction aura
+                let glow_a = ((base_a as f64 * 0.34) as i32 + 12).clamp(20, 72) as u8;
+                if let Some(gp) = GraphicsPath::ellipse(
+                    card.x - self.s(35.0),
+                    card.y - self.s(35.0),
+                    self.s(210.0),
+                    card.height + self.s(70.0),
+                ) {
+                    let acc = self.cover_accent;
+                    if let Some(pgb) = PathGradientBrush::from_path(
+                        &gp,
+                        Color::argb(glow_a, acc.r(), acc.g(), acc.b()),
+                        Color::argb(0, acc.r(), acc.g(), acc.b()),
+                    ) {
+                        g.fill_path(&pgb, &gp);
+                    }
+                }
+
+                // 3. Curved convex liquid-glass surface gradient
+                let liquid_grad = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.x, card.bottom()),
+                    Color::argb(sheen_top_a as u8, 255, 255, 255),
+                    Color::argb(sheen_bot_a as u8, 220, 240, 255),
+                );
+                liquid_grad.set_blend(
+                    &[
+                        Color::argb(sheen_top_a as u8, 255, 255, 255),
+                        Color::argb((sheen_top_a / 4).max(10) as u8, 245, 252, 255),
+                        Color::argb((sheen_bot_a / 3).max(6) as u8, 235, 245, 255),
+                        Color::argb(sheen_bot_a as u8, 225, 242, 255),
+                    ],
+                    &[0.0, 0.28, 0.72, 1.0],
+                );
+                g.fill_rect_i(&liquid_grad, card);
+
+                // 4. Glossy top liquid meniscus specular highlight strip
+                let gloss_arc = RectI::new(
+                    card.x + self.s(10.0),
+                    card.y + self.s(1.0),
+                    card.width - self.s(20.0),
+                    self.s(22.0),
+                );
+                if let Some(gloss_path) = GraphicsPath::round_rect(gloss_arc, self.s(11.0)) {
+                    let gloss_brush = LinearGradientBrush::new_i(
+                        PointI::new(gloss_arc.x, gloss_arc.y),
+                        PointI::new(gloss_arc.x, gloss_arc.bottom()),
+                        Color::argb(62, 255, 255, 255),
+                        Color::argb(0, 255, 255, 255),
+                    );
+                    g.fill_path(&gloss_brush, &gloss_path);
+                }
+
+                if self.cfg.compact_mode {
+                    self.draw_compact_content(&g, card);
+                } else {
+                    self.draw_full_content(&g, card);
+                }
+
+                g.reset_clip();
+
+                // 5. Inner caustic dispersion rim (1px inset)
+                let inner_card = RectI::new(card.x + 1, card.y + 1, card.width - 2, card.height - 2);
+                if let Some(inner_path) = GraphicsPath::round_rect(inner_card, (rad - 1).max(4)) {
+                    let inner_rim = LinearGradientBrush::new_i(
+                        PointI::new(inner_card.x, inner_card.bottom()),
+                        PointI::new(inner_card.right(), inner_card.y),
+                        Color::argb(54, 195, 235, 255),
+                        Color::argb(95, 255, 255, 255),
+                    );
+                    let inner_pen = Pen::from_brush(&inner_rim, self.s(1.0) as f32);
+                    g.draw_path(&inner_pen, &inner_path);
+                }
+
+                // 6. Signature Liquid Glass outer specular refraction border
+                let outer_rim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    Color::argb(220, 255, 255, 255),
+                    Color::argb(165, 235, 248, 255),
+                );
+                outer_rim.set_blend(
+                    &[
+                        Color::argb(225, 255, 255, 255),
+                        Color::argb(52, 220, 238, 255),
+                        Color::argb(46, 200, 228, 255),
+                        Color::argb(185, 255, 255, 255),
+                    ],
+                    &[0.0, 0.35, 0.65, 1.0],
+                );
+                let border_pen = Pen::from_brush(&outer_rim, (1.35 * self.dpi).max(1.0));
+                g.draw_path(&border_pen, &card_path);
+            }
+        }
+
+        set_layered_bitmap(self.hwnd, &bmp, self.left, self.top);
+        self.back_buffer = Some(bmp);
+    }
+
+    fn draw_full_content(&mut self, g: &Graphics, card: RectI) {
+        let art_sz = self.s(76.0);
+        let art_r = RectI::new(card.x + self.s(16.0), card.y + self.s(16.0), art_sz, art_sz);
+        self.draw_album_art(g, art_r, self.s(12.0));
+
+        // Hide button ('—')
+        self.btn_hide = RectI::new(
+            card.right() - self.s(30.0),
+            card.y + self.s(10.0),
+            self.s(20.0),
+            self.s(20.0),
+        );
+        if self.hover_btn == 4 {
+            let hb = SolidBrush::new(Color::argb(36, 255, 255, 255));
+            g.fill_ellipse_i(&hb, self.btn_hide);
+        }
+        let hp = Pen::new(
+            if self.hover_btn == 4 {
+                Color::rgb(245, 240, 255)
+            } else {
+                Color::argb(115, 195, 185, 225)
+            },
+            (1.6 * self.dpi).max(1.0),
+        );
+        g.draw_line(
+            &hp,
+            (self.btn_hide.x + self.s(5.0)) as f32,
+            (self.btn_hide.y + self.s(10.0)) as f32,
+            (self.btn_hide.right() - self.s(5.0)) as f32,
+            (self.btn_hide.y + self.s(10.0)) as f32,
+        );
+
+        let info_x = art_r.right() + self.s(14.0);
+        let info_w = card.right() - info_x - self.s(16.0);
+
+        let f_badge = Font::new("Segoe UI Semibold", 7.2);
+        let f_title = Font::new("Segoe UI Semibold", 10.2);
+        let f_artist = Font::new("Segoe UI", 8.6);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+
+        // Equalizer bars
+        let eq_x = info_x;
+        let eq_base_y = card.y + self.s(27.0);
+        for b in 0..3 {
+            let h_frac = if self.snap.is_playing {
+                0.35 + 0.65 * (self.eq_phase + (b as f32) * 1.15).sin().abs()
+            } else {
+                0.28
+            };
+            let bh = ((self.s(10.0) as f32 * h_frac).round() as i32).max(self.s(3.0));
+            let eb = SolidBrush::new(if self.snap.is_playing {
+                Color::argb(240, 255, 255, 255)
+            } else {
+                Color::argb(145, 225, 238, 255)
+            });
+            g.fill_rect_f(
+                &eb,
+                RectF::new(
+                    (eq_x + b * self.s(4.0)) as f32,
+                    (eq_base_y - bh) as f32,
+                    (2.4 * self.dpi).max(1.5),
+                    bh as f32,
+                ),
+            );
+        }
+
+        let bb = SolidBrush::new(Color::argb(215, 232, 245, 255));
+        g.draw_string(
+            &self.snap.source_app,
+            &f_badge,
+            &bb,
+            RectF::new(
+                (eq_x + self.s(16.0)) as f32,
+                (card.y + self.s(14.0)) as f32,
+                (info_w - self.s(42.0)) as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        let title_clip = RectF::new(
+            info_x as f32,
+            (card.y + self.s(31.0)) as f32,
+            info_w as f32,
+            self.s(22.0) as f32,
+        );
+        self.draw_marquee_text(g, &self.snap.title.clone(), &f_title, Color::WHITE, title_clip);
+
+        let artist_r = RectF::new(
+            info_x as f32,
+            (card.y + self.s(51.0)) as f32,
+            info_w as f32,
+            self.s(18.0) as f32,
+        );
+        let sh = SolidBrush::new(Color::argb(115, 5, 10, 18));
+        g.draw_string(
+            &self.snap.artist,
+            &f_artist,
+            &sh,
+            RectF::new(artist_r.x, artist_r.y + 1.2, artist_r.width, artist_r.height),
+            &sf_l,
+        );
+        let ab = SolidBrush::new(Color::argb(220, 234, 244, 255));
+        g.draw_string(&self.snap.artist, &f_artist, &ab, artist_r, &sf_l);
+
+        // Controls row
+        let ctrl_y = card.y + self.s(73.0);
+        let btn_sz = self.s(26.0);
+        let play_sz = self.s(30.0);
+        self.btn_prev = RectI::new(info_x, ctrl_y + self.s(2.0), btn_sz, btn_sz);
+        self.btn_play = RectI::new(self.btn_prev.right() + self.s(8.0), ctrl_y, play_sz, play_sz);
+        self.btn_next = RectI::new(
+            self.btn_play.right() + self.s(8.0),
+            ctrl_y + self.s(2.0),
+            btn_sz,
+            btn_sz,
+        );
+
+        self.draw_control_buttons(g);
+
+        if self.snap.duration_sec > 1.0 {
+            let live_pos = self.snap.live_position_sec();
+            let time_txt = format!(
+                "{} / {}",
+                format_time(live_pos),
+                format_time(self.snap.duration_sec)
+            );
+            let f_time = Font::new("Segoe UI", 7.5);
+            let tb = SolidBrush::new(Color::argb(142, 168, 160, 196));
+            let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+            g.draw_string(
+                &time_txt,
+                &f_time,
+                &tb,
+                RectF::new(
+                    (self.btn_next.right() + self.s(4.0)) as f32,
+                    ctrl_y as f32,
+                    (card.right() - self.btn_next.right() - self.s(20.0)) as f32,
+                    play_sz as f32,
+                ),
+                &sf_r,
+            );
+        }
+
+        let bar_h = self.s(3.5).max(2);
+        self.draw_progress_bar(
+            g,
+            RectI::new(
+                card.x + self.s(16.0),
+                card.bottom() - self.s(10.0),
+                card.width - self.s(32.0),
+                bar_h,
+            ),
+        );
+    }
+
+    fn draw_compact_content(&mut self, g: &Graphics, card: RectI) {
+        let art_sz = self.s(42.0);
+        let art_r = RectI::new(
+            card.x + self.s(11.0),
+            card.y + (card.height - art_sz) / 2,
+            art_sz,
+            art_sz,
+        );
+        self.draw_album_art(g, art_r, self.s(9.0));
+
+        let btn_sz = self.s(24.0);
+        let play_sz = self.s(28.0);
+        let right_x = card.right() - self.s(12.0);
+        self.btn_hide = RectI::empty();
+        self.btn_next = RectI::new(
+            right_x - btn_sz,
+            card.y + (card.height - btn_sz) / 2,
+            btn_sz,
+            btn_sz,
+        );
+        self.btn_play = RectI::new(
+            self.btn_next.left() - self.s(5.0) - play_sz,
+            card.y + (card.height - play_sz) / 2,
+            play_sz,
+            play_sz,
+        );
+        self.btn_prev = RectI::new(
+            self.btn_play.left() - self.s(5.0) - btn_sz,
+            card.y + (card.height - btn_sz) / 2,
+            btn_sz,
+            btn_sz,
+        );
+
+        self.draw_control_buttons(g);
+
+        let text_x = art_r.right() + self.s(10.0);
+        let text_w = self.btn_prev.left() - text_x - self.s(8.0);
+        let f_title = Font::new("Segoe UI Semibold", 9.0);
+        let f_artist = Font::new("Segoe UI", 7.8);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+
+        self.draw_marquee_text(
+            g,
+            &self.snap.title.clone(),
+            &f_title,
+            Color::rgb(246, 244, 252),
+            RectF::new(
+                text_x as f32,
+                (card.y + self.s(12.0)) as f32,
+                text_w as f32,
+                self.s(20.0) as f32,
+            ),
+        );
+        let ab = SolidBrush::new(Color::rgb(176, 168, 206));
+        g.draw_string(
+            &self.snap.artist,
+            &f_artist,
+            &ab,
+            RectF::new(
+                text_x as f32,
+                (card.y + self.s(32.0)) as f32,
+                text_w as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        let bar_h = self.s(2.5).max(2);
+        self.draw_progress_bar(
+            g,
+            RectI::new(
+                card.x + self.s(12.0),
+                card.bottom() - self.s(5.0),
+                card.width - self.s(24.0),
+                bar_h,
+            ),
+        );
+    }
+
+    fn draw_album_art(&self, g: &Graphics, art_r: RectI, rad: i32) {
+        let Some(ap) = GraphicsPath::round_rect(art_r, rad) else {
+            return;
+        };
+        let saved = g.save();
+        g.set_clip_path(&ap, COMBINE_MODE_INTERSECT);
+        if let Some(ref bmp) = self.cover_bmp {
+            g.draw_image_rect(bmp, art_r);
+        } else {
+            let fb = LinearGradientBrush::new_i(
+                PointI::new(art_r.x, art_r.y),
+                PointI::new(art_r.right(), art_r.bottom()),
+                Color::argb(85, 255, 255, 255),
+                Color::argb(28, 195, 225, 255),
+            );
+            g.fill_rect_i(&fb, art_r);
+            let fn_sym = Font::new(
+                "Segoe UI Symbol",
+                if self.cfg.compact_mode { 14.0 } else { 22.0 },
+            );
+            let nb = SolidBrush::new(Color::argb(230, 255, 255, 255));
+            let sf = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+            g.draw_string("♫", &fn_sym, &nb, RectF::from_rect(art_r), &sf);
+        }
+        g.restore(saved);
+
+        let ap_rim = LinearGradientBrush::new_i(
+            PointI::new(art_r.x, art_r.y),
+            PointI::new(art_r.right(), art_r.bottom()),
+            Color::argb(190, 255, 255, 255),
+            Color::argb(75, 220, 240, 255),
+        );
+        let border = Pen::from_brush(&ap_rim, (1.1 * self.dpi).max(1.0));
+        g.draw_path(&border, &ap);
+    }
+
+    fn draw_control_buttons(&self, g: &Graphics) {
+        if self.hover_btn == 1 {
+            let hb = SolidBrush::new(Color::argb(52, 255, 255, 255));
+            let hp = Pen::new(Color::argb(145, 255, 255, 255), 1.0);
+            g.fill_ellipse_i(&hb, self.btn_prev);
+            g.draw_ellipse_i(&hp, self.btn_prev);
+        }
+        self.draw_skip_icon(
+            g,
+            self.btn_prev,
+            false,
+            if self.hover_btn == 1 {
+                Color::WHITE
+            } else {
+                Color::rgb(232, 242, 255)
+            },
+        );
+
+        // Play / Pause Liquid Glass Crystal Orb
+        let orb_bg = LinearGradientBrush::new_i(
+            PointI::new(self.btn_play.x, self.btn_play.y),
+            PointI::new(self.btn_play.x, self.btn_play.bottom()),
+            if self.hover_btn == 2 {
+                Color::argb(128, 255, 255, 255)
+            } else {
+                Color::argb(92, 255, 255, 255)
+            },
+            if self.hover_btn == 2 {
+                Color::argb(58, 220, 242, 255)
+            } else {
+                Color::argb(36, 200, 228, 255)
+            },
+        );
+        g.fill_ellipse_i(&orb_bg, self.btn_play);
+
+        let dome = RectI::new(
+            self.btn_play.x + self.s(4.0),
+            self.btn_play.y + self.s(2.0),
+            self.btn_play.width - self.s(8.0),
+            (self.btn_play.height / 2 - self.s(2.0)).max(2),
+        );
+        let dome_b = LinearGradientBrush::new_i(
+            PointI::new(dome.x, dome.y),
+            PointI::new(dome.x, dome.bottom()),
+            Color::argb(115, 255, 255, 255),
+            Color::argb(0, 255, 255, 255),
+        );
+        g.fill_ellipse_i(&dome_b, dome);
+
+        let orb_rim = LinearGradientBrush::new_i(
+            PointI::new(self.btn_play.x, self.btn_play.y),
+            PointI::new(self.btn_play.right(), self.btn_play.bottom()),
+            Color::argb(225, 255, 255, 255),
+            Color::argb(100, 220, 240, 255),
+        );
+        let orb_pen = Pen::from_brush(&orb_rim, (1.2 * self.dpi).max(1.0));
+        g.draw_ellipse_i(&orb_pen, self.btn_play);
+
+        let gb = SolidBrush::new(Color::WHITE);
+        if self.snap.is_playing {
+            let bw = self.s(3.2).max(2);
+            let bh = self.s(10.5).max(4);
+            let cy = self.btn_play.y + (self.btn_play.height - bh) / 2;
+            let cx = self.btn_play.x + self.btn_play.width / 2;
+            let gap = self.s(1.6).max(1);
+            g.fill_rect_i(&gb, RectI::new(cx - bw - gap, cy, bw, bh));
+            g.fill_rect_i(&gb, RectI::new(cx + gap, cy, bw, bh));
+        } else {
+            let cx = (self.btn_play.x + self.btn_play.width / 2) as f32;
+            let cy = (self.btn_play.y + self.btn_play.height / 2) as f32;
+            let tri = [
+                PointF::new(cx - 3.0 * self.dpi, cy - 5.4 * self.dpi),
+                PointF::new(cx + 5.6 * self.dpi, cy),
+                PointF::new(cx - 3.0 * self.dpi, cy + 5.4 * self.dpi),
+            ];
+            g.fill_polygon(&gb, &tri);
+        }
+
+        if self.hover_btn == 3 {
+            let hb = SolidBrush::new(Color::argb(52, 255, 255, 255));
+            let hp = Pen::new(Color::argb(145, 255, 255, 255), 1.0);
+            g.fill_ellipse_i(&hb, self.btn_next);
+            g.draw_ellipse_i(&hp, self.btn_next);
+        }
+        self.draw_skip_icon(
+            g,
+            self.btn_next,
+            true,
+            if self.hover_btn == 3 {
+                Color::WHITE
+            } else {
+                Color::rgb(232, 242, 255)
+            },
+        );
+    }
+
+    fn draw_skip_icon(&self, g: &Graphics, r: RectI, is_next: bool, col: Color) {
+        let cx = (r.x + r.width / 2) as f32;
+        let cy = (r.y + r.height / 2) as f32;
+        let d = self.dpi;
+        let b = SolidBrush::new(col);
+        if is_next {
+            let tri = [
+                PointF::new(cx - 5.0 * d, cy - 4.5 * d),
+                PointF::new(cx + 2.5 * d, cy),
+                PointF::new(cx - 5.0 * d, cy + 4.5 * d),
+            ];
+            g.fill_polygon(&b, &tri);
+            g.fill_rect_f(
+                &b,
+                RectF::new(cx + 3.0 * d, cy - 4.5 * d, 2.0 * d, 9.0 * d),
+            );
+        } else {
+            let tri = [
+                PointF::new(cx + 5.0 * d, cy - 4.5 * d),
+                PointF::new(cx - 2.5 * d, cy),
+                PointF::new(cx + 5.0 * d, cy + 4.5 * d),
+            ];
+            g.fill_polygon(&b, &tri);
+            g.fill_rect_f(
+                &b,
+                RectF::new(cx - 5.0 * d, cy - 4.5 * d, 2.0 * d, 9.0 * d),
+            );
+        }
+    }
+
+    fn draw_marquee_text(
+        &self,
+        g: &Graphics,
+        text: &str,
+        font: &Font,
+        color: Color,
+        bounds: RectF,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let sf = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let shadow = SolidBrush::new(Color::argb(125, 5, 10, 18));
+        let brush = SolidBrush::new(color);
+        let (tw, _) = g.measure_string(text, font, 2000.0, &sf);
+        if tw <= bounds.width {
+            g.draw_string(
+                text,
+                font,
+                &shadow,
+                RectF::new(bounds.x, bounds.y + 1.3, bounds.width, bounds.height),
+                &sf,
+            );
+            g.draw_string(text, font, &brush, bounds, &sf);
+            return;
+        }
+
+        let saved = g.save();
+        g.set_clip_rect(bounds, COMBINE_MODE_INTERSECT);
+        let gap = self.s(36.0) as f32;
+        let cycle = tw + gap;
+        let off = self.marquee_offset % cycle;
+        g.draw_string(
+            text,
+            font,
+            &shadow,
+            RectF::new(bounds.x - off, bounds.y + 1.3, tw + 20.0, bounds.height),
+            &sf,
+        );
+        g.draw_string(
+            text,
+            font,
+            &brush,
+            RectF::new(bounds.x - off, bounds.y, tw + 20.0, bounds.height),
+            &sf,
+        );
+        g.draw_string(
+            text,
+            font,
+            &shadow,
+            RectF::new(
+                bounds.x - off + cycle,
+                bounds.y + 1.3,
+                tw + 20.0,
+                bounds.height,
+            ),
+            &sf,
+        );
+        g.draw_string(
+            text,
+            font,
+            &brush,
+            RectF::new(bounds.x - off + cycle, bounds.y, tw + 20.0, bounds.height),
+            &sf,
+        );
+        g.restore(saved);
+    }
+
+    fn draw_progress_bar(&self, g: &Graphics, bar: RectI) {
+        let rad = (bar.height / 2).max(1);
+        if let Some(tp) = GraphicsPath::round_rect(bar, rad) {
+            let tb = SolidBrush::new(Color::argb(48, 255, 255, 255));
+            g.fill_path(&tb, &tp);
+        }
+        let frac = if self.snap.duration_sec > 1.0 {
+            self.snap.live_position_sec() / self.snap.duration_sec
+        } else {
+            0.0
+        };
+        if frac <= 0.005 {
+            return;
+        }
+        let fw = ((bar.width as f64 * frac.min(1.0)).round() as i32).max(bar.height);
+        let fr = RectI::new(bar.x, bar.y, fw, bar.height);
+        if let Some(fp) = GraphicsPath::round_rect(fr, rad) {
+            let fb = LinearGradientBrush::new_i(
+                PointI::new(bar.x, bar.y),
+                PointI::new(bar.right(), bar.y),
+                Color::argb(195, 215, 240, 255),
+                Color::argb(245, 255, 255, 255),
+            );
+            g.fill_path(&fb, &fp);
+        }
+    }
+
+    fn hit_button(&self, pt: PointI) -> i32 {
+        if self.btn_play.contains_pt(pt) {
+            return 2;
+        }
+        if self.btn_prev.contains_pt(pt) {
+            return 1;
+        }
+        if self.btn_next.contains_pt(pt) {
+            return 3;
+        }
+        if !self.btn_hide.is_empty() && self.btn_hide.contains_pt(pt) {
+            return 4;
+        }
+        0
+    }
+
+    // --- Custom Liquid Glass Context Menu ---
+
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            if !m.hwnd.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(m.hwnd);
+                }
+            }
+        }
+    }
+
+    fn show_context_menu(&mut self, pt: PointI) {
+        self.close_menu();
+        let pad = self.s(10.0);
+        let menu_w = self.s(248.0);
+        let mut rows = vec![
+            WidgetMenuRow {
+                kind: "slider",
+                text: "",
+                glyph: "",
+                is_danger: false,
+                act: None,
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "sep",
+                text: "",
+                glyph: "",
+                is_danger: false,
+                act: None,
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "toggle",
+                glyph: "▤",
+                text: "Компактний режим",
+                is_danger: false,
+                act: Some(WidgetMenuAct::ToggleCompact),
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "toggle",
+                glyph: "◈",
+                text: "Поверх усіх вікон",
+                is_danger: false,
+                act: Some(WidgetMenuAct::ToggleAlwaysOnTop),
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "toggle",
+                glyph: "⚡",
+                text: "Автозапуск із Windows",
+                is_danger: false,
+                act: Some(WidgetMenuAct::ToggleStartup),
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "sep",
+                text: "",
+                glyph: "",
+                is_danger: false,
+                act: None,
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "action",
+                glyph: "⚙",
+                text: "Лаунчер і налаштування",
+                is_danger: false,
+                act: Some(WidgetMenuAct::OpenLauncher),
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "action",
+                glyph: "—",
+                text: "Сховати в трей (Alt + M)",
+                is_danger: false,
+                act: Some(WidgetMenuAct::HideToTray),
+                bounds: RectI::empty(),
+            },
+            WidgetMenuRow {
+                kind: "action",
+                glyph: "✕",
+                text: "Закрити віджет",
+                is_danger: true,
+                act: Some(WidgetMenuAct::ExitWidget),
+                bounds: RectI::empty(),
+            },
+        ];
+
+        let mut y = pad + self.s(8.0);
+        let inner_w = menu_w - self.s(16.0);
+        for r in &mut rows {
+            let h = match r.kind {
+                "slider" => self.s(50.0),
+                "sep" => self.s(9.0),
+                _ => self.s(32.0),
+            };
+            r.bounds = RectI::new(pad + self.s(8.0), y, inner_w, h);
+            y += h;
+        }
+        let menu_h = (y - pad) + self.s(8.0);
+        let w = menu_w + pad * 2;
+        let h = menu_h + pad * 2;
+
+        let wa = primary_working_area();
+        let mut x = pt.x - pad;
+        let mut py = pt.y - pad;
+        if x + menu_w + pad > wa.right() - self.s(6.0) {
+            x = pt.x - menu_w - pad;
+        }
+        if py + menu_h + pad > wa.bottom() - self.s(6.0) {
+            py = pt.y - menu_h - pad;
+        }
+        if x < wa.left() - pad + self.s(6.0) {
+            x = wa.left() - pad + self.s(6.0);
+        }
+        if py < wa.top() - pad + self.s(6.0) {
+            py = wa.top() - pad + self.s(6.0);
+        }
+
+        let cls = to_wide("AetherMediaWidgetMenuClass");
+        let title = to_wide("");
+        let hwnd = unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                x,
+                py,
+                w,
+                h,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+
+        self.menu = Some(WidgetMenuState {
+            hwnd,
+            x,
+            y: py,
+            w,
+            h,
+            menu_w,
+            menu_h,
+            pad,
+            rows,
+            hover_row: -1,
+            dragging_slider: false,
+            tracking_mouse: false,
+            slider_track_rect: RectI::empty(),
+            bmp: None,
+        });
+        self.render_menu();
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, py, w, h, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+    }
+
+    fn render_menu(&mut self) {
+        let dpi = self.dpi;
+        let alpha = self.cfg.card_alpha;
+        let chk_compact = self.cfg.compact_mode;
+        let chk_top = self.cfg.always_on_top;
+        let chk_start = is_suite_autostart_enabled();
+
+        let Some(ref mut m) = self.menu else {
+            return;
+        };
+        if m.hwnd.0.is_null() {
+            return;
+        }
+        if m.bmp.is_none() {
+            m.bmp = Bitmap::new(m.w, m.h);
+        }
+        let Some(ref bmp) = m.bmp else {
+            return;
+        };
+        let Some(g) = Graphics::from_bitmap(bmp) else {
+            return;
+        };
+        g.clear_transparent_and_setup();
+
+        let s = |v: f32| scale(v, dpi);
+        let card = RectI::new(m.pad, m.pad, m.menu_w, m.menu_h);
+        let rad = s(12.0);
+        for i in (1..=3).rev() {
+            let sp = s(i as f32 * 2.0);
+            let sr = RectI::new(
+                card.x - sp / 2,
+                card.y + s(i as f32),
+                card.width + sp,
+                card.height + sp / 2,
+            );
+            if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                let sb = SolidBrush::new(Color::argb(26, 3, 2, 10));
+                g.fill_path(&sb, &p);
+            }
+        }
+
+        if let Some(cp) = GraphicsPath::round_rect(card, rad) {
+            let base_scrim = LinearGradientBrush::new_i(
+                PointI::new(card.x, card.y),
+                PointI::new(card.right(), card.bottom()),
+                Color::argb(175, 22, 28, 38),
+                Color::argb(192, 14, 18, 26),
+            );
+            g.fill_path(&base_scrim, &cp);
+
+            let glass_frost = LinearGradientBrush::new_i(
+                PointI::new(card.x, card.y),
+                PointI::new(card.x, card.bottom()),
+                Color::argb(52, 255, 255, 255),
+                Color::argb(12, 220, 238, 255),
+            );
+            g.fill_path(&glass_frost, &cp);
+
+            let rim_grad = LinearGradientBrush::new_i(
+                PointI::new(card.x, card.y),
+                PointI::new(card.right(), card.bottom()),
+                Color::argb(185, 255, 255, 255),
+                Color::argb(75, 210, 235, 255),
+            );
+            let pen = Pen::from_brush(&rim_grad, (1.15 * dpi).max(1.0));
+            g.draw_path(&pen, &cp);
+        }
+
+        let f_main = Font::new("Segoe UI", 8.8);
+        let f_bold = Font::new("Segoe UI Semibold", 8.8);
+        let f_small = Font::new("Segoe UI Semibold", 7.8);
+        let f_glyph = Font::new("Segoe UI Symbol", 9.0);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+
+        for i in 0..m.rows.len() {
+            let r = m.rows[i].clone();
+            let hov = (i as i32) == m.hover_row;
+
+            match r.kind {
+                "sep" => {
+                    let ly = (r.bounds.y + r.bounds.height / 2) as f32;
+                    let p = Pen::new(Color::argb(30, 210, 195, 255), 1.0);
+                    g.draw_line(
+                        &p,
+                        (r.bounds.x + s(6.0)) as f32,
+                        ly,
+                        (r.bounds.right() - s(6.0)) as f32,
+                        ly,
+                    );
+                }
+                "slider" => {
+                    let pct = ((((alpha - 30) as f64 / 200.0) * 100.0).round() as i32).clamp(0, 100);
+                    let tb = SolidBrush::new(Color::rgb(242, 246, 255));
+                    g.draw_string(
+                        "Щільність скла",
+                        &f_bold,
+                        &tb,
+                        RectF::new(
+                            (r.bounds.x + s(8.0)) as f32,
+                            (r.bounds.y + s(3.0)) as f32,
+                            (r.bounds.width - s(58.0)) as f32,
+                            s(18.0) as f32,
+                        ),
+                        &sf_l,
+                    );
+                    let br = RectI::new(
+                        r.bounds.right() - s(46.0),
+                        r.bounds.y + s(3.0),
+                        s(38.0),
+                        s(18.0),
+                    );
+                    if let Some(bp) = GraphicsPath::round_rect(br, s(5.0)) {
+                        let bb = SolidBrush::new(Color::argb(46, 255, 255, 255));
+                        let bt = SolidBrush::new(Color::rgb(245, 250, 255));
+                        g.fill_path(&bb, &bp);
+                        g.draw_string(
+                            &format!("{}%", pct),
+                            &f_small,
+                            &bt,
+                            RectF::from_rect(br),
+                            &sf_c,
+                        );
+                    }
+
+                    let ty = r.bounds.y + s(31.0);
+                    let th = s(6.0);
+                    m.slider_track_rect =
+                        RectI::new(r.bounds.x + s(10.0), ty, r.bounds.width - s(20.0), th);
+                    if let Some(tp) = GraphicsPath::round_rect(m.slider_track_rect, th / 2) {
+                        let tb_tr = SolidBrush::new(Color::argb(48, 255, 255, 255));
+                        g.fill_path(&tb_tr, &tp);
+                    }
+
+                    let fw =
+                        ((m.slider_track_rect.width as f64 * (pct as f64 / 100.0)).round() as i32)
+                            .max(th);
+                    let fr = RectI::new(m.slider_track_rect.x, ty, fw, th);
+                    if let Some(fp) = GraphicsPath::round_rect(fr, th / 2) {
+                        let fb = LinearGradientBrush::new_i(
+                            PointI::new(m.slider_track_rect.x, ty),
+                            PointI::new(m.slider_track_rect.right(), ty),
+                            Color::argb(190, 220, 240, 255),
+                            Color::argb(245, 255, 255, 255),
+                        );
+                        g.fill_path(&fb, &fp);
+                    }
+
+                    let td = s(13.0);
+                    let tx = m.slider_track_rect.x
+                        + (((m.slider_track_rect.width - td) as f64 * (pct as f64 / 100.0)).round()
+                            as i32);
+                    let tr = RectI::new(tx, ty + (th - td) / 2, td, td);
+                    let thb = SolidBrush::new(Color::WHITE);
+                    let thp = Pen::new(Color::argb(160, 190, 225, 255), (1.4 * dpi).max(1.0));
+                    g.fill_ellipse_i(&thb, tr);
+                    g.draw_ellipse_i(&thp, tr);
+                }
+                _ => {
+                    if hov {
+                        let hc = if r.is_danger {
+                            Color::argb(46, 244, 63, 94)
+                        } else {
+                            Color::argb(30, 210, 195, 255)
+                        };
+                        if let Some(hp) = GraphicsPath::round_rect(r.bounds, s(7.0)) {
+                            let hb = SolidBrush::new(hc);
+                            g.fill_path(&hb, &hp);
+                        }
+                    }
+                    let mut tx = r.bounds.x + s(8.0);
+                    if !r.glyph.is_empty() {
+                        let gc = if r.is_danger {
+                            Color::rgb(251, 113, 133)
+                        } else {
+                            Color::rgb(190, 170, 235)
+                        };
+                        let gb = SolidBrush::new(gc);
+                        g.draw_string(
+                            r.glyph,
+                            &f_glyph,
+                            &gb,
+                            RectF::new(
+                                (r.bounds.x + s(6.0)) as f32,
+                                r.bounds.y as f32,
+                                s(20.0) as f32,
+                                r.bounds.height as f32,
+                            ),
+                            &sf_c,
+                        );
+                        tx = r.bounds.x + s(29.0);
+                    }
+                    let tc = if r.is_danger {
+                        Color::rgb(244, 128, 146)
+                    } else {
+                        Color::rgb(234, 230, 245)
+                    };
+                    let rp = if r.kind == "toggle" { s(44.0) } else { s(8.0) };
+                    let tb = SolidBrush::new(tc);
+                    g.draw_string(
+                        r.text,
+                        &f_main,
+                        &tb,
+                        RectF::new(
+                            tx as f32,
+                            r.bounds.y as f32,
+                            (r.bounds.right() - tx - rp) as f32,
+                            r.bounds.height as f32,
+                        ),
+                        &sf_l,
+                    );
+
+                    if r.kind == "toggle" {
+                        let on = match r.act {
+                            Some(WidgetMenuAct::ToggleCompact) => chk_compact,
+                            Some(WidgetMenuAct::ToggleAlwaysOnTop) => chk_top,
+                            Some(WidgetMenuAct::ToggleStartup) => chk_start,
+                            _ => false,
+                        };
+                        let sw_w = s(30.0);
+                        let sw_h = s(16.0);
+                        let sr = RectI::new(
+                            r.bounds.right() - s(8.0) - sw_w,
+                            r.bounds.y + (r.bounds.height - sw_h) / 2,
+                            sw_w,
+                            sw_h,
+                        );
+                        if let Some(sp) = GraphicsPath::round_rect(sr, sw_h / 2) {
+                            let sb = SolidBrush::new(if on {
+                                Color::argb(235, 245, 169, 66)
+                            } else {
+                                Color::argb(46, 210, 195, 255)
+                            });
+                            g.fill_path(&sb, &sp);
+                        }
+                        let kd = sw_h - s(4.0);
+                        let kx = if on {
+                            sr.right() - kd - s(2.0)
+                        } else {
+                            sr.x + s(2.0)
+                        };
+                        let kb = SolidBrush::new(if on {
+                            Color::rgb(16, 12, 26)
+                        } else {
+                            Color::rgb(220, 215, 235)
+                        });
+                        g.fill_ellipse_i(&kb, RectI::new(kx, sr.y + s(2.0), kd, kd));
+                    }
+                }
+            }
+        }
+
+        set_layered_bitmap(m.hwnd, bmp, m.x, m.y);
+    }
+
+    fn update_menu_slider(&mut self, mx: i32) {
+        let track = match &self.menu {
+            Some(m) => m.slider_track_rect,
+            None => return,
+        };
+        if track.width <= 0 {
+            return;
+        }
+        let ratio = (((mx - track.x) as f64) / (track.width as f64)).clamp(0.0, 1.0);
+        let alpha = ((30.0 + ratio * 200.0).round() as i32).clamp(30, 230);
+        self.cfg.card_alpha = alpha;
+        self.save_config();
+        self.render_widget();
+        self.render_menu();
+    }
+
+    fn execute_menu_act(&mut self, act: WidgetMenuAct) {
+        match act {
+            WidgetMenuAct::ToggleCompact => {
+                self.cfg.compact_mode = !self.cfg.compact_mode;
+                self.save_config();
+                self.update_dimensions();
+                self.apply_initial_position();
+                self.update_desktop_visibility_now();
+            }
+            WidgetMenuAct::ToggleAlwaysOnTop => {
+                self.cfg.always_on_top = !self.cfg.always_on_top;
+                self.save_config();
+                self.update_desktop_visibility_now();
+            }
+            WidgetMenuAct::ToggleStartup => {
+                let cur = is_suite_autostart_enabled();
+                set_suite_autostart_enabled(!cur);
+            }
+            WidgetMenuAct::OpenLauncher => {
+                open_launcher_window();
+            }
+            WidgetMenuAct::HideToTray => {
+                self.toggle_visibility();
+            }
+            WidgetMenuAct::ExitWidget => unsafe {
+                PostQuitMessage(0);
+            },
+        }
+    }
+}
+
+// --- WinEvent Hook & Window Procs ---
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_obj: i32,
+    _id_child: i32,
+    _thr: u32,
+    _time: u32,
+) {
+    if id_obj != 0 || hwnd.0.is_null() || IS_DRAGGING_ATOMIC.load(Ordering::Relaxed) {
+        return;
+    }
+    let w = WIDGET_HWND_ATOMIC.load(Ordering::Relaxed);
+    if w != 0 {
+        let _ = PostMessageW(
+            HWND(w as *mut std::ffi::c_void),
+            WM_APP_WINEVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+fn unpack_pt(lparam: LPARAM) -> PointI {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    PointI::new(x, y)
+}
+
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                with_app(|app| app.toggle_visibility());
+                return LRESULT(0);
+            }
+        }
+        WM_TIMER => {
+            let tid = wparam.0;
+            with_app(|app| match tid {
+                TIMER_POLL => app.request_poll(),
+                TIMER_ANIM => {
+                    if !app.cfg.is_hidden && !app.is_auto_hidden_by_app && app.snap.is_playing {
+                        app.eq_phase += 0.28;
+                        if app.marquee_wait > 0 {
+                            app.marquee_wait -= 1;
+                        } else {
+                            app.marquee_offset += 1.3;
+                        }
+                        app.render_widget();
+                    }
+                }
+                TIMER_VIS_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_VIS_DEBOUNCE);
+                    app.update_desktop_visibility_now();
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_APP_WINEVENT => {
+            let _ = KillTimer(hwnd, TIMER_VIS_DEBOUNCE);
+            let _ = SetTimer(hwnd, TIMER_VIS_DEBOUNCE, 65, None);
+            return LRESULT(0);
+        }
+        WM_APP_SMTC_SNAP => {
+            with_app(|app| {
+                let next = app.latest_snap.lock().ok().and_then(|mut g| g.take());
+                if let Some(snap) = next {
+                    app.apply_snapshot(snap);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP {
+                with_app(|app| app.toggle_visibility());
+            } else if ev == WM_RBUTTONUP {
+                let entries = vec![
+                    TrayMenuEntry::Item {
+                        id: 1,
+                        label: "Показати / Сховати віджет (Alt + M)".to_string(),
+                        checked: false,
+                    },
+                    TrayMenuEntry::Item {
+                        id: 2,
+                        label: "Скинути позицію (правий нижній кут)".to_string(),
+                        checked: false,
+                    },
+                    TrayMenuEntry::Separator,
+                    TrayMenuEntry::Item {
+                        id: 3,
+                        label: "Вийти з віджета".to_string(),
+                        checked: false,
+                    },
+                ];
+                if let Some(cmd) = show_tray_popup_menu(hwnd, &entries) {
+                    with_app(|app| match cmd {
+                        1 => app.toggle_visibility(),
+                        2 => {
+                            app.cfg.has_custom_pos = false;
+                            app.cfg.is_hidden = false;
+                            app.apply_initial_position();
+                            app.save_config();
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            app.update_desktop_visibility_now();
+                            app.render_widget();
+                        }
+                        3 => PostQuitMessage(0),
+                        _ => {}
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.tracking_mouse = true;
+                }
+                if app.dragging {
+                    let cur = cursor_pos();
+                    let wa = primary_working_area();
+                    let nx = (app.drag_orig_pos.x + (cur.x - app.drag_start_screen.x)).clamp(
+                        wa.left() - app.shadow_pad,
+                        wa.right() - app.card_w - app.shadow_pad,
+                    );
+                    let ny = (app.drag_orig_pos.y + (cur.y - app.drag_start_screen.y)).clamp(
+                        wa.top() - app.shadow_pad,
+                        wa.bottom() - app.card_h - app.shadow_pad,
+                    );
+                    app.left = nx;
+                    app.top = ny;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    return;
+                }
+                let h = app.hit_button(pt);
+                USE_HAND_ATOMIC.store(h != 0, Ordering::Relaxed);
+                if h != app.hover_btn {
+                    app.hover_btn = h;
+                    app.render_widget();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            USE_HAND_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                app.tracking_mouse = false;
+                if !app.dragging && app.hover_btn != 0 {
+                    app.hover_btn = 0;
+                    app.render_widget();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SETCURSOR => {
+            let hand = USE_HAND_ATOMIC.load(Ordering::Relaxed);
+            if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                let _ = SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                let h = app.hit_button(pt);
+                match h {
+                    1 => {
+                        let _ = app.smtc_tx.send(SmtcCmd::Prev);
+                        return;
+                    }
+                    2 => {
+                        app.snap.is_playing = !app.snap.is_playing;
+                        app.render_widget();
+                        let _ = app.smtc_tx.send(SmtcCmd::TogglePlay);
+                        return;
+                    }
+                    3 => {
+                        let _ = app.smtc_tx.send(SmtcCmd::Next);
+                        return;
+                    }
+                    4 => {
+                        app.toggle_visibility();
+                        return;
+                    }
+                    _ => {}
+                }
+                app.dragging = true;
+                IS_DRAGGING_ATOMIC.store(true, Ordering::Relaxed);
+                app.drag_start_screen = cursor_pos();
+                app.drag_orig_pos = PointI::new(app.left, app.top);
+                let _ = SetCapture(hwnd);
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            IS_DRAGGING_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                if app.dragging {
+                    app.dragging = false;
+                    app.cfg.has_custom_pos = true;
+                    app.cfg.pos_x = app.left;
+                    app.cfg.pos_y = app.top;
+                    app.save_config();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            let screen_pt = cursor_pos();
+            with_app(|app| app.show_context_menu(screen_pt));
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {
+            let tm = TOGGLE_MSG_ATOMIC.load(Ordering::Relaxed);
+            if tm != 0 && msg == tm {
+                with_app(|app| app.toggle_visibility());
+                return LRESULT(0);
+            }
+            let rm = RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
+            if rm != 0 && msg == rm {
+                with_app(|app| {
+                    app.load_config();
+                    app.update_dimensions();
+                    app.apply_initial_position();
+                    app.update_desktop_visibility_now();
+                    if !app.cfg.is_hidden {
+                        app.render_widget();
+                    }
+                });
+                return LRESULT(0);
+            }
+            let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);
+            if am != 0 && msg == am {
+                match wparam.0 {
+                    ACT_WIDGET_RESET_POS => {
+                        with_app(|app| {
+                            app.cfg.has_custom_pos = false;
+                            app.cfg.is_hidden = false;
+                            app.apply_initial_position();
+                            app.save_config();
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            app.update_desktop_visibility_now();
+                            app.render_widget();
+                        });
+                    }
+                    ACT_MODULE_QUIT => {
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
+            if qm != 0 && msg == qm {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                let dragging = match app.menu.as_mut() {
+                    Some(m) => {
+                        if !m.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            m.tracking_mouse = true;
+                        }
+                        m.dragging_slider
+                    }
+                    None => return,
+                };
+                if dragging {
+                    app.update_menu_slider(pt.x);
+                    return;
+                }
+                let mut changed = false;
+                if let Some(ref mut m) = app.menu {
+                    let mut f = -1i32;
+                    for (i, r) in m.rows.iter().enumerate() {
+                        if r.bounds.contains_pt(pt) {
+                            f = i as i32;
+                            break;
+                        }
+                    }
+                    if f != m.hover_row {
+                        m.hover_row = f;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.render_menu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                let mut changed = false;
+                if let Some(ref mut m) = app.menu {
+                    m.tracking_mouse = false;
+                    if !m.dragging_slider && m.hover_row != -1 {
+                        m.hover_row = -1;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.render_menu();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = unpack_pt(lparam);
+            with_app(|app| {
+                let mut kind = "";
+                let mut act = None;
+                if let Some(ref mut m) = app.menu {
+                    for r in &m.rows {
+                        if r.bounds.contains_pt(pt) {
+                            kind = r.kind;
+                            act = r.act;
+                            if r.kind == "slider" {
+                                m.dragging_slider = true;
+                                let _ = SetCapture(hwnd);
+                            }
+                            break;
+                        }
+                    }
+                }
+                match kind {
+                    "slider" => app.update_menu_slider(pt.x),
+                    "toggle" => {
+                        if let Some(a) = act {
+                            app.execute_menu_act(a);
+                            app.render_menu();
+                        }
+                    }
+                    "action" => {
+                        app.close_menu();
+                        if let Some(a) = act {
+                            app.execute_menu_act(a);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with_app(|app| {
+                if let Some(ref mut m) = app.menu {
+                    m.dragging_slider = false;
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            with_app(|app| app.close_menu());
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn run() {
+    set_dpi_aware();
+    let Some(instance_guard) = acquire_single_instance(
+        "Local\\AetherMediaWidgetMutex",
+        "WM_AETHER_MEDIA_WIDGET_TOGGLE",
+    ) else {
+        return;
+    };
+    RELOAD_MSG_ATOMIC.store(register_window_message(MSG_WIDGET_RELOAD), Ordering::Relaxed);
+    ACTION_MSG_ATOMIC.store(register_window_message(MSG_WIDGET_ACTION), Ordering::Relaxed);
+    QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let dpi = get_system_dpi_scale();
+    let base_dir = exe_dir();
+
+    unsafe {
+        let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+
+        let cls = to_wide("AetherMediaWidgetClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(widget_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let menu_cls = to_wide("AetherMediaWidgetMenuClass");
+        let wc_menu = WNDCLASSW {
+            lpfnWndProc: Some(menu_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(menu_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_menu);
+
+        let title = to_wide("Aether Media Widget");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+
+        WIDGET_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Relaxed);
+        TOGGLE_MSG_ATOMIC.store(instance_guard.toggle_msg, Ordering::Relaxed);
+
+        let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, VK_M);
+
+        let (smtc_tx, smtc_rx) = mpsc::channel::<SmtcCmd>();
+        let latest_snap: Arc<Mutex<Option<MediaSnapshot>>> = Arc::new(Mutex::new(None));
+        let snap_writer = Arc::clone(&latest_snap);
+        let hwnd_val = hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            let mut bridge = SmtcBridge::new(false);
+            while let Ok(cmd) = smtc_rx.recv() {
+                // Coalesce burst Poll commands
+                let mut final_cmd = cmd;
+                while let Ok(next_cmd) = smtc_rx.try_recv() {
+                    if !matches!(next_cmd, SmtcCmd::Poll) {
+                        final_cmd = next_cmd;
+                        break;
+                    }
+                }
+                match final_cmd {
+                    SmtcCmd::Poll => {}
+                    SmtcCmd::Prev => {
+                        bridge.prev_track();
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                    SmtcCmd::TogglePlay => {
+                        bridge.toggle_play_pause();
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                    SmtcCmd::Next => {
+                        bridge.next_track();
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                }
+                let snap = bridge.poll();
+                if let Ok(mut g) = snap_writer.lock() {
+                    *g = Some(snap);
+                }
+                let target = HWND(hwnd_val as *mut std::ffi::c_void);
+                let _ = PostMessageW(target, WM_APP_SMTC_SNAP, WPARAM(0), LPARAM(0));
+            }
+        });
+
+        let tray = if !is_mutex_alive(MUTEX_LAUNCHER) {
+            build_tray_icon()
+                .map(|hic| TrayIcon::new(hwnd, 1, WM_APP_TRAY, "Aether Media Widget (Alt + M)", hic))
+        } else {
+            None
+        };
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let hooks = vec![
+            SetWinEventHook(0x0003, 0x0003, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x0016, 0x0017, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x8002, 0x8003, None, Some(win_event_proc), 0, 0, flags),
+            SetWinEventHook(0x800B, 0x800B, None, Some(win_event_proc), 0, 0, flags),
+        ];
+
+        let mut app = WidgetApp {
+            hwnd,
+            toggle_msg: instance_guard.toggle_msg,
+            cfg_path: base_dir.join("widget_config.json"),
+            cfg: WidgetConfig::default(),
+            dpi,
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+            shadow_pad: 28,
+            card_w: 346,
+            card_h: 116,
+            back_buffer: None,
+            cover_bmp: None,
+            cover_accent: Color::rgb(245, 169, 66),
+            snap: MediaSnapshot::default_widget(),
+            smtc_tx,
+            latest_snap,
+            hover_btn: 0,
+            btn_prev: RectI::empty(),
+            btn_play: RectI::empty(),
+            btn_next: RectI::empty(),
+            btn_hide: RectI::empty(),
+            dragging: false,
+            tracking_mouse: false,
+            drag_start_screen: PointI::default(),
+            drag_orig_pos: PointI::default(),
+            eq_phase: 0.0,
+            marquee_offset: 0.0,
+            marquee_wait: 45,
+            is_auto_hidden_by_app: false,
+            menu: None,
+            _tray: tray,
+            hooks,
+        };
+
+        app.load_config();
+        app.update_dimensions();
+        app.apply_initial_position();
+        app.update_desktop_visibility_now();
+        app.request_poll();
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(app);
+        });
+
+        let _ = SetTimer(hwnd, TIMER_POLL, 900, None);
+        let _ = SetTimer(hwnd, TIMER_ANIM, 55, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        with_app(|app| {
+            app.close_menu();
+            for h in app.hooks.drain(..) {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+        });
+    }
+}
