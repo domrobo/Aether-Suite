@@ -62,7 +62,7 @@ use crate::win_utils::{
     public_desktop_dir, register_window_message, resolve_target_monitor, scale,
     send_to_recycle_bin, set_dpi_aware, shell_launch_item, shell_select_in_explorer,
     show_explorer_context_menu, spawn_dir_watcher, to_wide, toggle_classic_desktop_icons,
-    user_desktop_dir,
+    user_desktop_dir, FrostedBackdrop,
 };
 
 const HOTKEY_ID: i32 = 9002;
@@ -233,6 +233,7 @@ struct AppState {
     anim_start: Instant,
 
     back_buffer: Option<Bitmap>,
+    backdrop: FrostedBackdrop,
     items: Vec<SpatialDesktopItem>,
     hover_idx: Option<usize>,
     selected_idx: Option<usize>,
@@ -471,6 +472,9 @@ impl AppState {
             self.suite_cfg.acrylic_blur_opacity,
         );
         self.refresh_monitor_layout();
+        if !self.is_open {
+            self.backdrop.capture_monitor(self.mon_bounds);
+        }
     }
 
     fn refresh_monitor_layout(&mut self) {
@@ -1250,13 +1254,30 @@ impl AppState {
         if need_new {
             self.back_buffer = Bitmap::new(self.screen_w, self.screen_h);
         }
-        let Some(ref bmp) = self.back_buffer else {
+        let Some(bmp) = self.back_buffer.take() else {
             return;
         };
-        let Some(g) = Graphics::from_bitmap(bmp) else {
+        let Some(g) = Graphics::from_bitmap(&bmp) else {
+            self.back_buffer = Some(bmp);
             return;
         };
         g.clear_transparent_and_setup();
+
+        // 0. World-locked Frosted Glass backdrop blur when enabled
+        if self.suite_cfg.acrylic_blur_enabled {
+            let screen_rect = RectI::new(
+                self.mon_work_x,
+                self.mon_work_y + current_top_y,
+                self.screen_w,
+                self.screen_h,
+            );
+            let _ = self.backdrop.draw_aligned(
+                &g,
+                RectI::new(0, 0, self.screen_w, self.screen_h),
+                screen_rect,
+                self.suite_cfg.acrylic_blur_opacity,
+            );
+        }
 
         // 1. Translucent smoked-glass gradient backdrop
         let a_top = self.cfg.backdrop_alpha.clamp(2, 245) as u8;
@@ -1531,12 +1552,14 @@ impl AppState {
             );
         }
 
+        drop(g);
         set_layered_bitmap(
             self.veil_hwnd,
-            bmp,
+            &bmp,
             self.mon_work_x,
             self.mon_work_y + current_top_y,
         );
+        self.back_buffer = Some(bmp);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1621,6 +1644,9 @@ impl AppState {
             return;
         }
         self.refresh_monitor_layout();
+        if !self.is_open {
+            self.backdrop.capture_monitor(self.mon_bounds);
+        }
 
         self.type_buffer.clear();
         self.toast_text.clear();
@@ -3578,6 +3604,7 @@ pub fn run() {
             menu_open: false,
             anim_start: Instant::now(),
             back_buffer: None,
+            backdrop: FrostedBackdrop::new(),
             items: Vec::new(),
             hover_idx: None,
             selected_idx: None,

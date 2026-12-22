@@ -44,9 +44,9 @@ use crate::suite_ipc::{
 use crate::sys_controls::{get_master_volume, set_master_volume};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, apply_window_blur, cursor_pos, exe_dir, get_window_dpi_scale,
+    acquire_single_instance, apply_window_blur_clipped, cursor_pos, exe_dir, get_window_dpi_scale,
     is_widget_area_clear, register_window_message, resolve_target_monitor, scale, set_dpi_aware,
-    to_wide,
+    to_wide, FrostedBackdrop,
 };
 
 const HOTKEY_ID: i32 = 9055;
@@ -120,6 +120,7 @@ struct WidgetApp {
     suite_cfg: SuiteConfig,
 
     dpi: f32,
+    mon_bounds: RectI,
     work_area: RectI,
     left: i32,
     top: i32,
@@ -130,6 +131,8 @@ struct WidgetApp {
     card_h: i32,
 
     back_buffer: Option<Bitmap>,
+    backdrop: FrostedBackdrop,
+    was_visible_on_screen: bool,
     cover_bmp: Option<Bitmap>,
     prev_cover_bmp: Option<Bitmap>,
     cover_fade: f32,
@@ -271,6 +274,22 @@ impl WidgetApp {
         }
     }
 
+    fn apply_blur_now(&self) {
+        let card = RectI::new(self.shadow_pad, self.shadow_pad, self.card_w, self.card_h);
+        let rad = if self.cfg.compact_mode {
+            self.s(22.0)
+        } else {
+            self.s(24.0)
+        };
+        apply_window_blur_clipped(
+            self.hwnd,
+            self.suite_cfg.acrylic_blur_enabled,
+            true,
+            self.suite_cfg.acrylic_blur_opacity,
+            Some((card, rad)),
+        );
+    }
+
     fn update_dimensions(&mut self) {
         self.shadow_pad = self.s(14.0);
         self.card_w = if self.cfg.compact_mode {
@@ -286,6 +305,7 @@ impl WidgetApp {
         self.width = self.card_w + self.shadow_pad * 2;
         self.height = self.card_h + self.shadow_pad * 2;
         self.back_buffer = None;
+        self.apply_blur_now();
     }
 
     fn apply_suite_settings(&mut self) {
@@ -302,13 +322,8 @@ impl WidgetApp {
                 );
             }
         }
-        apply_window_blur(
-            self.hwnd,
-            self.suite_cfg.acrylic_blur_enabled,
-            true,
-            self.suite_cfg.acrylic_blur_opacity,
-        );
         let mon = resolve_target_monitor(self.suite_cfg.target_monitor);
+        self.mon_bounds = mon.bounds;
         self.work_area = mon.work_area;
         self.dpi = mon.dpi_scale;
         self.update_dimensions();
@@ -355,11 +370,16 @@ impl WidgetApp {
         unsafe {
             if self.cfg.is_hidden {
                 self.is_auto_hidden_by_app = false;
+                self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 return;
             }
             if self.cfg.always_on_top {
                 self.is_auto_hidden_by_app = false;
+                if !self.was_visible_on_screen || !self.backdrop.has_capture() {
+                    self.backdrop.capture_monitor(self.mon_bounds);
+                }
+                self.was_visible_on_screen = true;
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -383,6 +403,10 @@ impl WidgetApp {
             let was_hidden = self.is_auto_hidden_by_app;
             self.is_auto_hidden_by_app = !clear;
             if clear {
+                if !self.was_visible_on_screen || was_hidden || !self.backdrop.has_capture() {
+                    self.backdrop.capture_monitor(self.mon_bounds);
+                }
+                self.was_visible_on_screen = true;
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -397,6 +421,7 @@ impl WidgetApp {
                     self.request_poll();
                 }
             } else {
+                self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
@@ -523,12 +548,35 @@ impl WidgetApp {
             }
 
             let base_a = self.cfg.card_alpha.clamp(30, 230);
-            let tint_a = ((base_a as f64 * 0.68) as i32).clamp(22, 155);
-            let sheen_top_a = ((base_a as f64 * 0.58) as i32 + 24).clamp(42, 120);
-            let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
+            let raw_tint_a = ((base_a as f64 * 0.68) as i32).clamp(22, 155);
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+                // 0. Pixel-perfect rounded Frosted Glass backdrop blur
+                let mut drew_blur = false;
+                if self.suite_cfg.acrylic_blur_enabled {
+                    let screen_card = RectI::new(
+                        self.left + self.shadow_pad,
+                        self.top + self.shadow_pad,
+                        self.card_w,
+                        self.card_h,
+                    );
+                    drew_blur = self.backdrop.draw_aligned(
+                        &g,
+                        card,
+                        screen_card,
+                        self.suite_cfg.acrylic_blur_opacity,
+                    );
+                }
+
+                let tint_a = if drew_blur {
+                    ((raw_tint_a as f64 * 0.56).round() as i32).clamp(22, 108)
+                } else {
+                    raw_tint_a
+                };
+                let sheen_top_a = ((base_a as f64 * 0.58) as i32 + 24).clamp(42, 120);
+                let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
 
                 // 1. Neutral-cool adaptive glass scrim
                 let scrim = LinearGradientBrush::new_i(
@@ -1930,6 +1978,9 @@ unsafe extern "system" fn widget_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                    if app.suite_cfg.acrylic_blur_enabled {
+                        app.render_widget();
+                    }
                     return;
                 }
                 let h = app.hit_button(pt);
@@ -2304,12 +2355,6 @@ pub fn run() {
         if hk.vk != 0 {
             let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
         }
-        apply_window_blur(
-            hwnd,
-            suite_cfg.acrylic_blur_enabled,
-            true,
-            suite_cfg.acrylic_blur_opacity,
-        );
 
         let (smtc_tx, smtc_rx) = mpsc::channel::<SmtcCmd>();
         let latest_snap: Arc<Mutex<Option<MediaSnapshot>>> = Arc::new(Mutex::new(None));
@@ -2390,6 +2435,7 @@ pub fn run() {
             cfg: WidgetConfig::default(),
             suite_cfg,
             dpi,
+            mon_bounds: mon.bounds,
             work_area: mon.work_area,
             left: 0,
             top: 0,
@@ -2399,6 +2445,8 @@ pub fn run() {
             card_w: 346,
             card_h: 116,
             back_buffer: None,
+            backdrop: FrostedBackdrop::new(),
+            was_visible_on_screen: false,
             cover_bmp: None,
             prev_cover_bmp: None,
             cover_fade: 1.0,

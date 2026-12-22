@@ -53,11 +53,11 @@ use crate::sys_controls::{
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, add_months, any_mouse_button_down, apply_window_blur, cursor_pos,
-    exe_dir, get_window_dpi_scale, is_fullscreen_game_or_video_active, month_calendar_grid,
-    my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string, register_window_message,
-    resolve_target_monitor, scale, set_dpi_aware, shell_open_uri, spawn_dir_watcher, to_wide,
-    uk_month_full_name, unix_millis_stamp, LocalClock,
+    acquire_single_instance, add_months, any_mouse_button_down, apply_window_blur_clipped,
+    cursor_pos, exe_dir, get_window_dpi_scale, is_fullscreen_game_or_video_active,
+    month_calendar_grid, my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string,
+    register_window_message, resolve_target_monitor, scale, set_dpi_aware, shell_open_uri,
+    spawn_dir_watcher, to_wide, uk_month_full_name, unix_millis_stamp, FrostedBackdrop, LocalClock,
 };
 
 const HOTKEY_ID: i32 = 9077;
@@ -220,6 +220,7 @@ struct DashApp {
     wp_sync_busy: Arc<Mutex<bool>>,
 
     mouse_hook: HHOOK,
+    backdrop: FrostedBackdrop,
 }
 
 static DASH_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
@@ -863,6 +864,17 @@ impl DashApp {
         }
     }
 
+    fn apply_blur_now(&self) {
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        apply_window_blur_clipped(
+            self.hwnd,
+            self.suite_cfg.acrylic_blur_enabled,
+            true,
+            self.suite_cfg.acrylic_blur_opacity,
+            Some((card, self.s(24.0))),
+        );
+    }
+
     fn apply_suite_settings(&mut self) {
         self.suite_cfg = SuiteConfig::load();
         unsafe {
@@ -877,12 +889,6 @@ impl DashApp {
                 );
             }
         }
-        apply_window_blur(
-            self.hwnd,
-            self.suite_cfg.acrylic_blur_enabled,
-            true,
-            self.suite_cfg.acrylic_blur_opacity,
-        );
         self.refresh_monitor_layout();
         self.spawn_wallpaper_sync();
     }
@@ -910,6 +916,7 @@ impl DashApp {
         CARD_R_ATOMIC.store(self.open_x + self.pad + self.card_w, Ordering::Relaxed);
         CARD_B_ATOMIC.store(self.top_y + self.pad + self.card_h, Ordering::Relaxed);
         self.back_buffer = None;
+        self.apply_blur_now();
     }
 
     fn refresh_monitor_layout(&mut self) {
@@ -1102,6 +1109,9 @@ impl DashApp {
             return;
         }
         self.refresh_monitor_layout();
+        if !self.is_open {
+            self.backdrop.capture_monitor(self.mon_bounds);
+        }
 
         let (v, m) = get_master_volume();
         self.vol_pct = v;
@@ -1232,11 +1242,38 @@ impl DashApp {
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
+                // Pixel-perfect rounded Frosted Glass backdrop blur
+                let mut drew_blur = false;
+                if self.suite_cfg.acrylic_blur_enabled {
+                    let screen_card = RectI::new(
+                        win_x + self.pad,
+                        self.top_y + self.pad,
+                        self.card_w,
+                        self.card_h,
+                    );
+                    drew_blur = self.backdrop.draw_aligned(
+                        &g,
+                        card,
+                        screen_card,
+                        self.suite_cfg.acrylic_blur_opacity,
+                    );
+                }
+
+                let (bg_top, bg_bot) = if drew_blur {
+                    let at = ((th.bg_top.a() as f32 * 0.64).round() as u8).max(40);
+                    let ab = ((th.bg_bot.a() as f32 * 0.64).round() as u8).max(52);
+                    (
+                        Color::argb(at, th.bg_top.r(), th.bg_top.g(), th.bg_top.b()),
+                        Color::argb(ab, th.bg_bot.r(), th.bg_bot.g(), th.bg_bot.b()),
+                    )
+                } else {
+                    (th.bg_top, th.bg_bot)
+                };
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    th.bg_top,
-                    th.bg_bot,
+                    bg_top,
+                    bg_bot,
                 );
                 g.fill_rect_i(&scrim, card);
 
@@ -2959,12 +2996,6 @@ pub fn run() {
         if hk.vk != 0 {
             let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
         }
-        apply_window_blur(
-            hwnd,
-            suite_cfg.acrylic_blur_enabled,
-            true,
-            suite_cfg.acrylic_blur_opacity,
-        );
         let _ = ShowWindow(hwnd, SW_HIDE);
 
         // Top-right corner 18x14 invisible hot-zone
@@ -3202,9 +3233,11 @@ pub fn run() {
             last_synced_wallpaper: Arc::new(Mutex::new(String::new())),
             wp_sync_busy: Arc::new(Mutex::new(false)),
             mouse_hook: HHOOK::default(),
+            backdrop: FrostedBackdrop::new(),
         };
 
         app.load_config();
+        app.apply_blur_now();
         app.spawn_weather_fetch();
         app.spawn_wallpaper_sync();
 

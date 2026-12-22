@@ -44,10 +44,10 @@ use crate::suite_ipc::{
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, apply_window_blur, cursor_pos, enumerate_monitors, format_hotkey,
-    get_system_dpi_scale, get_window_dpi_scale, pick_open_profile_path, pick_save_profile_path,
-    primary_working_area, register_window_message, scale, set_dpi_aware, shell_open_uri, to_wide,
-    toggle_classic_desktop_icons,
+    acquire_single_instance, apply_window_blur_clipped, cursor_pos, enumerate_monitors,
+    format_hotkey, get_system_dpi_scale, get_window_dpi_scale, pick_open_profile_path,
+    pick_save_profile_path, primary_screen_bounds, primary_working_area, register_window_message,
+    scale, set_dpi_aware, shell_open_uri, to_wide, toggle_classic_desktop_icons, FrostedBackdrop,
 };
 
 const HOTKEY_LAUNCHER_ID: i32 = 9090;
@@ -170,6 +170,7 @@ struct LauncherApp {
     toast_is_err: bool,
 
     back_buffer: Option<Bitmap>,
+    backdrop: FrostedBackdrop,
     _tray: Option<TrayIcon>,
 }
 
@@ -290,11 +291,13 @@ impl LauncherApp {
     }
 
     fn apply_blur_now(&self) {
-        apply_window_blur(
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        apply_window_blur_clipped(
             self.hwnd,
             self.suite_cfg.acrylic_blur_enabled,
             true,
             self.suite_cfg.acrylic_blur_opacity,
+            Some((card, self.s(22.0))),
         );
     }
 
@@ -411,6 +414,9 @@ impl LauncherApp {
 
     fn show_window(&mut self) {
         self.reload_sub_configs();
+        if !self.is_visible {
+            self.backdrop.capture_monitor(primary_screen_bounds());
+        }
         self.is_visible = true;
         self.render();
         unsafe {
@@ -494,12 +500,34 @@ impl LauncherApp {
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
-                // Deep Aether Eclipse glass shell
+                // Pixel-perfect rounded Frosted Glass backdrop blur
+                let mut drew_blur = false;
+                if self.suite_cfg.acrylic_blur_enabled {
+                    let screen_card = RectI::new(
+                        self.left + self.pad,
+                        self.top + self.pad,
+                        self.card_w,
+                        self.card_h,
+                    );
+                    drew_blur = self.backdrop.draw_aligned(
+                        &g,
+                        card,
+                        screen_card,
+                        self.suite_cfg.acrylic_blur_opacity,
+                    );
+                }
+
+                // Deep Aether Eclipse glass shell (translucent frost tint when blur is active)
+                let (a_top, a_bot) = if drew_blur {
+                    (165, 190)
+                } else {
+                    (246, 250)
+                };
                 let bg = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    Color::argb(246, 18, 15, 30),
-                    Color::argb(250, 10, 9, 18),
+                    Color::argb(a_top, 18, 15, 30),
+                    Color::argb(a_bot, 10, 9, 18),
                 );
                 g.fill_rect_i(&bg, card);
 
@@ -1224,7 +1252,7 @@ impl LauncherApp {
                 blur_r.width - self.s(28.0),
                 self.s(36.0),
             ),
-            "✨  Апаратне розмиття фону (DWM Acrylic Blur)",
+            "✨  Розмиття фону (Frosted Glass Blur)",
             self.suite_cfg.acrylic_blur_enabled,
             HitId::ToggleAcrylicBlur,
         );
@@ -1240,7 +1268,7 @@ impl LauncherApp {
                     blur_r.width - self.s(36.0),
                     self.s(50.0),
                 ),
-                "Інтенсивність Acrylic-тонування",
+                "Сила розмиття скла",
                 blur_pct,
                 HitId::AcrylicSlider,
             );
@@ -2738,6 +2766,9 @@ unsafe extern "system" fn launcher_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                    if app.suite_cfg.acrylic_blur_enabled {
+                        app.render();
+                    }
                     return;
                 }
                 if !matches!(app.drag_slider, DragSlider::None) {
@@ -2883,6 +2914,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                 app.width = app.card_w + app.pad * 2;
                 app.height = app.card_h + app.pad * 2;
                 app.back_buffer = None;
+                app.apply_blur_now();
                 if app.is_visible {
                     app.render();
                 }
@@ -3046,6 +3078,7 @@ pub fn run_launcher(start_minimized: bool) {
             toast: String::new(),
             toast_is_err: false,
             back_buffer: None,
+            backdrop: FrostedBackdrop::new(),
             _tray: tray,
         };
 
