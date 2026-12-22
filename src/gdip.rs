@@ -285,6 +285,11 @@ extern "system" {
         hbm_return: *mut HBITMAP,
         background: ARGB,
     ) -> GpStatus;
+    fn GdipCreateBitmapFromHBITMAP(
+        hbm: HBITMAP,
+        hpal: *mut c_void,
+        bitmap: *mut *mut GpBitmap,
+    ) -> GpStatus;
     fn GdipCreateHICONFromBitmap(bitmap: *mut GpBitmap, hbm_return: *mut HICON) -> GpStatus;
     fn GdipSaveImageToFile(
         image: *mut GpImage,
@@ -657,6 +662,35 @@ impl Bitmap {
     pub fn from_file(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         Self::from_bytes(&bytes)
+    }
+
+    /// Creates a GDI+ `Bitmap` copy from a Win32 `HBITMAP` (e.g. `CF_BITMAP` clipboard screenshot).
+    pub fn from_hbitmap(hbmp: HBITMAP) -> Option<Self> {
+        ensure_init();
+        if hbmp.is_invalid() {
+            return None;
+        }
+        unsafe {
+            let mut ptr: *mut GpBitmap = null_mut();
+            if GdipCreateBitmapFromHBITMAP(hbmp, null_mut(), &mut ptr) == 0 && !ptr.is_null() {
+                let mut w: u32 = 0;
+                let mut h: u32 = 0;
+                let _ = GdipGetImageWidth(ptr as *mut GpImage, &mut w);
+                let _ = GdipGetImageHeight(ptr as *mut GpImage, &mut h);
+                if w > 0 && h > 0 {
+                    Some(Self {
+                        ptr,
+                        width: w as i32,
+                        height: h as i32,
+                    })
+                } else {
+                    let _ = GdipDisposeImage(ptr as *mut GpImage);
+                    None
+                }
+            } else {
+                None
+            }
+        }
     }
 
     /// Converts a Win32 `HICON` to a 32-bit ARGB GDI+ `Bitmap` while preserving full 8-bit alpha!

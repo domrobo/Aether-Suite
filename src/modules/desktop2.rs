@@ -23,7 +23,7 @@ use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -48,14 +48,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
-    PointI, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
+    PointI, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
+    STRING_ALIGN_NEAR,
 };
+use crate::i18n::tr;
 use crate::md5::compute_icon_hash;
+use crate::quick_preview::{
+    build_preview_for_path, classify_target, format_size, load_zip_image_bitmap, render_pdf_page,
+    PreviewContent, PreviewTarget,
+};
 use crate::suite_ipc::{
     is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled, SuiteConfig,
     VeilConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE, ACT_MODULE_QUIT,
     MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL,
+    MSG_THEME_SYNC,
 };
+use crate::theme::{load_active_theme, SuiteTheme};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur, cursor_pos, exe_dir, from_wide_nul,
     get_window_dpi_scale, is_clean_desktop_visible, is_ctrl_down, is_shift_down,
@@ -197,6 +205,26 @@ struct SensorState {
     tracking_mouse: bool,
 }
 
+struct QuickLookState {
+    item_idx: usize,
+    current_path: PathBuf,
+    history: Vec<(PathBuf, String)>,
+    title: String,
+    subtitle: String,
+    content: PreviewContent,
+    scroll: usize,
+    hover_row: Option<usize>,
+    hover_btn: i32,
+    card_rect: RectI,
+    back_btn_rect: RectI,
+    open_btn_rect: RectI,
+    close_btn_rect: RectI,
+    pdf_prev_rect: RectI,
+    pdf_next_rect: RectI,
+    toggle_mode_rect: RectI,
+    row_rects: Vec<(usize, RectI)>,
+}
+
 #[allow(dead_code)]
 struct AppState {
     veil_hwnd: HWND,
@@ -208,6 +236,7 @@ struct AppState {
 
     cfg: VeilConfig,
     suite_cfg: SuiteConfig,
+    theme: SuiteTheme,
     sensor: SensorState,
     menu: Option<MenuState>,
     context_item_idx: Option<usize>,
@@ -263,6 +292,7 @@ struct AppState {
 
     type_buffer: String,
     toast_text: String,
+    quick_look: Option<QuickLookState>,
 
     pending_commits: Vec<(String, i32, i32)>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -274,6 +304,7 @@ static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static SUITE_RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static THEME_SYNC_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -1279,16 +1310,20 @@ impl AppState {
             );
         }
 
-        // 1. Translucent smoked-glass gradient backdrop
+        // 1. Translucent smoked-glass gradient backdrop (synchronized with active SuiteTheme)
         let a_top = self.cfg.backdrop_alpha.clamp(2, 245) as u8;
         let a_bot = (((a_top as f64) * 1.14).round() as i32).clamp(2, 252) as u8;
+        let th = self.theme.clone();
         let (c_top, c_bot) = match self.cfg.glass_tint_index {
             2 => (
                 Color::argb(a_top, 22, 13, 26),
                 Color::argb(a_bot, 11, 8, 17),
             ),
             3 => (Color::argb(a_top, 6, 17, 32), Color::argb(a_bot, 5, 10, 21)),
-            _ => (Color::argb(a_top, 7, 9, 17), Color::argb(a_bot, 5, 7, 14)),
+            _ => (
+                SuiteTheme::with_alpha(th.bg_top, a_top),
+                SuiteTheme::with_alpha(th.bg_bot, a_bot),
+            ),
         };
         let bg = LinearGradientBrush::new_i(
             PointI::new(0, 0),
@@ -1429,8 +1464,8 @@ impl AppState {
         if self.lasso_active {
             let lr = self.lasso_rect();
             if let Some(lp) = GraphicsPath::round_rect(lr, self.s(6.0)) {
-                let lb = SolidBrush::new(Color::argb(42, 245, 169, 66));
-                let lpen = Pen::new(Color::argb(190, 245, 190, 96), 1.4);
+                let lb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 46));
+                let lpen = Pen::new(SuiteTheme::with_alpha(th.accent2, 195), 1.4);
                 g.fill_path(&lb, &lp);
                 g.draw_path(&lpen, &lp);
             }
@@ -1461,16 +1496,16 @@ impl AppState {
                 let db = LinearGradientBrush::new_i(
                     PointI::new(dock_r.x, dock_r.y),
                     PointI::new(dock_r.x, dock_r.bottom()),
-                    Color::argb(205, 22, 18, 36),
-                    Color::argb(220, 12, 10, 22),
+                    SuiteTheme::with_alpha(th.bg_top, 212),
+                    SuiteTheme::with_alpha(th.bg_bot, 228),
                 );
-                let dpen = Pen::new(Color::argb(115, 245, 185, 92), 1.2);
+                let dpen = Pen::new(SuiteTheme::with_alpha(th.rim_top, 135), 1.2);
                 g.fill_path(&db, &dp);
                 g.draw_path(&dpen, &dp);
             }
 
             let star_f = Font::new("Segoe UI Symbol", 10.0);
-            let star_b = SolidBrush::new(Color::rgb(245, 185, 86));
+            let star_b = SolidBrush::new(th.accent1);
             let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
             g.draw_string(
                 "★",
@@ -1493,7 +1528,7 @@ impl AppState {
                 self.pin_hit_rects.push((idx, tr));
                 if self.pin_hover_idx == Some(idx) {
                     if let Some(hp) = GraphicsPath::round_rect(tr, self.s(10.0)) {
-                        let hb = SolidBrush::new(Color::argb(46, 245, 169, 66));
+                        let hb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 56));
                         g.fill_path(&hb, &hp);
                     }
                 }
@@ -1533,8 +1568,8 @@ impl AppState {
             let pill_y = if has_dock { self.s(70.0) } else { self.s(20.0) };
             let pill_r = RectI::new((self.screen_w - pw) / 2, pill_y, pw, ph);
             if let Some(pp) = GraphicsPath::round_rect(pill_r, ph / 2) {
-                let pb = SolidBrush::new(Color::argb(232, 14, 11, 24));
-                let ppen = Pen::new(Color::argb(165, 245, 169, 66), 1.5);
+                let pb = SolidBrush::new(SuiteTheme::with_alpha(self.theme.bg_top, 232));
+                let ppen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 175), 1.5);
                 g.fill_path(&pb, &pp);
                 g.draw_path(&ppen, &pp);
             }
@@ -1550,6 +1585,781 @@ impl AppState {
                 ),
                 &sf,
             );
+        }
+
+        // 5. Quick Look floating Liquid Glass modal preview (`Space`)
+        if let Some(mut ql) = self.quick_look.take() {
+            let is_meta = matches!(ql.content, PreviewContent::Meta { .. });
+            let mw = if is_meta {
+                self.s(620.0).min(self.screen_w - self.s(80.0))
+            } else {
+                self.s(780.0).min(self.screen_w - self.s(80.0))
+            };
+            let mh = if is_meta {
+                self.s(370.0).min(self.screen_h - self.s(110.0))
+            } else {
+                self.s(560.0).min(self.screen_h - self.s(100.0))
+            };
+            let mx = (self.screen_w - mw) / 2;
+            let my = (self.screen_h - mh) / 2;
+            let card = RectI::new(mx, my, mw, mh);
+            ql.card_rect = card;
+            ql.back_btn_rect = RectI::empty();
+            ql.open_btn_rect = RectI::empty();
+            ql.close_btn_rect = RectI::empty();
+            ql.pdf_prev_rect = RectI::empty();
+            ql.pdf_next_rect = RectI::empty();
+            ql.toggle_mode_rect = RectI::empty();
+            ql.row_rects.clear();
+
+            let rad = self.s(18.0);
+            for i in (1..=4).rev() {
+                let sp = self.s(i as f32 * 3.0);
+                let sr = RectI::new(
+                    card.x - sp / 2,
+                    card.y + self.s(i as f32 * 1.5),
+                    card.width + sp,
+                    card.height + sp / 2,
+                );
+                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                    let sb = SolidBrush::new(Color::argb(34, 2, 3, 10));
+                    g.fill_path(&sb, &p);
+                }
+            }
+            if let Some(cp) = GraphicsPath::round_rect(card, rad) {
+                let bg = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    SuiteTheme::with_alpha(th.bg_top, 242),
+                    SuiteTheme::with_alpha(th.bg_bot, 248),
+                );
+                g.fill_path(&bg, &cp);
+                let rim = Pen::new(SuiteTheme::with_alpha(th.rim_top, 160), 1.3);
+                g.draw_path(&rim, &cp);
+            }
+
+            let hdr_h = self.s(48.0);
+            let sep = Pen::new(Color::argb(38, 255, 255, 255), 1.0);
+            g.draw_line(
+                &sep,
+                (card.x + self.s(16.0)) as f32,
+                (card.y + hdr_h) as f32,
+                (card.right() - self.s(16.0)) as f32,
+                (card.y + hdr_h) as f32,
+            );
+            let f_hdr = Font::new("Segoe UI Semibold", 10.2);
+            let f_sub = Font::new("Segoe UI", 7.8);
+            let f_btn = Font::new("Segoe UI Symbol", 9.6);
+            let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+            let sf_r_align = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, true);
+            let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+            let sub_b = SolidBrush::new(Color::argb(178, 195, 208, 235));
+            let btn_bg_idle = SolidBrush::new(SuiteTheme::with_alpha(th.sub_top, 32));
+            let btn_bg_hov = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 72));
+            let btn_pen = Pen::new(SuiteTheme::with_alpha(th.sub_rim, 72), 1.0);
+
+            let mut title_x = card.x + self.s(18.0);
+            if !ql.history.is_empty() {
+                let br = RectI::new(
+                    card.x + self.s(14.0),
+                    card.y + self.s(10.0),
+                    self.s(28.0),
+                    self.s(28.0),
+                );
+                ql.back_btn_rect = br;
+                if let Some(bp) = GraphicsPath::round_rect(br, self.s(8.0)) {
+                    g.fill_path(
+                        if ql.hover_btn == 1 { &btn_bg_hov } else { &btn_bg_idle },
+                        &bp,
+                    );
+                    g.draw_path(&btn_pen, &bp);
+                }
+                g.draw_string("←", &f_btn, &white_brush, RectF::from_rect(br), &sf_c);
+                title_x = br.right() + self.s(10.0);
+            }
+
+            let close_r = RectI::new(
+                card.right() - self.s(42.0),
+                card.y + self.s(10.0),
+                self.s(28.0),
+                self.s(28.0),
+            );
+            ql.close_btn_rect = close_r;
+            if let Some(bp) = GraphicsPath::round_rect(close_r, self.s(8.0)) {
+                g.fill_path(
+                    if ql.hover_btn == 3 { &btn_bg_hov } else { &btn_bg_idle },
+                    &bp,
+                );
+                g.draw_path(&btn_pen, &bp);
+            }
+            g.draw_string("✕", &f_btn, &white_brush, RectF::from_rect(close_r), &sf_c);
+
+            let open_r = RectI::new(
+                close_r.x - self.s(34.0),
+                card.y + self.s(10.0),
+                self.s(28.0),
+                self.s(28.0),
+            );
+            ql.open_btn_rect = open_r;
+            if let Some(bp) = GraphicsPath::round_rect(open_r, self.s(8.0)) {
+                g.fill_path(
+                    if ql.hover_btn == 2 { &btn_bg_hov } else { &btn_bg_idle },
+                    &bp,
+                );
+                g.draw_path(&btn_pen, &bp);
+            }
+            g.draw_string("↗", &f_btn, &white_brush, RectF::from_rect(open_r), &sf_c);
+
+            let title_w = (open_r.x - title_x - self.s(12.0)).max(80);
+            g.draw_string(
+                &ql.title,
+                &f_hdr,
+                &white_brush,
+                RectF::new(
+                    title_x as f32,
+                    (card.y + self.s(6.0)) as f32,
+                    title_w as f32,
+                    self.s(20.0) as f32,
+                ),
+                &sf_l,
+            );
+            g.draw_string(
+                &ql.subtitle,
+                &f_sub,
+                &sub_b,
+                RectF::new(
+                    title_x as f32,
+                    (card.y + self.s(26.0)) as f32,
+                    title_w as f32,
+                    self.s(16.0) as f32,
+                ),
+                &sf_l,
+            );
+
+            let lang = self.suite_cfg.lang();
+            let body = RectI::new(
+                card.x + self.s(18.0),
+                card.y + hdr_h + self.s(10.0),
+                card.width - self.s(36.0),
+                card.height - hdr_h - self.s(22.0),
+            );
+
+            match &ql.content {
+                PreviewContent::Image { bmp, dims } => {
+                    let iw = bmp.width().max(1) as f64;
+                    let ih = bmp.height().max(1) as f64;
+                    let max_w = body.width as f64;
+                    let max_h = (body.height - self.s(22.0)).max(40) as f64;
+                    let sc = (max_w / iw).min(max_h / ih).min(1.0);
+                    let dw = (iw * sc).round() as i32;
+                    let dh = (ih * sc).round() as i32;
+                    let dx = body.x + (body.width - dw) / 2;
+                    let dy = body.y + ((body.height - self.s(22.0)) - dh) / 2;
+                    g.draw_image_rect(bmp, RectI::new(dx, dy, dw, dh));
+                    g.draw_string(
+                        dims,
+                        &f_sub,
+                        &sub_b,
+                        RectF::new(
+                            body.x as f32,
+                            (body.bottom() - self.s(18.0)) as f32,
+                            body.width as f32,
+                            self.s(18.0) as f32,
+                        ),
+                        &sf_c,
+                    );
+                }
+                PreviewContent::Pdf {
+                    bmp,
+                    page_index,
+                    page_count,
+                    ..
+                } => {
+                    let footer_h = self.s(34.0);
+                    let iw = bmp.width().max(1) as f64;
+                    let ih = bmp.height().max(1) as f64;
+                    let max_w = body.width as f64;
+                    let max_h = (body.height - footer_h - self.s(8.0)).max(60) as f64;
+                    let sc = (max_w / iw).min(max_h / ih).min(1.0);
+                    let dw = (iw * sc).round() as i32;
+                    let dh = (ih * sc).round() as i32;
+                    let dx = body.x + (body.width - dw) / 2;
+                    let dy = body.y + ((body.height - footer_h - self.s(6.0)) - dh) / 2;
+                    let page_r = RectI::new(dx, dy, dw, dh);
+                    let paper_b = SolidBrush::new(Color::WHITE);
+                    g.fill_rect_i(&paper_b, page_r);
+                    g.draw_image_rect(bmp, page_r);
+                    let page_pen = Pen::new(Color::argb(95, 255, 255, 255), 1.0);
+                    if let Some(pp) = GraphicsPath::round_rect(page_r, self.s(2.0)) {
+                        g.draw_path(&page_pen, &pp);
+                    }
+
+                    let fy = body.bottom() - footer_h + self.s(4.0);
+                    let btn_sz = self.s(26.0);
+                    let cx = body.x + body.width / 2;
+                    let prev_r = RectI::new(cx - self.s(88.0), fy, btn_sz, btn_sz);
+                    let next_r = RectI::new(cx + self.s(62.0), fy, btn_sz, btn_sz);
+                    ql.pdf_prev_rect = prev_r;
+                    ql.pdf_next_rect = next_r;
+                    for (r, bid, glyph) in [(prev_r, 4, "◀"), (next_r, 5, "▶")] {
+                        if let Some(bp) = GraphicsPath::round_rect(r, self.s(7.0)) {
+                            g.fill_path(
+                                if ql.hover_btn == bid {
+                                    &btn_bg_hov
+                                } else {
+                                    &btn_bg_idle
+                                },
+                                &bp,
+                            );
+                            g.draw_path(&btn_pen, &bp);
+                        }
+                        g.draw_string(glyph, &f_sub, &white_brush, RectF::from_rect(r), &sf_c);
+                    }
+                    let page_lbl = format!(
+                        "{} {} / {}",
+                        tr(lang, "Стор.", "Page"),
+                        page_index + 1,
+                        page_count
+                    );
+                    g.draw_string(
+                        &page_lbl,
+                        &f_sub,
+                        &white_brush,
+                        RectF::new(
+                            (prev_r.right() + self.s(4.0)) as f32,
+                            fy as f32,
+                            (next_r.x - prev_r.right() - self.s(8.0)) as f32,
+                            btn_sz as f32,
+                        ),
+                        &sf_c,
+                    );
+                }
+                PreviewContent::DocxGallery {
+                    bmp,
+                    img_index,
+                    img_entries,
+                    caption,
+                    alt_text_lines,
+                    ..
+                } => {
+                    let footer_h = self.s(36.0);
+                    let cap_h = if caption.is_empty() { 0 } else { self.s(20.0) };
+                    let iw = bmp.width().max(1) as f64;
+                    let ih = bmp.height().max(1) as f64;
+                    let max_w = body.width as f64;
+                    let max_h = (body.height - footer_h - cap_h - self.s(8.0)).max(60) as f64;
+                    let sc = (max_w / iw).min(max_h / ih).min(1.0);
+                    let dw = (iw * sc).round() as i32;
+                    let dh = (ih * sc).round() as i32;
+                    let dx = body.x + (body.width - dw) / 2;
+                    let dy = body.y + cap_h + ((body.height - footer_h - cap_h - self.s(6.0)) - dh) / 2;
+                    if !caption.is_empty() {
+                        g.draw_string(
+                            caption,
+                            &f_sub,
+                            &sub_b,
+                            RectF::new(
+                                body.x as f32,
+                                body.y as f32,
+                                body.width as f32,
+                                cap_h as f32,
+                            ),
+                            &sf_c,
+                        );
+                    }
+                    let page_r = RectI::new(dx, dy, dw, dh);
+                    let paper_b = SolidBrush::new(Color::WHITE);
+                    g.fill_rect_i(&paper_b, page_r);
+                    g.draw_image_rect(bmp, page_r);
+                    let page_pen = Pen::new(Color::argb(95, 255, 255, 255), 1.0);
+                    if let Some(pp) = GraphicsPath::round_rect(page_r, self.s(2.0)) {
+                        g.draw_path(&page_pen, &pp);
+                    }
+
+                    let fy = body.bottom() - footer_h + self.s(5.0);
+                    let btn_sz = self.s(26.0);
+                    let cx = body.x + body.width / 2;
+                    if img_entries.len() > 1 {
+                        let prev_r = RectI::new(cx - self.s(92.0), fy, btn_sz, btn_sz);
+                        let next_r = RectI::new(cx + self.s(66.0), fy, btn_sz, btn_sz);
+                        ql.pdf_prev_rect = prev_r;
+                        ql.pdf_next_rect = next_r;
+                        for (r, bid, glyph) in [(prev_r, 4, "◀"), (next_r, 5, "▶")] {
+                            if let Some(bp) = GraphicsPath::round_rect(r, self.s(7.0)) {
+                                g.fill_path(
+                                    if ql.hover_btn == bid {
+                                        &btn_bg_hov
+                                    } else {
+                                        &btn_bg_idle
+                                    },
+                                    &bp,
+                                );
+                                g.draw_path(&btn_pen, &bp);
+                            }
+                            g.draw_string(glyph, &f_sub, &white_brush, RectF::from_rect(r), &sf_c);
+                        }
+                        let page_lbl = format!(
+                            "{} {} / {}",
+                            tr(lang, "Зобр.", "Img"),
+                            img_index + 1,
+                            img_entries.len()
+                        );
+                        g.draw_string(
+                            &page_lbl,
+                            &f_sub,
+                            &white_brush,
+                            RectF::new(
+                                (prev_r.right() + self.s(4.0)) as f32,
+                                fy as f32,
+                                (next_r.x - prev_r.right() - self.s(8.0)) as f32,
+                                btn_sz as f32,
+                            ),
+                            &sf_c,
+                        );
+                    } else {
+                        let lbl = format!("1 / 1  •  {} × {} px", bmp.width(), bmp.height());
+                        g.draw_string(
+                            &lbl,
+                            &f_sub,
+                            &sub_b,
+                            RectF::new(body.x as f32, fy as f32, body.width as f32, btn_sz as f32),
+                            &sf_c,
+                        );
+                    }
+
+                    let has_real_text = alt_text_lines.iter().any(|l| !l.trim().is_empty());
+                    if has_real_text {
+                        let tw = self.s(88.0);
+                        let tr_btn = RectI::new(body.right() - tw, fy, tw, btn_sz);
+                        ql.toggle_mode_rect = tr_btn;
+                        if let Some(bp) = GraphicsPath::round_rect(tr_btn, self.s(7.0)) {
+                            g.fill_path(
+                                if ql.hover_btn == 6 { &btn_bg_hov } else { &btn_bg_idle },
+                                &bp,
+                            );
+                            g.draw_path(&btn_pen, &bp);
+                        }
+                        g.draw_string(
+                            tr(lang, "≡ Текст", "≡ Text"),
+                            &f_sub,
+                            &white_brush,
+                            RectF::from_rect(tr_btn),
+                            &sf_c,
+                        );
+                    }
+                }
+                PreviewContent::CodeText { lines, truncated } => {
+                    let f_code = Font::new("Cascadia Code", 8.4);
+                    let code_b = SolidBrush::new(Color::rgb(228, 236, 250));
+                    let ln_b = SolidBrush::new(Color::argb(110, 170, 185, 220));
+                    let footer_h = self.s(18.0);
+                    let view_h = (body.height - footer_h).max(40);
+                    let lh = self.s(16.0);
+                    let max_vis = (view_h / lh).max(1) as usize;
+                    let max_scroll = lines.len().saturating_sub(max_vis);
+                    if ql.scroll > max_scroll {
+                        ql.scroll = max_scroll;
+                    }
+                    let sb_w = self.s(10.0);
+                    let text_area_w = body.width - self.s(36.0) - sb_w;
+                    for (i, line) in lines.iter().skip(ql.scroll).take(max_vis).enumerate() {
+                        let ly = body.y + (i as i32) * lh;
+                        g.draw_string(
+                            &format!("{:>3}", ql.scroll + i + 1),
+                            &f_code,
+                            &ln_b,
+                            RectF::new(body.x as f32, ly as f32, self.s(30.0) as f32, lh as f32),
+                            &sf_r_align,
+                        );
+                        g.draw_string(
+                            line,
+                            &f_code,
+                            &code_b,
+                            RectF::new(
+                                (body.x + self.s(36.0)) as f32,
+                                ly as f32,
+                                text_area_w as f32,
+                                lh as f32,
+                            ),
+                            &sf_l,
+                        );
+                    }
+                    if lines.len() > max_vis {
+                        let track_x = body.right() - self.s(5.0);
+                        let thumb_h = ((view_h as f64 * (max_vis as f64 / lines.len() as f64))
+                            .round() as i32)
+                            .max(self.s(24.0));
+                        let ratio = ql.scroll as f64 / max_scroll.max(1) as f64;
+                        let thumb_y = body.y + ((view_h - thumb_h) as f64 * ratio).round() as i32;
+                        if let Some(tp) = GraphicsPath::round_rect(
+                            RectI::new(track_x, thumb_y, self.s(4.0), thumb_h),
+                            self.s(2.0),
+                        ) {
+                            let tb = SolidBrush::new(Color::argb(120, 210, 224, 255));
+                            g.fill_path(&tb, &tp);
+                        }
+                    }
+                    let footer_txt = if *truncated {
+                        format!(
+                            "{} {}-{} / {}+  •  {}",
+                            tr(lang, "Рядки", "Lines"),
+                            (ql.scroll + 1).min(lines.len().max(1)),
+                            (ql.scroll + max_vis).min(lines.len()),
+                            lines.len(),
+                            tr(lang, "Колесо миші — прокрутка", "Scroll wheel to read")
+                        )
+                    } else {
+                        format!(
+                            "{} {}-{} / {}  •  {}",
+                            tr(lang, "Рядки", "Lines"),
+                            (ql.scroll + 1).min(lines.len().max(1)),
+                            (ql.scroll + max_vis).min(lines.len()),
+                            lines.len(),
+                            tr(lang, "Space / Esc — закрити", "Space / Esc — Close")
+                        )
+                    };
+                    g.draw_string(
+                        &footer_txt,
+                        &f_sub,
+                        &sub_b,
+                        RectF::new(
+                            body.x as f32,
+                            (body.bottom() - footer_h + self.s(2.0)) as f32,
+                            body.width as f32,
+                            footer_h as f32,
+                        ),
+                        &sf_c,
+                    );
+                }
+                PreviewContent::DocumentText {
+                    lines,
+                    badge,
+                    alt_images,
+                    ..
+                } => {
+                    let f_doc = Font::new("Segoe UI", 9.4);
+                    let doc_b = SolidBrush::new(Color::rgb(236, 240, 250));
+                    let footer_h = if alt_images.is_empty() {
+                        self.s(20.0)
+                    } else {
+                        self.s(30.0)
+                    };
+                    let view_h = (body.height - footer_h).max(40);
+                    let lh = self.s(20.0);
+                    let max_vis = (view_h / lh).max(1) as usize;
+                    let max_scroll = lines.len().saturating_sub(max_vis);
+                    if ql.scroll > max_scroll {
+                        ql.scroll = max_scroll;
+                    }
+                    let sb_w = self.s(12.0);
+                    let inner_r = RectI::new(body.x, body.y, body.width - sb_w, view_h);
+                    if let Some(ip) = GraphicsPath::round_rect(inner_r, self.s(10.0)) {
+                        let ib = SolidBrush::new(Color::argb(22, 255, 255, 255));
+                        g.fill_path(&ib, &ip);
+                    }
+                    let pad = self.s(12.0);
+                    let vis_rows = ((view_h - pad * 2) / lh).max(1) as usize;
+                    for (i, line) in lines.iter().skip(ql.scroll).take(vis_rows).enumerate() {
+                        let ly = body.y + pad + (i as i32) * lh;
+                        g.draw_string(
+                            line,
+                            &f_doc,
+                            &doc_b,
+                            RectF::new(
+                                (body.x + pad) as f32,
+                                ly as f32,
+                                (inner_r.width - pad * 2) as f32,
+                                lh as f32,
+                            ),
+                            &sf_l,
+                        );
+                    }
+                    if lines.len() > vis_rows {
+                        let track_x = body.right() - self.s(5.0);
+                        let max_sc = lines.len().saturating_sub(vis_rows);
+                        if ql.scroll > max_sc {
+                            ql.scroll = max_sc;
+                        }
+                        let thumb_h = ((view_h as f64 * (vis_rows as f64 / lines.len() as f64))
+                            .round() as i32)
+                            .max(self.s(24.0));
+                        let ratio = ql.scroll as f64 / max_sc.max(1) as f64;
+                        let thumb_y = body.y + ((view_h - thumb_h) as f64 * ratio).round() as i32;
+                        if let Some(tp) = GraphicsPath::round_rect(
+                            RectI::new(track_x, thumb_y, self.s(4.0), thumb_h),
+                            self.s(2.0),
+                        ) {
+                            let tb = SolidBrush::new(Color::argb(120, 210, 224, 255));
+                            g.fill_path(&tb, &tp);
+                        }
+                    }
+                    let footer_txt = format!(
+                        "{}  •  {}  •  {}",
+                        badge,
+                        tr(lang, "Колесо миші — прокрутка", "Scroll wheel to read"),
+                        tr(lang, "Enter — відкрити", "Enter — Open")
+                    );
+                    let f_w = if alt_images.is_empty() {
+                        body.width
+                    } else {
+                        body.width - self.s(134.0)
+                    };
+                    g.draw_string(
+                        &footer_txt,
+                        &f_sub,
+                        &sub_b,
+                        RectF::new(
+                            body.x as f32,
+                            (body.bottom() - footer_h + self.s(4.0)) as f32,
+                            f_w as f32,
+                            (footer_h - self.s(4.0)) as f32,
+                        ),
+                        if alt_images.is_empty() { &sf_c } else { &sf_l },
+                    );
+                    if !alt_images.is_empty() {
+                        let bw = self.s(126.0);
+                        let bh = self.s(24.0);
+                        let br = RectI::new(body.right() - bw, body.bottom() - bh, bw, bh);
+                        ql.toggle_mode_rect = br;
+                        if let Some(bp) = GraphicsPath::round_rect(br, self.s(7.0)) {
+                            g.fill_path(
+                                if ql.hover_btn == 6 { &btn_bg_hov } else { &btn_bg_idle },
+                                &bp,
+                            );
+                            g.draw_path(&btn_pen, &bp);
+                        }
+                        let lbl = format!(
+                            "▣ {} ({})",
+                            tr(lang, "Зображення", "Images"),
+                            alt_images.len()
+                        );
+                        g.draw_string(&lbl, &f_sub, &white_brush, RectF::from_rect(br), &sf_c);
+                    }
+                }
+                PreviewContent::FolderList {
+                    entries,
+                    total_count,
+                    is_archive,
+                } => {
+                    let f_row = Font::new("Segoe UI", 9.0);
+                    let f_ico = Font::new("Segoe UI Symbol", 10.0);
+                    let footer_h = self.s(22.0);
+                    let view_h = (body.height - footer_h).max(40);
+                    let row_h = self.s(30.0);
+                    let max_vis = (view_h / row_h).max(1) as usize;
+                    let max_scroll = entries.len().saturating_sub(max_vis);
+                    if ql.scroll > max_scroll {
+                        ql.scroll = max_scroll;
+                    }
+                    let sb_w = if entries.len() > max_vis { self.s(12.0) } else { 0 };
+                    let row_w = body.width - sb_w;
+                    let row_hov_b = SolidBrush::new(Color::argb(38, 245, 185, 86));
+                    let row_alt_b = SolidBrush::new(Color::argb(12, 255, 255, 255));
+                    let col_dir = SolidBrush::new(Color::rgb(245, 190, 96));
+                    let col_img = SolidBrush::new(Color::rgb(120, 214, 255));
+                    let col_doc = SolidBrush::new(Color::rgb(172, 206, 255));
+                    let col_arc = SolidBrush::new(Color::rgb(206, 165, 255));
+                    let col_prg = SolidBrush::new(Color::rgb(175, 184, 205));
+                    let col_dim = SolidBrush::new(Color::argb(150, 188, 200, 224));
+
+                    if entries.is_empty() {
+                        g.draw_string(
+                            tr(lang, "Папка порожня", "Folder is empty"),
+                            &f_row,
+                            &sub_b,
+                            RectF::new(
+                                body.x as f32,
+                                body.y as f32,
+                                body.width as f32,
+                                view_h as f32,
+                            ),
+                            &sf_c,
+                        );
+                    } else {
+                        for (vis_i, entry) in
+                            entries.iter().skip(ql.scroll).take(max_vis).enumerate()
+                        {
+                            let entry_idx = ql.scroll + vis_i;
+                            let ry = body.y + (vis_i as i32) * row_h;
+                            let rr = RectI::new(body.x, ry, row_w, row_h - self.s(2.0));
+                            if !*is_archive {
+                                ql.row_rects.push((entry_idx, rr));
+                            }
+                            if ql.hover_row == Some(entry_idx) && !*is_archive {
+                                if let Some(rp) = GraphicsPath::round_rect(rr, self.s(7.0)) {
+                                    g.fill_path(&row_hov_b, &rp);
+                                }
+                            } else if vis_i % 2 == 1 {
+                                if let Some(rp) = GraphicsPath::round_rect(rr, self.s(7.0)) {
+                                    g.fill_path(&row_alt_b, &rp);
+                                }
+                            }
+
+                            let (glyph, g_brush) = if entry.is_dir {
+                                ("▤", &col_dir)
+                            } else if matches!(
+                                entry.ext.as_str(),
+                                "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "svg"
+                            ) {
+                                ("▣", &col_img)
+                            } else if matches!(
+                                entry.ext.as_str(),
+                                "pdf" | "docx" | "doc" | "xlsx" | "pptx" | "txt" | "md" | "rtf"
+                                    | "rs" | "py" | "js" | "ts" | "json" | "html" | "css" | "sql"
+                            ) {
+                                ("≡", &col_doc)
+                            } else if matches!(
+                                entry.ext.as_str(),
+                                "zip" | "rar" | "7z" | "tar" | "gz" | "epub"
+                            ) {
+                                ("◈", &col_arc)
+                            } else if entry.is_program {
+                                ("⚙", &col_prg)
+                            } else {
+                                ("◻", &col_dim)
+                            };
+
+                            g.draw_string(
+                                glyph,
+                                &f_ico,
+                                g_brush,
+                                RectF::new(
+                                    (rr.x + self.s(8.0)) as f32,
+                                    rr.y as f32,
+                                    self.s(22.0) as f32,
+                                    rr.height as f32,
+                                ),
+                                &sf_c,
+                            );
+
+                            let right_w = self.s(96.0);
+                            g.draw_string(
+                                &entry.name,
+                                &f_row,
+                                &white_brush,
+                                RectF::new(
+                                    (rr.x + self.s(34.0)) as f32,
+                                    rr.y as f32,
+                                    (rr.width - self.s(44.0) - right_w).max(60) as f32,
+                                    rr.height as f32,
+                                ),
+                                &sf_l,
+                            );
+
+                            let meta_txt = if entry.is_dir {
+                                tr(lang, "Папка", "Folder").to_string()
+                            } else {
+                                format_size(entry.size_bytes)
+                            };
+                            let arrow_pad = if *is_archive { self.s(10.0) } else { self.s(22.0) };
+                            g.draw_string(
+                                &meta_txt,
+                                &f_sub,
+                                &col_dim,
+                                RectF::new(
+                                    (rr.right() - right_w - arrow_pad) as f32,
+                                    rr.y as f32,
+                                    right_w as f32,
+                                    rr.height as f32,
+                                ),
+                                &sf_r_align,
+                            );
+                            if !*is_archive {
+                                g.draw_string(
+                                    "›",
+                                    &f_row,
+                                    &col_dim,
+                                    RectF::new(
+                                        (rr.right() - self.s(18.0)) as f32,
+                                        rr.y as f32,
+                                        self.s(14.0) as f32,
+                                        rr.height as f32,
+                                    ),
+                                    &sf_c,
+                                );
+                            }
+                        }
+                    }
+
+                    if entries.len() > max_vis {
+                        let track_x = body.right() - self.s(5.0);
+                        let thumb_h = ((view_h as f64 * (max_vis as f64 / entries.len() as f64))
+                            .round() as i32)
+                            .max(self.s(24.0));
+                        let ratio = ql.scroll as f64 / max_scroll.max(1) as f64;
+                        let thumb_y = body.y + ((view_h - thumb_h) as f64 * ratio).round() as i32;
+                        if let Some(tp) = GraphicsPath::round_rect(
+                            RectI::new(track_x, thumb_y, self.s(4.0), thumb_h),
+                            self.s(2.0),
+                        ) {
+                            let tb = SolidBrush::new(Color::argb(120, 210, 224, 255));
+                            g.fill_path(&tb, &tp);
+                        }
+                    }
+
+                    let footer_txt = if *is_archive {
+                        format!(
+                            "{}: {}  •  {}",
+                            tr(lang, "Елементів в архіві", "Archive items"),
+                            total_count,
+                            tr(lang, "Enter — відкрити", "Enter — Open")
+                        )
+                    } else {
+                        tr(
+                            lang,
+                            "Клік по файлу/папці — перегляд вмісту  •  Backspace — назад  •  Enter — відкрити",
+                            "Click file/folder to preview  •  Backspace — Back  •  Enter — Open",
+                        )
+                        .to_string()
+                    };
+                    g.draw_string(
+                        &footer_txt,
+                        &f_sub,
+                        &sub_b,
+                        RectF::new(
+                            body.x as f32,
+                            (body.bottom() - footer_h + self.s(4.0)) as f32,
+                            body.width as f32,
+                            footer_h as f32,
+                        ),
+                        &sf_c,
+                    );
+                }
+                PreviewContent::Meta { lines } => {
+                    if let Some(it) = self.items.get(ql.item_idx) {
+                        if let Some(ref ic) = it.icon_bitmap {
+                            let isz = self.s(64.0);
+                            g.draw_image_rect(
+                                ic,
+                                RectI::new(
+                                    body.x + (body.width - isz) / 2,
+                                    body.y + self.s(18.0),
+                                    isz,
+                                    isz,
+                                ),
+                            );
+                        }
+                    }
+                    let f_m = Font::new("Segoe UI", 9.0);
+                    let mut ly = body.y + self.s(102.0);
+                    for line in lines {
+                        g.draw_string(
+                            line,
+                            &f_m,
+                            &white_brush,
+                            RectF::new(
+                                body.x as f32,
+                                ly as f32,
+                                body.width as f32,
+                                self.s(22.0) as f32,
+                            ),
+                            &sf,
+                        );
+                        ly += self.s(24.0);
+                    }
+                }
+            }
+            self.quick_look = Some(ql);
         }
 
         drop(g);
@@ -1658,6 +2468,7 @@ impl AppState {
         self.lasso_active = false;
         self.pin_hover_idx = None;
         self.hover_idx = None;
+        self.quick_look = None;
 
         self.redraw_layered_surface(-self.screen_h);
         unsafe {
@@ -1679,6 +2490,289 @@ impl AppState {
         self.anim_opening = true;
         self.anim_start = Instant::now();
         self.is_animating = true;
+    }
+
+    fn open_quick_look(&mut self, idx: usize) {
+        let Some(it) = self.items.get(idx) else {
+            return;
+        };
+        let lang = self.suite_cfg.lang();
+        let title = it.display_name.clone();
+        let raw_path = PathBuf::from(&it.parsing_path);
+
+        let (current_path, subtitle, content) = match classify_target(&it.parsing_path) {
+            PreviewTarget::Program => {
+                let ext = raw_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let size_str = std::fs::metadata(&raw_path)
+                    .map(|m| format_size(m.len()))
+                    .unwrap_or_else(|_| tr(lang, "Системний елемент", "System item").to_string());
+                let subtitle = if ext.is_empty() {
+                    size_str.clone()
+                } else {
+                    format!(".{}  •  {}", ext, size_str)
+                };
+                let lines = vec![
+                    format!("{}: {}", tr(lang, "Шлях", "Path"), it.parsing_path),
+                    size_str,
+                    tr(lang, "Натисни Enter, щоб відкрити", "Press Enter to open").to_string(),
+                ];
+                (raw_path, subtitle, PreviewContent::Meta { lines })
+            }
+            PreviewTarget::Folder(p) | PreviewTarget::File(p) => {
+                let (sub, content) = build_preview_for_path(&p, lang);
+                (p, sub, content)
+            }
+        };
+
+        self.quick_look = Some(QuickLookState {
+            item_idx: idx,
+            current_path,
+            history: Vec::new(),
+            title,
+            subtitle,
+            content,
+            scroll: 0,
+            hover_row: None,
+            hover_btn: 0,
+            card_rect: RectI::empty(),
+            back_btn_rect: RectI::empty(),
+            open_btn_rect: RectI::empty(),
+            close_btn_rect: RectI::empty(),
+            pdf_prev_rect: RectI::empty(),
+            pdf_next_rect: RectI::empty(),
+            toggle_mode_rect: RectI::empty(),
+            row_rects: Vec::new(),
+        });
+        self.redraw_layered_surface(0);
+    }
+
+    fn open_quick_look_subpath(&mut self, next_path: PathBuf, next_title: String) {
+        let lang = self.suite_cfg.lang();
+        let Some(ref mut ql) = self.quick_look else {
+            return;
+        };
+        let prev = (ql.current_path.clone(), ql.title.clone());
+        ql.history.push(prev);
+
+        let path_str = next_path.to_string_lossy().into_owned();
+        let (resolved_path, subtitle, content) = match classify_target(&path_str) {
+            PreviewTarget::Program => {
+                let ext = next_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let size_str = std::fs::metadata(&next_path)
+                    .map(|m| format_size(m.len()))
+                    .unwrap_or_else(|_| tr(lang, "Програма", "Application").to_string());
+                let sub = if ext.is_empty() {
+                    size_str.clone()
+                } else {
+                    format!(".{}  •  {}", ext, size_str)
+                };
+                let lines = vec![
+                    format!("{}: {}", tr(lang, "Шлях", "Path"), path_str),
+                    size_str,
+                    tr(lang, "Натисни Enter, щоб відкрити", "Press Enter to open").to_string(),
+                ];
+                (next_path, sub, PreviewContent::Meta { lines })
+            }
+            PreviewTarget::Folder(p) | PreviewTarget::File(p) => {
+                let (sub, content) = build_preview_for_path(&p, lang);
+                (p, sub, content)
+            }
+        };
+
+        ql.current_path = resolved_path;
+        ql.title = next_title;
+        ql.subtitle = subtitle;
+        ql.content = content;
+        ql.scroll = 0;
+        ql.hover_row = None;
+        ql.hover_btn = 0;
+        self.redraw_layered_surface(0);
+    }
+
+    fn quick_look_go_back(&mut self) {
+        let lang = self.suite_cfg.lang();
+        let Some(ref mut ql) = self.quick_look else {
+            return;
+        };
+        let Some((prev_path, prev_title)) = ql.history.pop() else {
+            return;
+        };
+        let (sub, content) = build_preview_for_path(&prev_path, lang);
+        ql.current_path = prev_path;
+        ql.title = prev_title;
+        ql.subtitle = sub;
+        ql.content = content;
+        ql.scroll = 0;
+        ql.hover_row = None;
+        ql.hover_btn = 0;
+        self.redraw_layered_surface(0);
+    }
+
+    fn quick_look_pdf_step(&mut self, delta: i32) {
+        let Some(ref mut ql) = self.quick_look else {
+            return;
+        };
+        match ql.content {
+            PreviewContent::Pdf {
+                ref mut bmp,
+                ref mut page_index,
+                page_count,
+                ref pdf_path,
+            } => {
+                if page_count <= 1 {
+                    return;
+                }
+                let target =
+                    ((*page_index as i32) + delta).clamp(0, (page_count as i32) - 1) as u32;
+                if target == *page_index {
+                    return;
+                }
+                if let Some((new_bmp, _)) = render_pdf_page(pdf_path, target, 960) {
+                    *bmp = new_bmp;
+                    *page_index = target;
+                    self.redraw_layered_surface(0);
+                }
+            }
+            PreviewContent::DocxGallery {
+                ref mut bmp,
+                ref mut img_index,
+                ref img_entries,
+                ref archive_path,
+                ..
+            } => {
+                if img_entries.len() <= 1 {
+                    return;
+                }
+                let target = ((*img_index as i32) + delta)
+                    .clamp(0, (img_entries.len() as i32) - 1) as usize;
+                if target == *img_index {
+                    return;
+                }
+                if let Some(new_bmp) = load_zip_image_bitmap(archive_path, &img_entries[target]) {
+                    *bmp = new_bmp;
+                    *img_index = target;
+                    self.redraw_layered_surface(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn quick_look_toggle_doc_mode(&mut self) {
+        let lang = self.suite_cfg.lang();
+        let Some(mut ql) = self.quick_look.take() else {
+            return;
+        };
+        ql.content = match ql.content {
+            PreviewContent::DocxGallery {
+                img_entries,
+                archive_path,
+                alt_text_lines,
+                ..
+            } => {
+                ql.scroll = 0;
+                PreviewContent::DocumentText {
+                    lines: if alt_text_lines.is_empty() {
+                        vec![tr(lang, "(Немає тексту)", "(No text)").to_string()]
+                    } else {
+                        alt_text_lines
+                    },
+                    badge: tr(lang, "Документ", "Document").to_string(),
+                    alt_images: img_entries,
+                    archive_path,
+                }
+            }
+            PreviewContent::DocumentText {
+                lines,
+                alt_images,
+                archive_path,
+                badge,
+            } => {
+                if let Some(first_bmp) = alt_images
+                    .first()
+                    .and_then(|e| load_zip_image_bitmap(&archive_path, e))
+                {
+                    let caption = lines
+                        .iter()
+                        .find(|l| !l.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_default();
+                    PreviewContent::DocxGallery {
+                        bmp: first_bmp,
+                        img_index: 0,
+                        img_entries: alt_images,
+                        archive_path,
+                        caption,
+                        alt_text_lines: lines,
+                    }
+                } else {
+                    PreviewContent::DocumentText {
+                        lines,
+                        badge,
+                        alt_images,
+                        archive_path,
+                    }
+                }
+            }
+            other => other,
+        };
+        ql.hover_btn = 0;
+        self.quick_look = Some(ql);
+        self.redraw_layered_surface(0);
+    }
+
+    fn quick_look_scroll(&mut self, delta_lines: i32) {
+        let is_paged = self
+            .quick_look
+            .as_ref()
+            .map(|q| {
+                matches!(
+                    q.content,
+                    PreviewContent::Pdf { .. } | PreviewContent::DocxGallery { .. }
+                )
+            })
+            .unwrap_or(false);
+        if is_paged {
+            self.quick_look_pdf_step(if delta_lines > 0 { 1 } else { -1 });
+            return;
+        }
+        let Some(ref mut ql) = self.quick_look else {
+            return;
+        };
+        let total = match &ql.content {
+            PreviewContent::CodeText { lines, .. } => lines.len(),
+            PreviewContent::DocumentText { lines, .. } => lines.len(),
+            PreviewContent::FolderList { entries, .. } => entries.len(),
+            _ => return,
+        };
+        if total == 0 {
+            return;
+        }
+        let next = ((ql.scroll as i32) + delta_lines).clamp(0, (total.saturating_sub(1)) as i32)
+            as usize;
+        if next != ql.scroll {
+            ql.scroll = next;
+            self.redraw_layered_surface(0);
+        }
+    }
+
+    fn launch_path_async(&mut self, path: String, as_admin: bool) {
+        if path.is_empty() {
+            return;
+        }
+        self.quick_look = None;
+        self.slide_up();
+        std::thread::spawn(move || {
+            shell_launch_item(&path, as_admin);
+        });
     }
 
     fn slide_up(&mut self) {
@@ -2222,25 +3316,26 @@ impl AppState {
             }
         }
 
-        // Deep Aether Eclipse glass panel background
+        // Theme-synchronized glass panel background
+        let th_menu = self.theme.clone();
         if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
             let bg = LinearGradientBrush::new_i(
                 PointI::new(card.x, card.y),
                 PointI::new(card.x, card.bottom()),
-                Color::argb(242, 18, 14, 30),
-                Color::argb(246, 11, 9, 19),
+                SuiteTheme::with_alpha(th_menu.bg_top, 242),
+                SuiteTheme::with_alpha(th_menu.bg_bot, 248),
             );
             g.fill_path(&bg, &card_path);
 
             let sheen = LinearGradientBrush::new_i(
                 PointI::new(card.x, card.y),
                 PointI::new(card.right(), card.y + s(56.0)),
-                Color::argb(22, 245, 169, 66),
-                Color::argb(0, 180, 142, 242),
+                SuiteTheme::with_alpha(th_menu.accent1, 28),
+                Color::argb(0, th_menu.accent2.r(), th_menu.accent2.g(), th_menu.accent2.b()),
             );
             g.fill_path(&sheen, &card_path);
 
-            let border_pen = Pen::new(Color::argb(52, 210, 195, 255), 1.2);
+            let border_pen = Pen::new(SuiteTheme::with_alpha(th_menu.rim_top, 95), 1.2);
             g.draw_path(&border_pen, &card_path);
         }
 
@@ -2809,6 +3904,36 @@ unsafe extern "system" fn veil_wnd_proc(
                         return;
                     }
                 }
+                if let Some(ref mut ql) = app.quick_look {
+                    let next_btn = if ql.back_btn_rect.contains_pt(pt) {
+                        1
+                    } else if ql.open_btn_rect.contains_pt(pt) {
+                        2
+                    } else if ql.close_btn_rect.contains_pt(pt) {
+                        3
+                    } else if ql.pdf_prev_rect.contains_pt(pt) {
+                        4
+                    } else if ql.pdf_next_rect.contains_pt(pt) {
+                        5
+                    } else if ql.toggle_mode_rect.contains_pt(pt) {
+                        6
+                    } else {
+                        0
+                    };
+                    let mut next_row = None;
+                    for &(eidx, r) in &ql.row_rects {
+                        if r.contains_pt(pt) {
+                            next_row = Some(eidx);
+                            break;
+                        }
+                    }
+                    if next_btn != ql.hover_btn || next_row != ql.hover_row {
+                        ql.hover_btn = next_btn;
+                        ql.hover_row = next_row;
+                        app.redraw_layered_surface(0);
+                    }
+                    return;
+                }
                 let pin_hit = app.hit_test_pin_dock(pt);
                 let hit = if pin_hit.is_some() {
                     None
@@ -2831,6 +3956,73 @@ unsafe extern "system" fn veil_wnd_proc(
                 }
                 if app.rename_idx.is_some() {
                     app.commit_rename();
+                }
+                if app.quick_look.is_some() {
+                    enum QlClick {
+                        Close,
+                        Back,
+                        Open(String),
+                        PdfStep(i32),
+                        ToggleDocMode,
+                        SubPath(PathBuf, String),
+                        None,
+                    }
+                    let act = {
+                        let ql = app.quick_look.as_ref().unwrap();
+                        if !ql.card_rect.contains_pt(pt) || ql.close_btn_rect.contains_pt(pt) {
+                            QlClick::Close
+                        } else if ql.back_btn_rect.contains_pt(pt) {
+                            QlClick::Back
+                        } else if ql.open_btn_rect.contains_pt(pt) {
+                            let p = if ql.current_path.as_os_str().is_empty() {
+                                app.items
+                                    .get(ql.item_idx)
+                                    .map(|i| i.parsing_path.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                ql.current_path.to_string_lossy().into_owned()
+                            };
+                            QlClick::Open(p)
+                        } else if ql.pdf_prev_rect.contains_pt(pt) {
+                            QlClick::PdfStep(-1)
+                        } else if ql.pdf_next_rect.contains_pt(pt) {
+                            QlClick::PdfStep(1)
+                        } else if ql.toggle_mode_rect.contains_pt(pt) {
+                            QlClick::ToggleDocMode
+                        } else {
+                            let mut hit_entry = QlClick::None;
+                            if let PreviewContent::FolderList {
+                                ref entries,
+                                is_archive: false,
+                                ..
+                            } = ql.content
+                            {
+                                for &(eidx, r) in &ql.row_rects {
+                                    if r.contains_pt(pt) {
+                                        if let Some(e) = entries.get(eidx) {
+                                            hit_entry =
+                                                QlClick::SubPath(e.path.clone(), e.name.clone());
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            hit_entry
+                        }
+                    };
+                    match act {
+                        QlClick::Close => {
+                            app.quick_look = None;
+                            app.redraw_layered_surface(0);
+                        }
+                        QlClick::Back => app.quick_look_go_back(),
+                        QlClick::Open(p) => app.launch_path_async(p, false),
+                        QlClick::PdfStep(d) => app.quick_look_pdf_step(d),
+                        QlClick::ToggleDocMode => app.quick_look_toggle_doc_mode(),
+                        QlClick::SubPath(p, name) => app.open_quick_look_subpath(p, name),
+                        QlClick::None => {}
+                    }
+                    return;
                 }
                 if let Some(pin_idx) = app.hit_test_pin_dock(pt) {
                     app.launch_item_async(pin_idx, false);
@@ -2923,7 +4115,7 @@ unsafe extern "system" fn veil_wnd_proc(
         WM_LBUTTONDBLCLK => {
             let pt = unpack_pt(lparam);
             with_app(|app| {
-                if app.cfg.single_click_launch {
+                if app.quick_look.is_some() || app.cfg.single_click_launch {
                     return;
                 }
                 if let Some(idx) = app.hit_test(pt) {
@@ -2939,6 +4131,11 @@ unsafe extern "system" fn veil_wnd_proc(
             let screen_pt = cursor_pos();
             with_app(|app| {
                 if !app.is_open {
+                    return;
+                }
+                if app.quick_look.is_some() {
+                    app.quick_look = None;
+                    app.redraw_layered_surface(0);
                     return;
                 }
                 let hit = app.hit_test(pt);
@@ -2972,6 +4169,9 @@ unsafe extern "system" fn veil_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_TOAST);
                     let _ = SetTimer(hwnd, TIMER_TOAST, 1500, None);
                     app.redraw_layered_surface(0);
+                } else if app.quick_look.is_some() {
+                    let lines = if delta > 0 { -3 } else { 3 };
+                    app.quick_look_scroll(lines);
                 } else if delta > 0 && app.is_open {
                     app.slide_up();
                 }
@@ -2998,8 +4198,22 @@ unsafe extern "system" fn veil_wnd_proc(
                     return;
                 }
 
+                if vk == VK_SPACE.0 && app.type_buffer.is_empty() {
+                    if app.quick_look.is_some() {
+                        app.quick_look = None;
+                        app.redraw_layered_surface(0);
+                    } else if let Some(target_idx) = app.selected_idx.or(app.hover_idx) {
+                        app.selected_idx = Some(target_idx);
+                        app.open_quick_look(target_idx);
+                    }
+                    return;
+                }
+
                 if vk == VK_ESCAPE.0 {
-                    if !app.type_buffer.is_empty() {
+                    if app.quick_look.is_some() {
+                        app.quick_look = None;
+                        app.redraw_layered_surface(0);
+                    } else if !app.type_buffer.is_empty() {
                         app.type_buffer.clear();
                         app.selected_idx = None;
                         app.redraw_layered_surface(0);
@@ -3011,25 +4225,63 @@ unsafe extern "system" fn veil_wnd_proc(
                         app.slide_up();
                     }
                 } else if vk == VK_RETURN.0 {
-                    if let Some(sel) = app.selected_idx {
+                    if let Some(ql) = app.quick_look.take() {
+                        let p = if !ql.current_path.as_os_str().is_empty() {
+                            ql.current_path.to_string_lossy().into_owned()
+                        } else {
+                            app.items
+                                .get(ql.item_idx)
+                                .map(|i| i.parsing_path.clone())
+                                .unwrap_or_default()
+                        };
+                        app.launch_path_async(p, false);
+                    } else if let Some(sel) = app.selected_idx {
                         app.launch_item_async(sel, false);
                     }
+                } else if vk == VK_BACK.0 && app.quick_look.is_some() {
+                    app.quick_look_go_back();
+                } else if vk == VK_PRIOR.0 && app.quick_look.is_some() {
+                    app.quick_look_scroll(-10);
+                } else if vk == VK_NEXT.0 && app.quick_look.is_some() {
+                    app.quick_look_scroll(10);
                 } else if vk == VK_BACK.0 && !app.type_buffer.is_empty() {
                     app.type_buffer.pop();
                     app.update_quick_search_match();
                     app.redraw_layered_surface(0);
                 } else if vk == VK_F2.0 {
+                    app.quick_look = None;
                     app.start_rename_selected();
                 } else if vk == VK_DELETE.0 {
+                    app.quick_look = None;
                     app.delete_selected_to_recycle_bin();
                 } else if vk == VK_LEFT.0 {
                     app.navigate_arrow(-1, 0);
+                    if app.quick_look.is_some() {
+                        if let Some(sel) = app.selected_idx {
+                            app.open_quick_look(sel);
+                        }
+                    }
                 } else if vk == VK_RIGHT.0 {
                     app.navigate_arrow(1, 0);
+                    if app.quick_look.is_some() {
+                        if let Some(sel) = app.selected_idx {
+                            app.open_quick_look(sel);
+                        }
+                    }
                 } else if vk == VK_UP.0 {
                     app.navigate_arrow(0, -1);
+                    if app.quick_look.is_some() {
+                        if let Some(sel) = app.selected_idx {
+                            app.open_quick_look(sel);
+                        }
+                    }
                 } else if vk == VK_DOWN.0 {
                     app.navigate_arrow(0, 1);
+                    if app.quick_look.is_some() {
+                        if let Some(sel) = app.selected_idx {
+                            app.open_quick_look(sel);
+                        }
+                    }
                 }
             });
             return LRESULT(0);
@@ -3048,6 +4300,10 @@ unsafe extern "system" fn veil_wnd_proc(
                             }
                             return;
                         }
+                        if ch == ' ' && app.type_buffer.is_empty() {
+                            return;
+                        }
+                        app.quick_look = None;
                         app.type_buffer.push(ch);
                         let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
                         let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);
@@ -3127,10 +4383,31 @@ unsafe extern "system" fn veil_wnd_proc(
             let srm = SUITE_RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
             if srm != 0 && msg == srm {
                 with_app(|app| {
+                    app.theme = load_active_theme();
                     app.apply_suite_settings();
                     app.update_sensor_visibility_now();
                     if app.is_open {
                         app.redraw_layered_surface(0);
+                    }
+                });
+                return LRESULT(0);
+            }
+            let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
+            if thm != 0 && msg == thm {
+                with_app(|app| {
+                    app.theme = load_active_theme();
+                    let acc = app.theme.accent1;
+                    app.sensor.bmp_hover = render_sensor_bar(
+                        app.sensor.bounds.width,
+                        app.sensor.bounds.height,
+                        SuiteTheme::with_alpha(acc, 215),
+                        340,
+                    );
+                    if app.is_open {
+                        app.redraw_layered_surface(0);
+                    }
+                    if app.menu_open {
+                        app.render_menu();
                     }
                 });
                 return LRESULT(0);
@@ -3445,6 +4722,7 @@ pub fn run() {
     );
     ACTION_MSG_ATOMIC.store(register_window_message(MSG_DESKTOP2_ACTION), Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+    THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -3552,8 +4830,14 @@ pub fn run() {
         )
         .unwrap_or_default();
 
+        let init_theme = load_active_theme();
         let bmp_idle = render_sensor_bar(sensor_w, sensor_h, Color::argb(75, 248, 250, 252), 240);
-        let bmp_hover = render_sensor_bar(sensor_w, sensor_h, Color::argb(210, 251, 191, 36), 340);
+        let bmp_hover = render_sensor_bar(
+            sensor_w,
+            sensor_h,
+            SuiteTheme::with_alpha(init_theme.accent1, 215),
+            340,
+        );
         if !sensor_hwnd.0.is_null() {
             if let Some(ref b) = bmp_idle {
                 set_layered_bitmap(sensor_hwnd, b, sensor_bounds.x, sensor_bounds.y);
@@ -3577,6 +4861,7 @@ pub fn run() {
             icon_cache_dir,
             cfg: VeilConfig::default(),
             suite_cfg,
+            theme: init_theme,
             sensor: SensorState {
                 hwnd: sensor_hwnd,
                 bounds: sensor_bounds,
@@ -3626,6 +4911,7 @@ pub fn run() {
             drag_cur_y: 0,
             type_buffer: String::new(),
             toast_text: String::new(),
+            quick_look: None,
             pending_commits: Vec::new(),
             hooks,
         };

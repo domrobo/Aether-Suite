@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -18,21 +19,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    LoadImageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
+    HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 
+use crate::ecosystem::{
+    check_github_release, download_and_apply_update, ReleaseInfo, APP_VERSION,
+};
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
     COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
     STRING_ALIGN_NEAR,
 };
+use crate::i18n::{dash_block_title, tr, Lang};
 use crate::suite_ipc::{
     apply_vscode_preset, broadcast_msg, broadcast_suite_reload_all, create_desktop_shortcut,
     find_repo_asset_dir, is_suite_autostart_enabled, set_suite_autostart_enabled, stop_all_modules,
@@ -40,8 +45,9 @@ use crate::suite_ipc::{
     SuiteProfile, VeilConfig, WidgetConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC,
     ACT_D2_SAVE_BASELINE, ACT_WIDGET_RESET_POS, MSG_DASHBOARD_RELOAD, MSG_DESKTOP2_ACTION,
     MSG_DESKTOP2_RELOAD, MSG_LAUNCHER_SHOW, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL,
-    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
+    MSG_THEME_SYNC, MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
 };
+use crate::theme::{broadcast_theme_sync, load_active_theme, SuiteTheme};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur_clipped, cursor_pos, enumerate_monitors,
@@ -56,9 +62,11 @@ const HOTKEY_TEST_ID: i32 = 9998;
 const TIMER_STATUS_POLL: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
 const WM_APP_TRAY: u32 = WM_APP + 40;
+const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
 
 static SHOW_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static THEME_SYNC_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,11 +79,12 @@ enum HitId {
     QuitEntireSuite,
 
     // Tab 0: Modules & System
-    ToggleModule(usize), // 0=Desktop2, 1=Widget, 2=Dashboard
+    ToggleModule(usize), // 0=Desktop2, 1=Widget, 2=Dashboard, 3=Island, 4=Pocket
     TriggerModule(usize),
     ToggleAutostart,
     ToggleLauncherHotkey,
     ToggleSingleProcess,
+    ToggleLanguage,
     ToggleAcrylicBlur,
     AcrylicSlider,
     CycleTargetMonitor,
@@ -83,6 +92,8 @@ enum HitId {
     ResetHotkeys,
     ExportProfile,
     ImportProfile,
+    CheckUpdate,
+    ApplyUpdate,
     CreateDesktopShortcut,
     ToggleWindowsIcons,
 
@@ -108,6 +119,12 @@ enum HitId {
     DashEditCity,
     DashSaveCity,
     DashClearCity,
+    DashToggleWeatherPill,
+    DashToggleBlock(usize),
+    DashMoveBlock(usize, i32),
+    ToggleSyncWinAccent,
+    ToggleSyncTerminal,
+    ToggleSyncVsCode,
     ApplyVsCode(&'static str),
     OpenWallpaperFolder,
 }
@@ -153,9 +170,14 @@ struct LauncherApp {
     veil_cfg: VeilConfig,
     widget_cfg: WidgetConfig,
     dash_cfg: DashboardConfig,
+    theme: SuiteTheme,
 
-    mod_alive: [bool; 3],
+    mod_alive: [bool; 5],
     autostart_on: bool,
+    update_checking: bool,
+    update_status: String,
+    update_info: Option<ReleaseInfo>,
+    update_slot: Arc<Mutex<Option<Result<ReleaseInfo, String>>>>,
 
     hit_zones: Vec<HitZone>,
     hover_hit: Option<HitId>,
@@ -231,11 +253,17 @@ impl LauncherApp {
         scale(v, self.dpi)
     }
 
+    fn lang(&self) -> Lang {
+        self.suite_cfg.lang()
+    }
+
     fn refresh_live_states(&mut self) -> bool {
         let next = [
             SuiteModule::Desktop2.is_running(),
             SuiteModule::Widget.is_running(),
             SuiteModule::Dashboard.is_running(),
+            SuiteModule::Island.is_running(),
+            SuiteModule::Pocket.is_running(),
         ];
         let auto = is_suite_autostart_enabled();
         let changed = next != self.mod_alive || auto != self.autostart_on;
@@ -400,7 +428,9 @@ impl LauncherApp {
             0 => self.suite_cfg.hotkey_launcher = candidate,
             1 => self.suite_cfg.hotkey_desktop2 = candidate,
             2 => self.suite_cfg.hotkey_widget = candidate,
-            _ => self.suite_cfg.hotkey_dashboard = candidate,
+            3 => self.suite_cfg.hotkey_dashboard = candidate,
+            4 => self.suite_cfg.hotkey_pocket = candidate,
+            _ => self.suite_cfg.hotkey_island = candidate,
         }
         self.recording_hotkey = None;
         self.suite_cfg.save();
@@ -517,7 +547,8 @@ impl LauncherApp {
                     );
                 }
 
-                // Deep Aether Eclipse glass shell (translucent frost tint when blur is active)
+                // Theme-synchronized glass shell (translucent frost tint when blur is active)
+                let th = self.theme.clone();
                 let (a_top, a_bot) = if drew_blur {
                     (165, 190)
                 } else {
@@ -526,12 +557,12 @@ impl LauncherApp {
                 let bg = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    Color::argb(a_top, 18, 15, 30),
-                    Color::argb(a_bot, 10, 9, 18),
+                    SuiteTheme::with_alpha(th.bg_top, a_top),
+                    SuiteTheme::with_alpha(th.bg_bot, a_bot),
                 );
                 g.fill_rect_i(&bg, card);
 
-                // Top-left warm amber & top-right violet ambient glow
+                // Top-left & top-right theme ambient glow
                 if let Some(gp1) = GraphicsPath::ellipse(
                     card.x - self.s(80.0),
                     card.y - self.s(90.0),
@@ -540,8 +571,8 @@ impl LauncherApp {
                 ) {
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp1,
-                        Color::argb(32, 245, 169, 66),
-                        Color::argb(0, 245, 169, 66),
+                        SuiteTheme::with_alpha(th.accent1, 34),
+                        Color::argb(0, th.accent1.r(), th.accent1.g(), th.accent1.b()),
                     ) {
                         g.fill_path(&pgb, &gp1);
                     }
@@ -554,8 +585,8 @@ impl LauncherApp {
                 ) {
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp2,
-                        Color::argb(28, 148, 118, 248),
-                        Color::argb(0, 148, 118, 248),
+                        SuiteTheme::with_alpha(th.accent2, 26),
+                        Color::argb(0, th.accent2.r(), th.accent2.g(), th.accent2.b()),
                     ) {
                         g.fill_path(&pgb, &gp2);
                     }
@@ -641,7 +672,7 @@ impl LauncherApp {
                     let thumb_y = content_r.y + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
                     let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
                     if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
-                        let hb = SolidBrush::new(Color::argb(150, 245, 179, 82));
+                        let hb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 165));
                         g.fill_path(&hb, &hp);
                     }
                 }
@@ -679,20 +710,15 @@ impl LauncherApp {
 
                 g.reset_clip();
 
-                // Outer specular glass border
+                // Outer specular glass border (theme-synced)
                 let rim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    Color::argb(175, 245, 185, 95),
-                    Color::argb(135, 165, 138, 248),
+                    th.rim_top,
+                    th.rim_bot,
                 );
                 rim.set_blend(
-                    &[
-                        Color::argb(185, 245, 185, 95),
-                        Color::argb(58, 210, 195, 255),
-                        Color::argb(52, 180, 155, 245),
-                        Color::argb(145, 168, 140, 250),
-                    ],
+                    &[th.rim_top, th.rim_mid, th.rim_mid, th.rim_bot],
                     &[0.0, 0.35, 0.65, 1.0],
                 );
                 let border_pen = Pen::from_brush(&rim, (1.3 * self.dpi).max(1.0));
@@ -716,10 +742,10 @@ impl LauncherApp {
         let orb_bg = LinearGradientBrush::new_i(
             PointI::new(orb.x, orb.y),
             PointI::new(orb.right(), orb.bottom()),
-            Color::argb(95, 245, 169, 66),
-            Color::argb(70, 168, 130, 250),
+            SuiteTheme::with_alpha(self.theme.accent1, 105),
+            SuiteTheme::with_alpha(self.theme.accent2, 82),
         );
-        let orb_pen = Pen::new(Color::argb(200, 245, 185, 92), 1.3);
+        let orb_pen = Pen::new(SuiteTheme::with_alpha(self.theme.rim_top, 200), 1.3);
         g.fill_ellipse_i(&orb_bg, orb);
         g.draw_ellipse_i(&orb_pen, orb);
 
@@ -727,7 +753,7 @@ impl LauncherApp {
         let cy = (orb.y + orb.height / 2) as f32;
         let rs = self.s(8.0) as f32;
         let ri = self.s(2.8) as f32;
-        let star_b = SolidBrush::new(Color::rgb(255, 226, 160));
+        let star_b = SolidBrush::new(self.theme.accent2);
         g.fill_polygon(
             &star_b,
             &[
@@ -769,13 +795,13 @@ impl LauncherApp {
             self.s(21.0),
         );
         if let Some(bp) = GraphicsPath::round_rect(badge_r, self.s(10.0)) {
-            let bb = SolidBrush::new(Color::argb(34, 245, 169, 66));
-            let bpen = Pen::new(Color::argb(95, 245, 169, 66), 1.0);
+            let bb = SolidBrush::new(SuiteTheme::with_alpha(self.theme.accent1, 40));
+            let bpen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 110), 1.0);
             let bt = SolidBrush::new(Color::rgb(248, 194, 104));
             g.fill_path(&bb, &bp);
             g.draw_path(&bpen, &bp);
             g.draw_string(
-                "RUST EDITION",
+                &format!("RUST v{}", APP_VERSION),
                 &f_badge,
                 &bt,
                 RectF::from_rect(badge_r),
@@ -785,6 +811,7 @@ impl LauncherApp {
 
         // Running count pill
         let active_cnt = self.mod_alive.iter().filter(|&&x| x).count();
+        let lang = self.lang();
         let st_r = RectI::new(
             badge_r.right() + self.s(10.0),
             badge_r.y,
@@ -805,7 +832,11 @@ impl LauncherApp {
             });
             g.fill_path(&sb, &sp);
             g.draw_string(
-                &format!("● Активно: {} з 3", active_cnt),
+                &format!(
+                    "● {}: {} / 5",
+                    tr(lang, "Активно", "Active"),
+                    active_cnt
+                ),
                 &f_badge,
                 &st_txt,
                 RectF::from_rect(st_r),
@@ -866,11 +897,12 @@ impl LauncherApp {
     }
 
     fn draw_sidebar(&mut self, g: &Graphics, r: RectI) {
-        const TABS: [(&str, &str); 4] = [
-            ("⚡", "Лаунчер і Модулі"),
+        let lang = self.lang();
+        let tabs: [(&str, &str); 4] = [
+            ("⚡", tr(lang, "Лаунчер і Модулі", "Launcher & Modules")),
             ("⊞", "Desktop 2.0"),
-            ("♫", "Медіа Віджет"),
-            ("◈", "Control Center"),
+            ("♫", tr(lang, "Медіа Віджет", "Media Widget")),
+            ("◈", tr(lang, "Control Center", "Control Centre")),
         ];
 
         let f_tab = Font::new("Segoe UI Semibold", 9.2);
@@ -882,7 +914,7 @@ impl LauncherApp {
         let mut y = r.y + self.s(16.0);
         let item_h = self.s(40.0);
 
-        for (i, &(glyph, label)) in TABS.iter().enumerate() {
+        for (i, &(glyph, label)) in tabs.iter().enumerate() {
             let tr = RectI::new(r.x + pad_x, y, r.width - pad_x * 2, item_h);
             self.push_hit(HitId::NavTab(i), tr);
             let active = self.active_tab == i;
@@ -893,14 +925,14 @@ impl LauncherApp {
                     let bg = LinearGradientBrush::new_i(
                         PointI::new(tr.x, tr.y),
                         PointI::new(tr.right(), tr.bottom()),
-                        Color::argb(56, 245, 169, 66),
-                        Color::argb(38, 168, 130, 250),
+                        SuiteTheme::with_alpha(self.theme.accent1, 58),
+                        SuiteTheme::with_alpha(self.theme.accent2, 36),
                     );
-                    let pen = Pen::new(Color::argb(120, 245, 178, 82), 1.0);
+                    let pen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 128), 1.0);
                     g.fill_path(&bg, &p);
                     g.draw_path(&pen, &p);
                 }
-                let bar = SolidBrush::new(Color::rgb(245, 175, 76));
+                let bar = SolidBrush::new(self.theme.accent1);
                 g.fill_rect_i(
                     &bar,
                     RectI::new(tr.x, tr.y + self.s(10.0), self.s(3.0), tr.height - self.s(20.0)),
@@ -913,14 +945,14 @@ impl LauncherApp {
             }
 
             let gc = SolidBrush::new(if active {
-                Color::rgb(248, 184, 86)
+                self.theme.accent2
             } else {
-                Color::rgb(168, 158, 205)
+                self.theme.text_sub
             });
             let tc = SolidBrush::new(if active {
-                Color::WHITE
+                self.theme.text_main
             } else {
-                Color::rgb(198, 192, 224)
+                self.theme.text_sub
             });
 
             g.draw_string(
@@ -1009,6 +1041,7 @@ impl LauncherApp {
             "Вмикай потрібні віджети, налаштовуй монітор, розмиття, хоткеї та профілі. Прокрути вниз для додаткових опцій.",
         );
 
+        let lang = self.lang();
         let hk_d2 = format_hotkey(
             self.suite_cfg.hotkey_desktop2.mods,
             self.suite_cfg.hotkey_desktop2.vk,
@@ -1021,35 +1054,117 @@ impl LauncherApp {
             self.suite_cfg.hotkey_dashboard.mods,
             self.suite_cfg.hotkey_dashboard.vk,
         );
-        let d2_sub = format!("{}  •  Верхній край екрана", hk_d2);
-        let wid_sub = format!("{}  •  Spotify / YouTube / Браузери", hk_wid);
-        let dash_sub = format!("{}  •  Правий верхній кут", hk_dash);
+        let hk_pock = format_hotkey(
+            self.suite_cfg.hotkey_pocket.mods,
+            self.suite_cfg.hotkey_pocket.vk,
+        );
+        let d2_sub = format!(
+            "{}  •  {}",
+            hk_d2,
+            tr(
+                lang,
+                "Верхній край екрана • Space Quick Look",
+                "Top screen edge • Space Quick Look"
+            )
+        );
+        let wid_sub = format!(
+            "{}  •  {}",
+            hk_wid,
+            tr(
+                lang,
+                "Spotify / Браузери • Живі тексти ♪",
+                "Spotify / Browsers • Live Lyrics ♪"
+            )
+        );
+        let dash_sub = format!(
+            "{}  •  {}",
+            hk_dash,
+            tr(
+                lang,
+                "Правий верхній кут • Wi-Fi / BT",
+                "Top-right corner • Wi-Fi / BT"
+            )
+        );
+        let hk_isl = format_hotkey(
+            self.suite_cfg.hotkey_island.mods,
+            self.suite_cfg.hotkey_island.vk,
+        );
+        let isl_sub = format!(
+            "{}  •  {}",
+            hk_isl,
+            tr(
+                lang,
+                "Верхній центр • Зміна треку / BT",
+                "Top centre • Track change / BT",
+            )
+        );
+        let pock_sub = format!(
+            "{}  •  {}",
+            hk_pock,
+            tr(
+                lang,
+                "Лівий край екрана • Drop Shelf",
+                "Left screen edge • Drop Shelf"
+            )
+        );
 
-        let cards: [(&str, &str, &str, bool); 3] = [
+        let cards: [(&str, &str, &str, bool); 5] = [
             (
-                "Desktop 2.0 — Прозора шторка столу",
+                tr(
+                    lang,
+                    "Desktop 2.0 — Прозора шторка столу",
+                    "Desktop 2.0 — Translucent Curtain",
+                ),
                 d2_sub.as_str(),
-                "Відкрити",
+                tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_desktop2,
             ),
             (
-                "Aether Media Widget — Музичний плеєр",
+                tr(
+                    lang,
+                    "Aether Media Widget — Музичний плеєр",
+                    "Aether Media Widget — Music Player",
+                ),
                 wid_sub.as_str(),
-                "Показати",
+                tr(lang, "Показати", "Show"),
                 self.suite_cfg.enable_widget,
             ),
             (
-                "Aether Control Center — Панель керування",
+                tr(
+                    lang,
+                    "Aether Control Center — Панель керування",
+                    "Aether Control Centre — Quick Panel",
+                ),
                 dash_sub.as_str(),
-                "Відкрити",
+                tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_dashboard,
+            ),
+            (
+                tr(
+                    lang,
+                    "Aether Island — Динамічна капсула",
+                    "Aether Island — Dynamic Pill",
+                ),
+                isl_sub.as_str(),
+                tr(lang, "Активно", "Active"),
+                self.suite_cfg.enable_island,
+            ),
+            (
+                tr(
+                    lang,
+                    "Aether Pocket — Кишенька для файлів",
+                    "Aether Pocket — Drop Shelf",
+                ),
+                pock_sub.as_str(),
+                tr(lang, "Відкрити", "Open"),
+                self.suite_cfg.enable_pocket,
             ),
         ];
 
         let mut y = r.y + self.s(50.0);
-        let card_h = self.s(70.0);
-        let f_name = Font::new("Segoe UI Semibold", 9.6);
-        let f_sub = Font::new("Segoe UI", 8.0);
+        let card_h = self.s(64.0);
+        let f_name = Font::new("Segoe UI Semibold", 9.4);
+        let f_sub = Font::new("Segoe UI", 7.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
 
         for (i, &(title, sub, btn_lbl, enabled)) in cards.iter().enumerate() {
@@ -1060,7 +1175,7 @@ impl LauncherApp {
             let dot_sz = self.s(9.0);
             let dot_r = RectI::new(
                 cr.x + self.s(16.0),
-                cr.y + self.s(17.0),
+                cr.y + self.s(15.0),
                 dot_sz,
                 dot_sz,
             );
@@ -1078,14 +1193,18 @@ impl LauncherApp {
                 &tb,
                 RectF::new(
                     (cr.x + self.s(32.0)) as f32,
-                    (cr.y + self.s(9.0)) as f32,
+                    (cr.y + self.s(8.0)) as f32,
                     (cr.width - self.s(185.0)) as f32,
-                    self.s(24.0) as f32,
+                    self.s(22.0) as f32,
                 ),
                 &sf_l,
             );
 
-            let status_txt = if alive { "Активний" } else { "Зупинено" };
+            let status_txt = if alive {
+                tr(lang, "Активний", "Running")
+            } else {
+                tr(lang, "Зупинено", "Stopped")
+            };
             let sb = SolidBrush::new(Color::rgb(168, 162, 198));
             g.draw_string(
                 &format!("{}  •  {}", status_txt, sub),
@@ -1093,23 +1212,23 @@ impl LauncherApp {
                 &sb,
                 RectF::new(
                     (cr.x + self.s(32.0)) as f32,
-                    (cr.y + self.s(34.0)) as f32,
+                    (cr.y + self.s(31.0)) as f32,
                     (cr.width - self.s(185.0)) as f32,
                     self.s(22.0) as f32,
                 ),
                 &sf_l,
             );
 
-            // Quick open button
-            let trig_r = RectI::new(
-                cr.right() - self.s(146.0),
-                cr.y + (cr.height - self.s(30.0)) / 2,
-                self.s(80.0),
-                self.s(30.0),
-            );
-            self.draw_pill_button(g, trig_r, HitId::TriggerModule(i), btn_lbl, false, false);
+            if i != 3 {
+                let trig_r = RectI::new(
+                    cr.right() - self.s(146.0),
+                    cr.y + (cr.height - self.s(28.0)) / 2,
+                    self.s(80.0),
+                    self.s(28.0),
+                );
+                self.draw_pill_button(g, trig_r, HitId::TriggerModule(i), btn_lbl, false, false);
+            }
 
-            // Enable/Disable switch
             let sw_r = RectI::new(
                 cr.right() - self.s(52.0),
                 cr.y + (cr.height - self.s(20.0)) / 2,
@@ -1118,7 +1237,7 @@ impl LauncherApp {
             );
             self.draw_switch(g, sw_r, HitId::ToggleModule(i), enabled && alive);
 
-            y += card_h + self.s(9.0);
+            y += card_h + self.s(8.0);
         }
 
         // System integration & Multi-monitor + Single-Process card
@@ -1277,14 +1396,18 @@ impl LauncherApp {
             }
         }
 
-        // Custom Hotkeys card
+        // Custom Hotkeys card (all 6 modules)
         y += blur_r.height + self.s(10.0);
-        let hk_r = RectI::new(r.x, y, r.width, self.s(148.0));
+        let hk_r = RectI::new(r.x, y, r.width, self.s(194.0));
         self.draw_glass_card(g, hk_r, self.s(13.0));
         let f_hdr = Font::new("Segoe UI Semibold", 9.0);
         let hb = SolidBrush::new(Color::WHITE);
         g.draw_string(
-            "Гарячі клавіші (натисни на кнопку, щоб записати нову комбінацію)",
+            tr(
+                lang,
+                "Гарячі клавіші для всіх модулів (натисни, щоб записати нову)",
+                "Hotkeys for all modules (click to record a new shortcut)",
+            ),
             &f_hdr,
             &hb,
             RectF::new(
@@ -1299,16 +1422,18 @@ impl LauncherApp {
             g,
             RectI::new(hk_r.right() - self.s(86.0), hk_r.y + self.s(8.0), self.s(72.0), self.s(24.0)),
             HitId::ResetHotkeys,
-            "Скинути",
+            tr(lang, "Скинути", "Reset"),
             false,
             false,
         );
 
         let hk_defs = [
-            (0usize, "Лаунчер", self.suite_cfg.hotkey_launcher),
+            (0usize, tr(lang, "Лаунчер", "Launcher"), self.suite_cfg.hotkey_launcher),
             (1usize, "Desktop 2.0", self.suite_cfg.hotkey_desktop2),
-            (2usize, "Медіа Віджет", self.suite_cfg.hotkey_widget),
-            (3usize, "Control Center", self.suite_cfg.hotkey_dashboard),
+            (2usize, tr(lang, "Медіа Віджет", "Media Widget"), self.suite_cfg.hotkey_widget),
+            (3usize, tr(lang, "Control Center", "Control Centre"), self.suite_cfg.hotkey_dashboard),
+            (4usize, "Aether Pocket", self.suite_cfg.hotkey_pocket),
+            (5usize, "Aether Island", self.suite_cfg.hotkey_island),
         ];
         let cell_w = (hk_r.width - self.s(38.0)) / 2;
         for (idx, lbl, bind) in hk_defs {
@@ -1318,7 +1443,7 @@ impl LauncherApp {
             let cy = hk_r.y + self.s(42.0) + row * self.s(46.0);
             let is_rec = self.recording_hotkey == Some(idx);
             let btn_txt = if is_rec {
-                "Натисни клавішу…".to_string()
+                tr(lang, "Натисни клавішу…", "Press a key…").to_string()
             } else {
                 format!("{}:  {}", lbl, format_hotkey(bind.mods, bind.vk))
             };
@@ -1337,7 +1462,11 @@ impl LauncherApp {
         let prof_r = RectI::new(r.x, y, r.width, self.s(84.0));
         self.draw_glass_card(g, prof_r, self.s(13.0));
         g.draw_string(
-            "Профілі налаштувань (експорт / імпорт усіх конфігів в 1 клік)",
+            tr(
+                lang,
+                "Профілі налаштувань (експорт / імпорт усіх конфігів в 1 клік)",
+                "Settings Profiles (1-click export / import of all configs)",
+            ),
             &f_hdr,
             &hb,
             RectF::new(
@@ -1353,7 +1482,7 @@ impl LauncherApp {
             g,
             RectI::new(prof_r.x + self.s(14.0), prof_r.y + self.s(38.0), pb_w, self.s(32.0)),
             HitId::ExportProfile,
-            "↗  Експорт профілю (.json)",
+            tr(lang, "↗  Експорт профілю (.json)", "↗  Export Profile (.json)"),
             true,
             false,
         );
@@ -1366,12 +1495,93 @@ impl LauncherApp {
                 self.s(32.0),
             ),
             HitId::ImportProfile,
-            "↙  Імпорт профілю (.json)",
+            tr(lang, "↙  Імпорт профілю (.json)", "↙  Import Profile (.json)"),
             false,
             false,
         );
 
-        (prof_r.bottom() - r.y) + self.s(24.0)
+        // Language (uk / en-GB) & GitHub Releases Auto-Updater card
+        y += prof_r.height + self.s(10.0);
+        let upd_r = RectI::new(r.x, y, r.width, self.s(118.0));
+        self.draw_glass_card(g, upd_r, self.s(13.0));
+        g.draw_string(
+            tr(
+                lang,
+                "Мова інтерфейсу та автооновлення (GitHub Releases)",
+                "Interface Language & Auto-Updater (GitHub Releases)",
+            ),
+            &f_hdr,
+            &hb,
+            RectF::new(
+                (upd_r.x + self.s(16.0)) as f32,
+                (upd_r.y + self.s(10.0)) as f32,
+                (upd_r.width - self.s(32.0)) as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        let lang_lbl = format!("{}:  {}", tr(lang, "Мова", "Language"), lang.display_name());
+        self.draw_pill_button(
+            g,
+            RectI::new(upd_r.x + self.s(14.0), upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+            HitId::ToggleLanguage,
+            &lang_lbl,
+            false,
+            false,
+        );
+        let has_newer = self.update_info.as_ref().map(|u| u.is_newer).unwrap_or(false);
+        if has_newer {
+            let tag = self
+                .update_info
+                .as_ref()
+                .map(|u| u.tag_name.as_str())
+                .unwrap_or("new");
+            self.draw_pill_button(
+                g,
+                RectI::new(upd_r.x + self.s(24.0) + pb_w, upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+                HitId::ApplyUpdate,
+                &format!("↓  {} ({})", tr(lang, "Оновити зараз", "Update Now"), tag),
+                true,
+                false,
+            );
+        } else {
+            self.draw_pill_button(
+                g,
+                RectI::new(upd_r.x + self.s(24.0) + pb_w, upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+                HitId::CheckUpdate,
+                if self.update_checking {
+                    tr(lang, "Перевірка...", "Checking...")
+                } else {
+                    tr(lang, "↻  Перевірити оновлення", "↻  Check for Updates")
+                },
+                false,
+                false,
+            );
+        }
+        let st_line = if self.update_status.is_empty() {
+            format!(
+                "{}: v{}  •  github.com/domrobo/Widgets",
+                tr(lang, "Поточна версія", "Current version"),
+                APP_VERSION
+            )
+        } else {
+            self.update_status.clone()
+        };
+        let sub_b = SolidBrush::new(Color::rgb(168, 162, 198));
+        g.draw_string(
+            &st_line,
+            &f_sub,
+            &sub_b,
+            RectF::new(
+                (upd_r.x + self.s(16.0)) as f32,
+                (upd_r.y + self.s(78.0)) as f32,
+                (upd_r.width - self.s(32.0)) as f32,
+                self.s(24.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        (upd_r.bottom() - r.y) + self.s(24.0)
     }
 
     // --- Tab 1: Desktop 2.0 Settings ---
@@ -1934,12 +2144,120 @@ impl LauncherApp {
                 self.s(29.0),
             ),
             HitId::OpenWallpaperFolder,
-            "▤  Відкрити папку інтерактивних WebGL-шпалер Aether Nocturne",
+            tr(
+                self.lang(),
+                "▤  Відкрити папку інтерактивних WebGL-шпалер Aether Nocturne",
+                "▤  Open Aether Nocturne WebGL Wallpaper Folder",
+            ),
             false,
             false,
         );
 
-        (ex_r.bottom() - r.y) + self.s(24.0)
+        // Ecosystem Palette Synchronisation card
+        let lang = self.lang();
+        y += ex_r.height + self.s(10.0);
+        let eco_r = RectI::new(r.x, y, r.width, self.s(146.0));
+        self.draw_glass_card(g, eco_r, self.s(13.0));
+        let f_hdr = Font::new("Segoe UI Semibold", 8.8);
+        let hb = SolidBrush::new(Color::rgb(236, 232, 248));
+        g.draw_string(
+            tr(
+                lang,
+                "Повна синхронізація палітри зі шпалерами Wallpaper Engine:",
+                "Full Ecosystem Palette Synchronisation with Wallpaper Engine:",
+            ),
+            &f_hdr,
+            &hb,
+            RectF::new(
+                (eco_r.x + self.s(14.0)) as f32,
+                (eco_r.y + self.s(8.0)) as f32,
+                (eco_r.width - self.s(28.0)) as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        self.draw_toggle_row(
+            g,
+            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(32.0), eco_r.width - self.s(28.0), self.s(34.0)),
+            tr(lang, "Системний акцентний колір Windows 11 (DWM)", "Windows 11 System Accent Colour (DWM)"),
+            self.suite_cfg.sync_windows_accent,
+            HitId::ToggleSyncWinAccent,
+        );
+        self.draw_toggle_row(
+            g,
+            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(68.0), eco_r.width - self.s(28.0), self.s(34.0)),
+            tr(lang, "Кольорова схема Windows Terminal (Aether Sync)", "Windows Terminal Colour Scheme (Aether Sync)"),
+            self.suite_cfg.sync_terminal_palette,
+            HitId::ToggleSyncTerminal,
+        );
+        self.draw_toggle_row(
+            g,
+            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(104.0), eco_r.width - self.s(28.0), self.s(34.0)),
+            tr(lang, "Акцентна підсвітка VS Code (workbench.colorCustomizations)", "VS Code Accent Highlights (workbench.colorCustomizations)"),
+            self.suite_cfg.sync_vscode_palette,
+            HitId::ToggleSyncVsCode,
+        );
+
+        // Control Center Block Builder card (toggle visibility & reorder ↑/↓)
+        y += eco_r.height + self.s(10.0);
+        let blk_count = self.dash_cfg.blocks.len() as i32;
+        let row_h_b = self.s(32.0);
+        let bld_h = self.s(76.0) + blk_count * row_h_b;
+        let bld_r = RectI::new(r.x, y, r.width, bld_h);
+        self.draw_glass_card(g, bld_r, self.s(13.0));
+        g.draw_string(
+            tr(
+                lang,
+                "Конструктор блоків Control Center (порядок ↑/↓ та видимість):",
+                "Control Centre Block Builder (order ↑/↓ & visibility):",
+            ),
+            &f_hdr,
+            &hb,
+            RectF::new(
+                (bld_r.x + self.s(14.0)) as f32,
+                (bld_r.y + self.s(8.0)) as f32,
+                (bld_r.width - self.s(28.0)) as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        self.draw_toggle_row(
+            g,
+            RectI::new(bld_r.x + self.s(14.0), bld_r.y + self.s(32.0), bld_r.width - self.s(28.0), self.s(34.0)),
+            tr(lang, "Погода в заголовку панелі (Open-Meteo)", "Header Weather Pill (Open-Meteo)"),
+            self.dash_cfg.show_weather_pill,
+            HitId::DashToggleWeatherPill,
+        );
+
+        let f_blk = Font::new("Segoe UI", 8.6);
+        let blk_tb = SolidBrush::new(Color::rgb(232, 228, 246));
+        let mut by_row = bld_r.y + self.s(70.0);
+        let blocks_snap = self.dash_cfg.blocks.clone();
+        for (i, blk) in blocks_snap.iter().enumerate() {
+            let rr = RectI::new(bld_r.x + self.s(14.0), by_row, bld_r.width - self.s(28.0), row_h_b - self.s(3.0));
+            let title = dash_block_title(lang, &blk.id);
+            g.draw_string(
+                &format!("{}.  {}", i + 1, title),
+                &f_blk,
+                &blk_tb,
+                RectF::new(
+                    (rr.x + self.s(8.0)) as f32,
+                    rr.y as f32,
+                    (rr.width - self.s(128.0)) as f32,
+                    rr.height as f32,
+                ),
+                &sf_l,
+            );
+            let up_r = RectI::new(rr.right() - self.s(112.0), rr.y + self.s(2.0), self.s(26.0), rr.height - self.s(4.0));
+            let dn_r = RectI::new(rr.right() - self.s(82.0), rr.y + self.s(2.0), self.s(26.0), rr.height - self.s(4.0));
+            self.draw_pill_button(g, up_r, HitId::DashMoveBlock(i, -1), "↑", false, false);
+            self.draw_pill_button(g, dn_r, HitId::DashMoveBlock(i, 1), "↓", false, false);
+            let sw_r = RectI::new(rr.right() - self.s(44.0), rr.y + (rr.height - self.s(18.0)) / 2, self.s(36.0), self.s(18.0));
+            self.draw_switch(g, sw_r, HitId::DashToggleBlock(i), blk.enabled);
+            by_row += row_h_b;
+        }
+
+        (bld_r.bottom() - r.y) + self.s(24.0)
     }
 
     // --- Reusable UI Components ---
@@ -1976,10 +2294,10 @@ impl LauncherApp {
             let bg = LinearGradientBrush::new_i(
                 PointI::new(r.x, r.y),
                 PointI::new(r.x, r.bottom()),
-                Color::argb(30, 215, 205, 255),
-                Color::argb(14, 165, 145, 235),
+                SuiteTheme::with_alpha(self.theme.sub_top, 36),
+                SuiteTheme::with_alpha(self.theme.sub_bot, 16),
             );
-            let pen = Pen::new(Color::argb(42, 215, 202, 255), 1.0);
+            let pen = Pen::new(SuiteTheme::with_alpha(self.theme.sub_rim, 58), 1.0);
             g.fill_path(&bg, &p);
             g.draw_path(&pen, &p);
         }
@@ -2005,23 +2323,19 @@ impl LauncherApp {
                     Color::argb(32, 244, 63, 94)
                 }
             } else if accent {
-                if hov {
-                    Color::argb(85, 245, 169, 66)
-                } else {
-                    Color::argb(52, 245, 169, 66)
-                }
+                SuiteTheme::with_alpha(self.theme.accent1, if hov { 95 } else { 58 })
             } else if hov {
                 Color::argb(46, 255, 255, 255)
             } else {
-                Color::argb(22, 215, 205, 255)
+                SuiteTheme::with_alpha(self.theme.sub_top, 26)
             };
 
             let rim_col = if danger {
                 Color::argb(135, 251, 113, 133)
             } else if accent {
-                Color::argb(165, 245, 179, 82)
+                SuiteTheme::with_alpha(self.theme.accent1, 170)
             } else {
-                Color::argb(68, 215, 205, 255)
+                SuiteTheme::with_alpha(self.theme.sub_rim, 72)
             };
 
             let b = SolidBrush::new(bg_col);
@@ -2035,9 +2349,9 @@ impl LauncherApp {
         let txt_col = if danger {
             Color::rgb(253, 164, 175)
         } else if accent {
-            Color::rgb(255, 232, 185)
+            self.theme.accent2
         } else {
-            Color::rgb(236, 233, 248)
+            self.theme.text_main
         };
         let tb = SolidBrush::new(txt_col);
         g.draw_string(label, &f, &tb, RectF::from_rect(r), &sf);
@@ -2047,9 +2361,9 @@ impl LauncherApp {
         self.push_hit(id, r);
         if let Some(p) = GraphicsPath::round_rect(r, r.height / 2) {
             let b = SolidBrush::new(if on {
-                Color::argb(238, 245, 169, 66)
+                self.theme.accent1
             } else {
-                Color::argb(56, 200, 190, 240)
+                SuiteTheme::with_alpha(self.theme.sub_rim, 62)
             });
             g.fill_path(&b, &p);
         }
@@ -2060,9 +2374,9 @@ impl LauncherApp {
             r.x + self.s(2.0)
         };
         let kb = SolidBrush::new(if on {
-            Color::rgb(18, 13, 28)
+            SuiteTheme::with_alpha(self.theme.bg_bot, 255)
         } else {
-            Color::rgb(225, 220, 240)
+            self.theme.text_main
         });
         g.fill_ellipse_i(&kb, RectI::new(kx, r.y + self.s(2.0), kd, kd));
     }
@@ -2101,9 +2415,9 @@ impl LauncherApp {
         );
         if let Some(p) = GraphicsPath::round_rect(sw_r, sw_h / 2) {
             let b = SolidBrush::new(if on {
-                Color::argb(238, 245, 169, 66)
+                self.theme.accent1
             } else {
-                Color::argb(56, 200, 190, 240)
+                SuiteTheme::with_alpha(self.theme.sub_rim, 62)
             });
             g.fill_path(&b, &p);
         }
@@ -2114,9 +2428,9 @@ impl LauncherApp {
             sw_r.x + self.s(2.0)
         };
         let kb = SolidBrush::new(if on {
-            Color::rgb(18, 13, 28)
+            SuiteTheme::with_alpha(self.theme.bg_bot, 255)
         } else {
-            Color::rgb(225, 220, 240)
+            self.theme.text_main
         });
         g.fill_ellipse_i(&kb, RectI::new(kx, sw_r.y + self.s(2.0), kd, kd));
     }
@@ -2134,8 +2448,8 @@ impl LauncherApp {
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
         let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
 
-        let tb = SolidBrush::new(Color::rgb(238, 235, 250));
-        let vb = SolidBrush::new(Color::rgb(248, 188, 92));
+        let tb = SolidBrush::new(self.theme.text_main);
+        let vb = SolidBrush::new(self.theme.accent2);
         g.draw_string(
             label,
             &f_b,
@@ -2182,8 +2496,8 @@ impl LauncherApp {
             let fb = LinearGradientBrush::new_i(
                 PointI::new(track.x, ty),
                 PointI::new(track.right(), ty),
-                Color::rgb(172, 136, 246),
-                Color::rgb(245, 169, 66),
+                self.theme.accent1,
+                self.theme.accent2,
             );
             g.fill_path(&fb, &fp);
         }
@@ -2191,8 +2505,8 @@ impl LauncherApp {
         let td = self.s(15.0);
         let tx = track.x + (((track.width - td) as f64 * (pct as f64 / 100.0)).round() as i32);
         let thumb = RectI::new(tx, ty + (th - td) / 2, td, td);
-        let th_b = SolidBrush::new(Color::rgb(255, 246, 228));
-        let th_p = Pen::new(Color::rgb(245, 169, 66), 1.8);
+        let th_b = SolidBrush::new(Color::WHITE);
+        let th_p = Pen::new(self.theme.accent1, 1.8);
         g.fill_ellipse_i(&th_b, thumb);
         g.draw_ellipse_i(&th_p, thumb);
 
@@ -2278,19 +2592,33 @@ impl LauncherApp {
                 self.suite_cfg.enable_desktop2 = true;
                 self.suite_cfg.enable_widget = true;
                 self.suite_cfg.enable_dashboard = true;
+                self.suite_cfg.enable_island = true;
+                self.suite_cfg.enable_pocket = true;
                 self.suite_cfg.save();
                 sync_modules_with_config(&self.suite_cfg);
-                self.mod_alive = [true, true, true];
-                self.show_toast("Усі 3 модулі Aether Suite запущено!", false);
+                self.mod_alive = [true; 5];
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Усі 5 модулів Aether Suite запущено!",
+                        "All 5 Aether Suite modules started!",
+                    ),
+                    false,
+                );
             }
             HitId::StopAllModules => {
                 self.suite_cfg.enable_desktop2 = false;
                 self.suite_cfg.enable_widget = false;
                 self.suite_cfg.enable_dashboard = false;
+                self.suite_cfg.enable_island = false;
+                self.suite_cfg.enable_pocket = false;
                 self.suite_cfg.save();
                 stop_all_modules();
-                self.mod_alive = [false, false, false];
-                self.show_toast("Фонові модулі зупинено", false);
+                self.mod_alive = [false; 5];
+                self.show_toast(
+                    tr(self.lang(), "Фонові модулі зупинено", "Background modules stopped"),
+                    false,
+                );
             }
             HitId::QuitEntireSuite => {
                 broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
@@ -2302,13 +2630,17 @@ impl LauncherApp {
                 let module = match idx {
                     0 => SuiteModule::Desktop2,
                     1 => SuiteModule::Widget,
-                    _ => SuiteModule::Dashboard,
+                    2 => SuiteModule::Dashboard,
+                    3 => SuiteModule::Island,
+                    _ => SuiteModule::Pocket,
                 };
                 let turn_on = !self.mod_alive[idx];
                 match idx {
                     0 => self.suite_cfg.enable_desktop2 = turn_on,
                     1 => self.suite_cfg.enable_widget = turn_on,
-                    _ => self.suite_cfg.enable_dashboard = turn_on,
+                    2 => self.suite_cfg.enable_dashboard = turn_on,
+                    3 => self.suite_cfg.enable_island = turn_on,
+                    _ => self.suite_cfg.enable_pocket = turn_on,
                 }
                 self.suite_cfg.save();
                 if turn_on {
@@ -2323,12 +2655,16 @@ impl LauncherApp {
                 let module = match idx {
                     0 => SuiteModule::Desktop2,
                     1 => SuiteModule::Widget,
-                    _ => SuiteModule::Dashboard,
+                    2 => SuiteModule::Dashboard,
+                    3 => SuiteModule::Island,
+                    _ => SuiteModule::Pocket,
                 };
                 match idx {
                     0 => self.suite_cfg.enable_desktop2 = true,
                     1 => self.suite_cfg.enable_widget = true,
-                    _ => self.suite_cfg.enable_dashboard = true,
+                    2 => self.suite_cfg.enable_dashboard = true,
+                    3 => self.suite_cfg.enable_island = true,
+                    _ => self.suite_cfg.enable_pocket = true,
                 }
                 self.suite_cfg.save();
                 self.mod_alive[idx] = true;
@@ -2369,6 +2705,69 @@ impl LauncherApp {
                     },
                     false,
                 );
+            }
+            HitId::ToggleLanguage => {
+                let next = self.lang().toggle();
+                self.suite_cfg.language = next.code().to_string();
+                self.suite_cfg.save();
+                broadcast_suite_reload_all();
+                self.show_toast(
+                    format!(
+                        "{}: {}",
+                        tr(next, "Мову змінено", "Language changed"),
+                        next.display_name()
+                    ),
+                    false,
+                );
+            }
+            HitId::CheckUpdate => {
+                if self.update_checking {
+                    return;
+                }
+                self.update_checking = true;
+                self.update_status = tr(
+                    self.lang(),
+                    "Перевірка GitHub Releases...",
+                    "Checking GitHub Releases...",
+                )
+                .to_string();
+                self.render();
+                let slot = Arc::clone(&self.update_slot);
+                let hwnd_val = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let res = check_github_release();
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(res);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_val as *mut std::ffi::c_void),
+                            WM_APP_UPDATE_RES,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+            HitId::ApplyUpdate => {
+                let Some(info) = self.update_info.clone() else {
+                    return;
+                };
+                if let Some(url) = info.exe_download_url {
+                    self.show_toast(
+                        tr(
+                            self.lang(),
+                            "Завантаження оновлення AetherSuite.exe...",
+                            "Downloading AetherSuite.exe update...",
+                        ),
+                        false,
+                    );
+                    std::thread::spawn(move || {
+                        let _ = download_and_apply_update(&url);
+                    });
+                } else {
+                    shell_open_uri(&info.html_url);
+                }
             }
             HitId::ToggleAcrylicBlur => {
                 self.suite_cfg.acrylic_blur_enabled = !self.suite_cfg.acrylic_blur_enabled;
@@ -2433,11 +2832,20 @@ impl LauncherApp {
                 self.suite_cfg.hotkey_desktop2 = def.hotkey_desktop2;
                 self.suite_cfg.hotkey_widget = def.hotkey_widget;
                 self.suite_cfg.hotkey_dashboard = def.hotkey_dashboard;
+                self.suite_cfg.hotkey_pocket = def.hotkey_pocket;
+                self.suite_cfg.hotkey_island = def.hotkey_island;
                 self.recording_hotkey = None;
                 self.suite_cfg.save();
                 self.apply_hotkey_registration();
                 broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
-                self.show_toast("Гарячі клавіші скинуто до стандартних", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Усі гарячі клавіші скинуто до стандартних",
+                        "All hotkeys reset to defaults",
+                    ),
+                    false,
+                );
             }
             HitId::ExportProfile => {
                 if let Some(path) = pick_save_profile_path(self.hwnd) {
@@ -2565,8 +2973,15 @@ impl LauncherApp {
             HitId::DashSelectTheme(idx) => {
                 self.dash_cfg.theme_index = idx;
                 self.dash_cfg.save();
+                self.theme = load_active_theme();
                 broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
-                self.show_toast("Тему Control Center оновлено", false);
+                broadcast_theme_sync();
+                let msg = tr(
+                    self.lang(),
+                    "Тему синхронізовано на всіх віджетах",
+                    "Theme synced across all widgets",
+                );
+                self.show_toast(msg, false);
             }
             HitId::DashEditCity => {
                 self.recording_hotkey = None;
@@ -2597,6 +3012,48 @@ impl LauncherApp {
                 self.dash_cfg.save();
                 broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
                 self.show_toast("Погода перемкнута на автовизначення за IP", false);
+            }
+            HitId::DashToggleWeatherPill => {
+                self.dash_cfg.show_weather_pill = !self.dash_cfg.show_weather_pill;
+                self.dash_cfg.save();
+                broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                self.render();
+            }
+            HitId::DashToggleBlock(idx) => {
+                if let Some(blk) = self.dash_cfg.blocks.get_mut(idx) {
+                    blk.enabled = !blk.enabled;
+                    self.dash_cfg.save();
+                    broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                    self.render();
+                }
+            }
+            HitId::DashMoveBlock(idx, delta) => {
+                let len = self.dash_cfg.blocks.len();
+                let target = (idx as i32 + delta).clamp(0, (len as i32 - 1).max(0)) as usize;
+                if idx < len && target < len && idx != target {
+                    self.dash_cfg.blocks.swap(idx, target);
+                    self.dash_cfg.save();
+                    broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                    self.render();
+                }
+            }
+            HitId::ToggleSyncWinAccent => {
+                self.suite_cfg.sync_windows_accent = !self.suite_cfg.sync_windows_accent;
+                self.suite_cfg.save();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                self.render();
+            }
+            HitId::ToggleSyncTerminal => {
+                self.suite_cfg.sync_terminal_palette = !self.suite_cfg.sync_terminal_palette;
+                self.suite_cfg.save();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                self.render();
+            }
+            HitId::ToggleSyncVsCode => {
+                self.suite_cfg.sync_vscode_palette = !self.suite_cfg.sync_vscode_palette;
+                self.suite_cfg.save();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                self.render();
             }
             HitId::ApplyVsCode(preset) => match apply_vscode_preset(preset) {
                 Ok(msg) => self.show_toast(msg, false),
@@ -2650,6 +3107,45 @@ unsafe extern "system" fn launcher_wnd_proc(
                     }
                 }
                 _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_APP_UPDATE_RES => {
+            with_app(|app| {
+                app.update_checking = false;
+                let res = app.update_slot.lock().ok().and_then(|mut g| g.take());
+                let lang = app.lang();
+                match res {
+                    Some(Ok(info)) => {
+                        if info.is_newer {
+                            app.update_status = format!(
+                                "{}: {} ({})",
+                                tr(lang, "Доступне оновлення", "Update available"),
+                                info.tag_name,
+                                tr(lang, "натисни «Оновити зараз»", "click 'Update Now'")
+                            );
+                        } else {
+                            app.update_status = format!(
+                                "{} (v{} — {})",
+                                tr(lang, "Встановлено останню версію", "Up to date"),
+                                APP_VERSION,
+                                info.tag_name
+                            );
+                        }
+                        app.update_info = Some(info);
+                    }
+                    Some(Err(err)) => {
+                        app.update_status = format!(
+                            "{}: {}",
+                            tr(lang, "Оновлення", "Updater"),
+                            err
+                        );
+                    }
+                    None => {}
+                }
+                if app.is_visible {
+                    app.render();
+                }
             });
             return LRESULT(0);
         }
@@ -2937,6 +3433,17 @@ unsafe extern "system" fn launcher_wnd_proc(
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
+            let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
+            if thm != 0 && msg == thm {
+                with_app(|app| {
+                    app.dash_cfg = DashboardConfig::load();
+                    app.theme = load_active_theme();
+                    if app.is_visible {
+                        app.render();
+                    }
+                });
+                return LRESULT(0);
+            }
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2950,6 +3457,7 @@ pub fn run_launcher(start_minimized: bool) {
     };
     SHOW_MSG_ATOMIC.store(guard.toggle_msg, Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+    THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -3066,8 +3574,13 @@ pub fn run_launcher(start_minimized: bool) {
             veil_cfg: VeilConfig::load(),
             widget_cfg: WidgetConfig::load(),
             dash_cfg,
-            mod_alive: [false; 3],
+            theme: load_active_theme(),
+            mod_alive: [false; 5],
             autostart_on: is_suite_autostart_enabled(),
+            update_checking: false,
+            update_status: String::new(),
+            update_info: None,
+            update_slot: Arc::new(Mutex::new(None)),
             hit_zones: Vec::with_capacity(48),
             hover_hit: None,
             drag_slider: DragSlider::None,

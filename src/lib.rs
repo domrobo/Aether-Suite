@@ -1,10 +1,14 @@
 pub mod d2d_emoji;
+pub mod ecosystem;
 pub mod gdip;
+pub mod i18n;
 pub mod launcher;
 pub mod md5;
 pub mod modules;
+pub mod quick_preview;
 pub mod smtc;
 pub mod suite_ipc;
 pub mod sys_controls;
+pub mod theme;
 pub mod tray;
 pub mod win_utils;

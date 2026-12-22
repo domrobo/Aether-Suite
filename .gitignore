@@ -7,6 +7,7 @@ dist/
 
 # Runtime configs & local caches
 *_config.json
+adaptive_theme.json
 layout_cache.json
 baseline_positions.json
 icon_cache/

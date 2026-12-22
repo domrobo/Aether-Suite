@@ -42,6 +42,7 @@ use windows::Win32::System::Wmi::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
+use crate::i18n::{forecast_day_label, weather_wmo_label, Lang};
 use crate::smtc::wait_winrt_op;
 use crate::win_utils::{enumerate_monitors, from_wide_nul, pwstr_to_string, to_wide};
 
@@ -748,20 +749,6 @@ fn url_encode_query(s: &str) -> String {
     out
 }
 
-fn wmo_code_to_uk(code: i64) -> (&'static str, &'static str) {
-    match code {
-        0 => ("☀", "Ясно"),
-        1 | 2 => ("⛅", "Мінливо"),
-        3 => ("☁", "Хмарно"),
-        45 | 48 => ("≈", "Туман"),
-        51 | 53 | 55 | 56 | 57 => ("☂", "Мряка"),
-        61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 => ("☂", "Дощ"),
-        71 | 73 | 75 | 77 | 85 | 86 => ("❄", "Сніг"),
-        95 | 96 | 99 => ("⚡", "Гроза"),
-        _ => ("☁", "Хмарно"),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct WeatherReport {
     pub emoji: String,
@@ -771,13 +758,17 @@ pub struct WeatherReport {
     pub forecast: Vec<(String, String, String)>,
 }
 
-pub fn fetch_weather_report(manual_city: &str) -> Option<WeatherReport> {
+pub fn fetch_weather_report(manual_city: &str, lang: Lang) -> Option<WeatherReport> {
     let city_trimmed = manual_city.trim();
+    let api_lang = match lang {
+        Lang::Uk => "uk",
+        Lang::EnGb => "en",
+    };
 
     // 1. Resolve coordinates via Open-Meteo Geocoding (if manual city) or GeoJS IP lookup
     let coords: Option<(f64, f64, String)> = if !city_trimmed.is_empty() {
         let q = url_encode_query(city_trimmed);
-        let path = format!("/v1/search?name={}&count=1&language=uk&format=json", q);
+        let path = format!("/v1/search?name={}&count=1&language={}&format=json", q, api_lang);
         winhttp_get_https("geocoding-api.open-meteo.com", &path).and_then(|raw| {
             let v: Value = serde_json::from_str(&raw).ok()?;
             let first = v.get("results")?.as_array()?.first()?;
@@ -822,22 +813,21 @@ pub fn fetch_weather_report(manual_city: &str) -> Option<WeatherReport> {
                         .get("weather_code")
                         .and_then(|c| c.as_i64())
                         .unwrap_or(3);
-                    let (em, cond) = wmo_code_to_uk(code);
+                    let (em, cond) = weather_wmo_label(lang, code);
 
                     let mut forecast = Vec::new();
                     if let Some(daily) = v.get("daily") {
                         let codes = daily.get("weather_code").and_then(|a| a.as_array());
                         let tmaxs = daily.get("temperature_2m_max").and_then(|a| a.as_array());
                         let tmins = daily.get("temperature_2m_min").and_then(|a| a.as_array());
-                        const DAY_LABELS: [&str; 3] = ["Сьогодні", "Завтра", "Післяз."];
                         if let (Some(cs), Some(mxs), Some(mns)) = (codes, tmaxs, tmins) {
                             for i in 0..3.min(cs.len()).min(mxs.len()).min(mns.len()) {
                                 let dc = cs[i].as_i64().unwrap_or(3);
                                 let hi = mxs[i].as_f64().unwrap_or(0.0).round() as i32;
                                 let lo = mns[i].as_f64().unwrap_or(0.0).round() as i32;
-                                let (dem, dcond) = wmo_code_to_uk(dc);
+                                let (dem, dcond) = weather_wmo_label(lang, dc);
                                 forecast.push((
-                                    DAY_LABELS[i].to_string(),
+                                    forecast_day_label(lang, i).to_string(),
                                     dem.to_string(),
                                     format!("{}° / {}° {}", hi, lo, dcond),
                                 ));
@@ -858,9 +848,9 @@ pub fn fetch_weather_report(manual_city: &str) -> Option<WeatherReport> {
 
     // 3. Fallback to wttr.in
     let wttr_path = if city_trimmed.is_empty() {
-        "/?format=%t|%C&lang=uk".to_string()
+        format!("/?format=%t|%C&lang={}", api_lang)
     } else {
-        format!("/{}?format=%t|%C&lang=uk", url_encode_query(city_trimmed))
+        format!("/{}?format=%t|%C&lang={}", url_encode_query(city_trimmed), api_lang)
     };
     let raw = winhttp_get_https("wttr.in", &wttr_path)?;
     let trimmed = raw.trim();

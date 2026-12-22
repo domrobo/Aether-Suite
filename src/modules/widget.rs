@@ -29,18 +29,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::ecosystem::{fetch_synced_lyrics, LyricsTrack};
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
     COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
     STRING_ALIGN_NEAR,
 };
+use crate::i18n::tr;
 use crate::smtc::{MediaSnapshot, SmtcBridge};
 use crate::suite_ipc::{
-    is_mutex_alive, is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
-    SuiteConfig, WidgetConfig, ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS, MSG_SUITE_CONFIG_RELOAD,
-    MSG_SUITE_QUIT_ALL, MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MUTEX_LAUNCHER,
+    broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
+    set_suite_autostart_enabled, SuiteConfig, WidgetConfig, ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS,
+    MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC,
+    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MUTEX_LAUNCHER,
 };
+use crate::theme::{load_active_theme, SuiteTheme};
 use crate::sys_controls::{get_master_volume, set_master_volume};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
@@ -63,6 +67,7 @@ const WM_APP_TRAY: u32 = WM_APP + 20;
 const WM_APP_SMTC_SNAP: u32 = WM_APP + 21;
 const WM_APP_WINEVENT: u32 = WM_APP + 22;
 const WM_APP_VOL_OSD: u32 = WM_APP + 23;
+const WM_APP_LYRICS: u32 = WM_APP + 24;
 
 enum SmtcCmd {
     Poll,
@@ -118,6 +123,7 @@ struct WidgetApp {
     cfg_path: std::path::PathBuf,
     cfg: WidgetConfig,
     suite_cfg: SuiteConfig,
+    theme: SuiteTheme,
 
     dpi: f32,
     mon_bounds: RectI,
@@ -148,8 +154,14 @@ struct WidgetApp {
     btn_play: RectI,
     btn_next: RectI,
     btn_hide: RectI,
+    btn_lyrics: RectI,
     source_badge_rect: RectI,
     progress_bar_rect: RectI,
+
+    lyrics_open: bool,
+    lyrics_loading: bool,
+    lyrics_track: Option<LyricsTrack>,
+    latest_lyrics: Arc<Mutex<Option<(String, Option<LyricsTrack>)>>>,
 
     seeking: bool,
     seek_preview_frac: Option<f64>,
@@ -176,6 +188,7 @@ static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static SUITE_RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static THEME_SYNC_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static IS_DRAGGING_ATOMIC: AtomicBool = AtomicBool::new(false);
 static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
 static LATEST_VOL_OSD: AtomicI32 = AtomicI32::new(-1);
@@ -297,10 +310,15 @@ impl WidgetApp {
         } else {
             self.s(346.0)
         };
-        self.card_h = if self.cfg.compact_mode {
+        let base_h = if self.cfg.compact_mode {
             self.s(64.0)
         } else {
             self.s(116.0)
+        };
+        self.card_h = if self.lyrics_open {
+            base_h + self.s(46.0)
+        } else {
+            base_h
         };
         self.width = self.card_w + self.shadow_pad * 2;
         self.height = self.card_h + self.shadow_pad * 2;
@@ -436,12 +454,168 @@ impl WidgetApp {
             self.marquee_offset = 0.0;
             self.marquee_wait = 45;
             self.update_cover_bitmap(thumb_bytes.as_deref());
+            self.lyrics_track = None;
+            if self.lyrics_open && self.snap.has_session {
+                self.spawn_lyrics_fetch();
+            }
         } else if self.cover_bmp.is_none() && thumb_bytes.is_some() {
             self.update_cover_bitmap(thumb_bytes.as_deref());
         }
 
         if !self.cfg.is_hidden && !self.is_auto_hidden_by_app {
             self.render_widget();
+        }
+    }
+
+    fn spawn_lyrics_fetch(&mut self) {
+        if !self.snap.has_session || self.snap.title.is_empty() {
+            self.lyrics_loading = false;
+            self.lyrics_track = None;
+            return;
+        }
+        self.lyrics_loading = true;
+        let track_key = self.snap.track_key.clone();
+        let artist = self.snap.artist.clone();
+        let title = self.snap.title.clone();
+        let slot = Arc::clone(&self.latest_lyrics);
+        let hwnd_val = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = fetch_synced_lyrics(&track_key, &artist, &title);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((track_key, res));
+            }
+            let target = HWND(hwnd_val as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(target, WM_APP_LYRICS, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn toggle_lyrics(&mut self) {
+        self.lyrics_open = !self.lyrics_open;
+        self.update_dimensions();
+        self.apply_initial_position();
+        if self.lyrics_open {
+            let need_fetch = match &self.lyrics_track {
+                Some(lt) => lt.track_key != self.snap.track_key,
+                None => true,
+            };
+            if need_fetch && self.snap.has_session {
+                self.spawn_lyrics_fetch();
+            }
+        }
+        self.update_desktop_visibility_now();
+    }
+
+    fn draw_lyrics_strip(&self, g: &Graphics, strip: RectI) {
+        let sep = Pen::new(Color::argb(46, 255, 255, 255), 1.0);
+        g.draw_line(
+            &sep,
+            (strip.x + self.s(14.0)) as f32,
+            strip.y as f32,
+            (strip.right() - self.s(14.0)) as f32,
+            strip.y as f32,
+        );
+        let lang = self.suite_cfg.lang();
+        let f_cur = Font::new("Segoe UI Semibold", 8.2);
+        let f_next = Font::new("Segoe UI", 7.2);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+        let wb = SolidBrush::new(Color::rgb(250, 252, 255));
+        let dim = SolidBrush::new(Color::argb(145, 200, 218, 240));
+
+        if !self.snap.has_session {
+            g.draw_string(
+                tr(
+                    lang,
+                    "Запусти трек для синхронізації тексту",
+                    "Play a track for live lyrics",
+                ),
+                &f_next,
+                &dim,
+                RectF::from_rect(strip),
+                &sf_c,
+            );
+            return;
+        }
+        if self.lyrics_loading {
+            g.draw_string(
+                tr(
+                    lang,
+                    "Пошук тексту (lrclib.net)...",
+                    "Searching lyrics (lrclib.net)...",
+                ),
+                &f_next,
+                &dim,
+                RectF::from_rect(strip),
+                &sf_c,
+            );
+            return;
+        }
+        let Some(ref lt) = self.lyrics_track else {
+            g.draw_string(
+                tr(
+                    lang,
+                    "Текст для цього треку не знайдено",
+                    "No lyrics found for this track",
+                ),
+                &f_next,
+                &dim,
+                RectF::from_rect(strip),
+                &sf_c,
+            );
+            return;
+        };
+        if lt.lines.is_empty() {
+            return;
+        }
+
+        let pos = self.snap.live_position_sec() + 0.25;
+        let idx = if lt.is_synced {
+            let mut cur_i = 0usize;
+            for (i, line) in lt.lines.iter().enumerate() {
+                if line.time_sec <= pos {
+                    cur_i = i;
+                } else {
+                    break;
+                }
+            }
+            cur_i
+        } else if self.snap.duration_sec > 1.0 {
+            let frac = (pos / self.snap.duration_sec).clamp(0.0, 0.999);
+            ((frac * lt.lines.len() as f64) as usize).min(lt.lines.len() - 1)
+        } else {
+            0
+        };
+
+        let cur_text = &lt.lines[idx].text;
+        let next_text = lt.lines.get(idx + 1).map(|l| l.text.as_str()).unwrap_or("");
+
+        let pad_x = self.s(12.0);
+        g.draw_string(
+            cur_text,
+            &f_cur,
+            &wb,
+            RectF::new(
+                (strip.x + pad_x) as f32,
+                (strip.y + self.s(5.0)) as f32,
+                (strip.width - pad_x * 2) as f32,
+                self.s(19.0) as f32,
+            ),
+            &sf_c,
+        );
+        if !next_text.is_empty() {
+            g.draw_string(
+                next_text,
+                &f_next,
+                &dim,
+                RectF::new(
+                    (strip.x + pad_x) as f32,
+                    (strip.y + self.s(24.0)) as f32,
+                    (strip.width - pad_x * 2) as f32,
+                    self.s(16.0) as f32,
+                ),
+                &sf_c,
+            );
         }
     }
 
@@ -578,12 +752,27 @@ impl WidgetApp {
                 let sheen_top_a = ((base_a as f64 * 0.58) as i32 + 24).clamp(42, 120);
                 let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
 
-                // 1. Neutral-cool adaptive glass scrim
+                // 1. Theme-synchronized adaptive glass scrim
+                let th = &self.theme;
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    Color::argb(tint_a as u8, 18, 24, 34),
-                    Color::argb((tint_a + 22).min(210) as u8, 10, 15, 22),
+                    Color::argb(
+                        if th.is_liquid_glass { tint_a as u8 } else { (tint_a + 75).min(238) as u8 },
+                        th.bg_top.r(),
+                        th.bg_top.g(),
+                        th.bg_top.b(),
+                    ),
+                    Color::argb(
+                        if th.is_liquid_glass {
+                            (tint_a + 24).min(220) as u8
+                        } else {
+                            (tint_a + 92).min(246) as u8
+                        },
+                        th.bg_bot.r(),
+                        th.bg_bot.g(),
+                        th.bg_bot.b(),
+                    ),
                 );
                 g.fill_rect_i(&scrim, card);
 
@@ -640,10 +829,21 @@ impl WidgetApp {
                     g.fill_path(&gloss_brush, &gloss_path);
                 }
 
-                if self.cfg.compact_mode {
-                    self.draw_compact_content(&g, card);
+                let base_h = if self.cfg.compact_mode {
+                    self.s(64.0)
                 } else {
-                    self.draw_full_content(&g, card);
+                    self.s(116.0)
+                };
+                let main_card = RectI::new(card.x, card.y, card.width, base_h);
+                if self.cfg.compact_mode {
+                    self.draw_compact_content(&g, main_card);
+                } else {
+                    self.draw_full_content(&g, main_card);
+                }
+                if self.lyrics_open {
+                    let strip =
+                        RectI::new(card.x, card.y + base_h, card.width, card.height - base_h);
+                    self.draw_lyrics_strip(&g, strip);
                 }
 
                 // Floating glass volume OSD pill when scrolling mouse wheel over widget
@@ -657,8 +857,8 @@ impl WidgetApp {
                         osd_h,
                     );
                     if let Some(op) = GraphicsPath::round_rect(osd_r, osd_h / 2) {
-                        let ob = SolidBrush::new(Color::argb(228, 16, 18, 30));
-                        let open = Pen::new(Color::argb(165, 245, 195, 110), 1.1);
+                        let ob = SolidBrush::new(SuiteTheme::with_alpha(self.theme.bg_top, 232));
+                        let open = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 185), 1.1);
                         g.fill_path(&ob, &op);
                         g.draw_path(&open, &op);
                     }
@@ -688,31 +888,32 @@ impl WidgetApp {
                 g.reset_clip();
 
                 // 5. Inner caustic dispersion rim (1px inset)
+                let th = &self.theme;
                 let inner_card = RectI::new(card.x + 1, card.y + 1, card.width - 2, card.height - 2);
                 if let Some(inner_path) = GraphicsPath::round_rect(inner_card, (rad - 1).max(4)) {
                     let inner_rim = LinearGradientBrush::new_i(
                         PointI::new(inner_card.x, inner_card.bottom()),
                         PointI::new(inner_card.right(), inner_card.y),
-                        Color::argb(54, 195, 235, 255),
-                        Color::argb(95, 255, 255, 255),
+                        SuiteTheme::with_alpha(th.rim_mid, 72),
+                        SuiteTheme::with_alpha(th.rim_top, 110),
                     );
                     let inner_pen = Pen::from_brush(&inner_rim, self.s(1.0) as f32);
                     g.draw_path(&inner_pen, &inner_path);
                 }
 
-                // 6. Signature Liquid Glass outer specular refraction border
+                // 6. Signature Liquid Glass outer specular refraction border (theme-synced)
                 let outer_rim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
-                    Color::argb(220, 255, 255, 255),
-                    Color::argb(165, 235, 248, 255),
+                    th.rim_top,
+                    th.rim_bot,
                 );
                 outer_rim.set_blend(
                     &[
-                        Color::argb(225, 255, 255, 255),
-                        Color::argb(52, 220, 238, 255),
-                        Color::argb(46, 200, 228, 255),
-                        Color::argb(185, 255, 255, 255),
+                        th.rim_top,
+                        th.rim_mid,
+                        th.rim_mid,
+                        th.rim_bot,
                     ],
                     &[0.0, 0.35, 0.65, 1.0],
                 );
@@ -729,6 +930,36 @@ impl WidgetApp {
         let art_sz = self.s(76.0);
         let art_r = RectI::new(card.x + self.s(16.0), card.y + self.s(16.0), art_sz, art_sz);
         self.draw_album_art(g, art_r, self.s(12.0));
+
+        // Lyrics toggle button ('♪') next to Hide button
+        self.btn_lyrics = RectI::new(
+            card.right() - self.s(54.0),
+            card.y + self.s(10.0),
+            self.s(20.0),
+            self.s(20.0),
+        );
+        if self.lyrics_open || self.hover_btn == 7 {
+            let hb = SolidBrush::new(if self.lyrics_open {
+                Color::argb(72, 255, 255, 255)
+            } else {
+                Color::argb(36, 255, 255, 255)
+            });
+            g.fill_ellipse_i(&hb, self.btn_lyrics);
+        }
+        let f_lyr = Font::new("Segoe UI Symbol", 9.0);
+        let lyr_b = SolidBrush::new(if self.lyrics_open || self.hover_btn == 7 {
+            Color::WHITE
+        } else {
+            Color::argb(135, 210, 222, 245)
+        });
+        let sf_lyr = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        g.draw_string(
+            "♪",
+            &f_lyr,
+            &lyr_b,
+            RectF::from_rect(self.btn_lyrics),
+            &sf_lyr,
+        );
 
         // Hide button ('—')
         self.btn_hide = RectI::new(
@@ -776,9 +1007,9 @@ impl WidgetApp {
             };
             let bh = ((self.s(10.0) as f32 * h_frac).round() as i32).max(self.s(3.0));
             let eb = SolidBrush::new(if self.snap.is_playing {
-                Color::argb(240, 255, 255, 255)
+                self.theme.accent2
             } else {
-                Color::argb(145, 225, 238, 255)
+                SuiteTheme::with_alpha(self.theme.accent1, 155)
             });
             g.fill_rect_f(
                 &eb,
@@ -943,11 +1174,39 @@ impl WidgetApp {
             btn_sz,
             btn_sz,
         );
+        self.btn_lyrics = RectI::new(
+            self.btn_prev.left() - self.s(4.0) - self.s(20.0),
+            card.y + (card.height - self.s(20.0)) / 2,
+            self.s(20.0),
+            self.s(20.0),
+        );
+        if self.lyrics_open || self.hover_btn == 7 {
+            let hb = SolidBrush::new(if self.lyrics_open {
+                Color::argb(72, 255, 255, 255)
+            } else {
+                Color::argb(36, 255, 255, 255)
+            });
+            g.fill_ellipse_i(&hb, self.btn_lyrics);
+        }
+        let f_lyr = Font::new("Segoe UI Symbol", 8.8);
+        let lyr_b = SolidBrush::new(if self.lyrics_open || self.hover_btn == 7 {
+            Color::WHITE
+        } else {
+            Color::argb(135, 210, 222, 245)
+        });
+        let sf_lyr = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        g.draw_string(
+            "♪",
+            &f_lyr,
+            &lyr_b,
+            RectF::from_rect(self.btn_lyrics),
+            &sf_lyr,
+        );
 
         self.draw_control_buttons(g);
 
         let text_x = art_r.right() + self.s(10.0);
-        let text_w = self.btn_prev.left() - text_x - self.s(8.0);
+        let text_w = self.btn_lyrics.left() - text_x - self.s(6.0);
         let f_title = Font::new("Segoe UI Semibold", 9.0);
         let f_artist = Font::new("Segoe UI", 7.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
@@ -1247,8 +1506,8 @@ impl WidgetApp {
                 let fb = LinearGradientBrush::new_i(
                     PointI::new(bar.x, bar.y),
                     PointI::new(bar.right(), bar.y),
-                    Color::argb(195, 215, 240, 255),
-                    Color::argb(245, 255, 255, 255),
+                    self.theme.accent1,
+                    self.theme.accent2,
                 );
                 g.fill_path(&fb, &fp);
             }
@@ -1287,6 +1546,9 @@ impl WidgetApp {
         }
         if !self.btn_hide.is_empty() && self.btn_hide.contains_pt(pt) {
             return 4;
+        }
+        if !self.btn_lyrics.is_empty() && self.btn_lyrics.contains_pt(pt) {
+            return 7;
         }
         if !self.source_badge_rect.is_empty() && self.source_badge_rect.contains_pt(pt) {
             return 5;
@@ -1508,28 +1770,29 @@ impl WidgetApp {
             }
         }
 
+        let th_menu = self.theme.clone();
         if let Some(cp) = GraphicsPath::round_rect(card, rad) {
             let base_scrim = LinearGradientBrush::new_i(
                 PointI::new(card.x, card.y),
                 PointI::new(card.right(), card.bottom()),
-                Color::argb(175, 22, 28, 38),
-                Color::argb(192, 14, 18, 26),
+                SuiteTheme::with_alpha(th_menu.bg_top, 232),
+                SuiteTheme::with_alpha(th_menu.bg_bot, 242),
             );
             g.fill_path(&base_scrim, &cp);
 
             let glass_frost = LinearGradientBrush::new_i(
                 PointI::new(card.x, card.y),
                 PointI::new(card.x, card.bottom()),
-                Color::argb(52, 255, 255, 255),
-                Color::argb(12, 220, 238, 255),
+                SuiteTheme::with_alpha(th_menu.sub_top, 46),
+                Color::argb(0, th_menu.sub_bot.r(), th_menu.sub_bot.g(), th_menu.sub_bot.b()),
             );
             g.fill_path(&glass_frost, &cp);
 
             let rim_grad = LinearGradientBrush::new_i(
                 PointI::new(card.x, card.y),
                 PointI::new(card.right(), card.bottom()),
-                Color::argb(185, 255, 255, 255),
-                Color::argb(75, 210, 235, 255),
+                SuiteTheme::with_alpha(th_menu.rim_top, 185),
+                SuiteTheme::with_alpha(th_menu.rim_bot, 115),
             );
             let pen = Pen::from_brush(&rim_grad, (1.15 * dpi).max(1.0));
             g.draw_path(&pen, &cp);
@@ -1609,8 +1872,8 @@ impl WidgetApp {
                         let fb = LinearGradientBrush::new_i(
                             PointI::new(m.slider_track_rect.x, ty),
                             PointI::new(m.slider_track_rect.right(), ty),
-                            Color::argb(190, 220, 240, 255),
-                            Color::argb(245, 255, 255, 255),
+                            th_menu.accent1,
+                            th_menu.accent2,
                         );
                         g.fill_path(&fb, &fp);
                     }
@@ -1696,9 +1959,9 @@ impl WidgetApp {
                         );
                         if let Some(sp) = GraphicsPath::round_rect(sr, sw_h / 2) {
                             let sb = SolidBrush::new(if on {
-                                Color::argb(235, 245, 169, 66)
+                                th_menu.accent1
                             } else {
-                                Color::argb(46, 210, 195, 255)
+                                SuiteTheme::with_alpha(th_menu.sub_rim, 56)
                             });
                             g.fill_path(&sb, &sp);
                         }
@@ -1882,6 +2145,21 @@ unsafe extern "system" fn widget_wnd_proc(
             let _ = SetTimer(hwnd, TIMER_VIS_DEBOUNCE, 65, None);
             return LRESULT(0);
         }
+        WM_APP_LYRICS => {
+            with_app(|app| {
+                let res = app.latest_lyrics.lock().ok().and_then(|mut g| g.take());
+                if let Some((tk, opt_track)) = res {
+                    if tk == app.snap.track_key {
+                        app.lyrics_loading = false;
+                        app.lyrics_track = opt_track;
+                        if !app.cfg.is_hidden && !app.is_auto_hidden_by_app {
+                            app.render_widget();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_SMTC_SNAP => {
             with_app(|app| {
                 let next = app.latest_snap.lock().ok().and_then(|mut g| g.take());
@@ -2016,21 +2294,28 @@ unsafe extern "system" fn widget_wnd_proc(
                 let h = app.hit_button(pt);
                 match h {
                     1 => {
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 1);
                         let _ = app.smtc_tx.send(SmtcCmd::Prev);
                         return;
                     }
                     2 => {
                         app.snap.is_playing = !app.snap.is_playing;
                         app.render_widget();
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 2);
                         let _ = app.smtc_tx.send(SmtcCmd::TogglePlay);
                         return;
                     }
                     3 => {
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 3);
                         let _ = app.smtc_tx.send(SmtcCmd::Next);
                         return;
                     }
                     4 => {
                         app.toggle_visibility();
+                        return;
+                    }
+                    7 => {
+                        app.toggle_lyrics();
                         return;
                     }
                     5 => {
@@ -2115,7 +2400,20 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             let srm = SUITE_RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
             if srm != 0 && msg == srm {
-                with_app(|app| app.apply_suite_settings());
+                with_app(|app| {
+                    app.theme = load_active_theme();
+                    app.apply_suite_settings();
+                });
+                return LRESULT(0);
+            }
+            let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
+            if thm != 0 && msg == thm {
+                with_app(|app| {
+                    app.theme = load_active_theme();
+                    if !app.cfg.is_hidden && !app.is_auto_hidden_by_app {
+                        app.render_widget();
+                    }
+                });
                 return LRESULT(0);
             }
             let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);
@@ -2291,6 +2589,7 @@ pub fn run() {
         return;
     };
     RELOAD_MSG_ATOMIC.store(register_window_message(MSG_WIDGET_RELOAD), Ordering::Relaxed);
+    THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
     SUITE_RELOAD_MSG_ATOMIC.store(
         register_window_message(MSG_SUITE_CONFIG_RELOAD),
         Ordering::Relaxed,
@@ -2434,6 +2733,7 @@ pub fn run() {
             cfg_path: base_dir.join("widget_config.json"),
             cfg: WidgetConfig::default(),
             suite_cfg,
+            theme: load_active_theme(),
             dpi,
             mon_bounds: mon.bounds,
             work_area: mon.work_area,
@@ -2460,8 +2760,13 @@ pub fn run() {
             btn_play: RectI::empty(),
             btn_next: RectI::empty(),
             btn_hide: RectI::empty(),
+            btn_lyrics: RectI::empty(),
             source_badge_rect: RectI::empty(),
             progress_bar_rect: RectI::empty(),
+            lyrics_open: false,
+            lyrics_loading: false,
+            lyrics_track: None,
+            latest_lyrics: Arc::new(Mutex::new(None)),
             seeking: false,
             seek_preview_frac: None,
             vol_osd_pct: None,

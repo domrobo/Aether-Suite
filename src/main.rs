@@ -20,6 +20,8 @@ fn main() {
                         "desktop2" => aether_widgets::modules::desktop2::run(),
                         "widget" => aether_widgets::modules::widget::run(),
                         "dashboard" => aether_widgets::modules::dashboard::run(),
+                        "island" => aether_widgets::modules::island::run(),
+                        "pocket" => aether_widgets::modules::pocket::run(),
                         _ => {}
                     }
                     return;

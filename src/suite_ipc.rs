@@ -30,11 +30,14 @@ pub const MUTEX_LAUNCHER: &str = "Local\\AetherSuiteLauncherMutex";
 pub const MUTEX_DESKTOP2: &str = "Local\\AetherDesktop2PortalMutex";
 pub const MUTEX_WIDGET: &str = "Local\\AetherMediaWidgetMutex";
 pub const MUTEX_DASHBOARD: &str = "Local\\AetherDashboardMutex";
+pub const MUTEX_ISLAND: &str = "Local\\AetherIslandMutex";
+pub const MUTEX_POCKET: &str = "Local\\AetherPocketMutex";
 
 // IPC Window Message Names
 pub const MSG_LAUNCHER_SHOW: &str = "WM_AETHER_SUITE_LAUNCHER_SHOW";
 pub const MSG_SUITE_QUIT_ALL: &str = "WM_AETHER_SUITE_QUIT_ALL";
 pub const MSG_SUITE_CONFIG_RELOAD: &str = "WM_AETHER_SUITE_CONFIG_RELOAD";
+pub const MSG_THEME_SYNC: &str = "WM_AETHER_THEME_SYNC";
 
 pub const MSG_DESKTOP2_TOGGLE: &str = "WM_AETHER_DESKTOP2_TOGGLE";
 pub const MSG_DESKTOP2_RELOAD: &str = "WM_AETHER_DESKTOP2_RELOAD";
@@ -47,6 +50,15 @@ pub const MSG_WIDGET_ACTION: &str = "WM_AETHER_WIDGET_ACTION";
 pub const MSG_DASHBOARD_TOGGLE: &str = "WM_AETHER_DASHBOARD_TOGGLE";
 pub const MSG_DASHBOARD_RELOAD: &str = "WM_AETHER_DASHBOARD_RELOAD";
 pub const MSG_DASHBOARD_ACTION: &str = "WM_AETHER_DASHBOARD_ACTION";
+
+pub const MSG_ISLAND_TOGGLE: &str = "WM_AETHER_ISLAND_TOGGLE";
+pub const MSG_ISLAND_RELOAD: &str = "WM_AETHER_ISLAND_RELOAD";
+pub const MSG_ISLAND_ACTION: &str = "WM_AETHER_ISLAND_ACTION";
+pub const MSG_ISLAND_MANUAL_TRACK: &str = "WM_AETHER_ISLAND_MANUAL_TRACK";
+
+pub const MSG_POCKET_TOGGLE: &str = "WM_AETHER_POCKET_TOGGLE";
+pub const MSG_POCKET_RELOAD: &str = "WM_AETHER_POCKET_RELOAD";
+pub const MSG_POCKET_ACTION: &str = "WM_AETHER_POCKET_ACTION";
 
 // Action WPARAM codes
 pub const ACT_D2_RESTORE_BASELINE: usize = 1;
@@ -76,19 +88,29 @@ pub struct SuiteConfig {
     pub enable_desktop2: bool,
     pub enable_widget: bool,
     pub enable_dashboard: bool,
+    pub enable_island: bool,
+    pub enable_pocket: bool,
     pub launcher_hotkey_alt_a: bool,
+    /// UI language: `"uk"` (Ukrainian) or `"en-GB"` (British English)
+    pub language: String,
     /// `-1` = monitor with active cursor, `0..N` = specific display index (0 = primary)
     pub target_monitor: i32,
     /// Run modules as STA threads inside one AetherSuite.exe process instead of child processes
     pub single_process_mode: bool,
-    /// Enable Windows DWM Acrylic / BlurBehind backdrop blur
+    /// Enable frosted-glass backdrop blur
     pub acrylic_blur_enabled: bool,
-    /// Acrylic tint opacity (0..220)
+    /// Frosted blur intensity (0..220)
     pub acrylic_blur_opacity: u8,
+    /// Ecosystem palette synchronisation when Wallpaper Engine changes wallpaper
+    pub sync_windows_accent: bool,
+    pub sync_terminal_palette: bool,
+    pub sync_vscode_palette: bool,
     pub hotkey_launcher: HotkeyBinding,
     pub hotkey_desktop2: HotkeyBinding,
     pub hotkey_widget: HotkeyBinding,
     pub hotkey_dashboard: HotkeyBinding,
+    pub hotkey_pocket: HotkeyBinding,
+    pub hotkey_island: HotkeyBinding,
 }
 
 impl Default for SuiteConfig {
@@ -97,20 +119,32 @@ impl Default for SuiteConfig {
             enable_desktop2: true,
             enable_widget: true,
             enable_dashboard: true,
+            enable_island: true,
+            enable_pocket: true,
             launcher_hotkey_alt_a: true,
+            language: "uk".to_string(),
             target_monitor: 0,
             single_process_mode: false,
             acrylic_blur_enabled: false,
             acrylic_blur_opacity: 85,
+            sync_windows_accent: false,
+            sync_terminal_palette: false,
+            sync_vscode_palette: false,
             hotkey_launcher: HotkeyBinding::new(0x0001, 0x41), // Alt + A
             hotkey_desktop2: HotkeyBinding::new(0x0001, 0xC0), // Alt + ~
             hotkey_widget: HotkeyBinding::new(0x0001, 0x4D),   // Alt + M
             hotkey_dashboard: HotkeyBinding::new(0x0001, 0x53), // Alt + S
+            hotkey_pocket: HotkeyBinding::new(0x0001, 0x50),   // Alt + P
+            hotkey_island: HotkeyBinding::new(0x0001, 0x49),   // Alt + I
         }
     }
 }
 
 impl SuiteConfig {
+    pub fn lang(&self) -> crate::i18n::Lang {
+        crate::i18n::Lang::from_code(&self.language)
+    }
+
     pub fn path() -> PathBuf {
         exe_dir().join("suite_config.json")
     }
@@ -226,12 +260,52 @@ impl WidgetConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DashBlockCfg {
+    pub id: String,
+    pub enabled: bool,
+}
+
+pub fn default_dashboard_blocks() -> Vec<DashBlockCfg> {
+    [
+        "calendar",
+        "media",
+        "telemetry",
+        "sliders",
+        "toggles",
+        "actions",
+        "themes",
+    ]
+    .iter()
+    .map(|id| DashBlockCfg {
+        id: (*id).to_string(),
+        enabled: true,
+    })
+    .collect()
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DashboardConfig {
     pub theme_index: usize,
     /// Optional manual city name for Open-Meteo weather (empty = automatic geolocation)
     pub weather_city: String,
+    /// Show weather pill in Control Center header
+    pub show_weather_pill: bool,
+    /// Ordered list of toggleable Control Center sections
+    pub blocks: Vec<DashBlockCfg>,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            theme_index: 0,
+            weather_city: String::new(),
+            show_weather_pill: true,
+            blocks: default_dashboard_blocks(),
+        }
+    }
 }
 
 impl DashboardConfig {
@@ -239,10 +313,31 @@ impl DashboardConfig {
         exe_dir().join("dashboard_config.json")
     }
 
+    pub fn normalize_blocks(&mut self) {
+        let defaults = default_dashboard_blocks();
+        // Keep known unique blocks in user's order, then append any missing defaults
+        let mut seen = Vec::new();
+        self.blocks.retain(|b| {
+            let known = defaults.iter().any(|d| d.id == b.id);
+            if known && !seen.contains(&b.id) {
+                seen.push(b.id.clone());
+                true
+            } else {
+                false
+            }
+        });
+        for d in defaults {
+            if !seen.contains(&d.id) {
+                self.blocks.push(d);
+            }
+        }
+    }
+
     pub fn load() -> Self {
         if let Ok(raw) = std::fs::read_to_string(Self::path()) {
             if let Ok(mut c) = serde_json::from_str::<Self>(&raw) {
                 c.theme_index = c.theme_index.min(5);
+                c.normalize_blocks();
                 return c;
             }
         }
@@ -308,9 +403,12 @@ pub fn broadcast_msg(msg_name: &str, wparam: usize) {
 
 pub fn broadcast_suite_reload_all() {
     broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+    broadcast_msg(MSG_THEME_SYNC, 0);
     broadcast_msg(MSG_DESKTOP2_RELOAD, 0);
     broadcast_msg(MSG_WIDGET_RELOAD, 0);
     broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+    broadcast_msg(MSG_ISLAND_RELOAD, 0);
+    broadcast_msg(MSG_POCKET_RELOAD, 0);
 }
 
 pub fn open_launcher_window() {
@@ -340,6 +438,8 @@ pub enum SuiteModule {
     Desktop2,
     Widget,
     Dashboard,
+    Island,
+    Pocket,
 }
 
 impl SuiteModule {
@@ -348,6 +448,8 @@ impl SuiteModule {
             Self::Desktop2 => "desktop2",
             Self::Widget => "widget",
             Self::Dashboard => "dashboard",
+            Self::Island => "island",
+            Self::Pocket => "pocket",
         }
     }
 
@@ -356,6 +458,8 @@ impl SuiteModule {
             Self::Desktop2 => MUTEX_DESKTOP2,
             Self::Widget => MUTEX_WIDGET,
             Self::Dashboard => MUTEX_DASHBOARD,
+            Self::Island => MUTEX_ISLAND,
+            Self::Pocket => MUTEX_POCKET,
         }
     }
 
@@ -364,6 +468,8 @@ impl SuiteModule {
             Self::Desktop2 => MSG_DESKTOP2_ACTION,
             Self::Widget => MSG_WIDGET_ACTION,
             Self::Dashboard => MSG_DASHBOARD_ACTION,
+            Self::Island => MSG_ISLAND_ACTION,
+            Self::Pocket => MSG_POCKET_ACTION,
         }
     }
 
@@ -372,6 +478,8 @@ impl SuiteModule {
             Self::Desktop2 => MSG_DESKTOP2_TOGGLE,
             Self::Widget => MSG_WIDGET_TOGGLE,
             Self::Dashboard => MSG_DASHBOARD_TOGGLE,
+            Self::Island => MSG_ISLAND_TOGGLE,
+            Self::Pocket => MSG_POCKET_TOGGLE,
         }
     }
 
@@ -390,6 +498,8 @@ impl SuiteModule {
                 Self::Desktop2 => crate::modules::desktop2::run(),
                 Self::Widget => crate::modules::widget::run(),
                 Self::Dashboard => crate::modules::dashboard::run(),
+                Self::Island => crate::modules::island::run(),
+                Self::Pocket => crate::modules::pocket::run(),
             });
         } else if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(&exe)
@@ -434,6 +544,8 @@ pub fn sync_modules_with_config(cfg: &SuiteConfig) {
         (SuiteModule::Desktop2, cfg.enable_desktop2),
         (SuiteModule::Widget, cfg.enable_widget),
         (SuiteModule::Dashboard, cfg.enable_dashboard),
+        (SuiteModule::Island, cfg.enable_island),
+        (SuiteModule::Pocket, cfg.enable_pocket),
     ] {
         if en {
             m.start();
@@ -447,6 +559,8 @@ pub fn stop_all_modules() {
     SuiteModule::Desktop2.stop();
     SuiteModule::Widget.stop();
     SuiteModule::Dashboard.stop();
+    SuiteModule::Island.stop();
+    SuiteModule::Pocket.stop();
 }
 
 // --- Unified Suite Autostart (`AetherSuite.exe --minimized`) ---

@@ -13,9 +13,19 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
 use crate::win_utils::{
     send_media_key, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
+
+fn current_utc_filetime_100ns() -> i64 {
+    unsafe {
+        let ft: FILETIME = GetSystemTimeAsFileTime();
+        (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+    }
+}
 
 #[derive(Clone)]
 pub struct MediaSnapshot {
@@ -242,10 +252,21 @@ impl SmtcBridge {
             let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
             let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
             let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
+            let last_upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
             self.last_timeline_start = start;
             snap.timeline_start_ticks = start;
             snap.duration_sec = ((end - start).max(0) as f64) / 10_000_000.0;
-            snap.position_sec = ((pos - start).max(0) as f64) / 10_000_000.0;
+
+            let mut live_ticks = (pos - start).max(0);
+            if snap.is_playing && last_upd > 0 {
+                let now_ft = current_utc_filetime_100ns();
+                let elapsed_ticks = (now_ft - last_upd).max(0);
+                // Extrapolate live playback position since SMTC's last timeline update
+                if elapsed_ticks < 6 * 3600 * 10_000_000 {
+                    live_ticks = live_ticks.saturating_add(elapsed_ticks);
+                }
+            }
+            snap.position_sec = (live_ticks as f64) / 10_000_000.0;
             if snap.duration_sec > 0.0 && snap.position_sec > snap.duration_sec {
                 snap.position_sec = snap.duration_sec;
             }

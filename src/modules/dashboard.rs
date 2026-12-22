@@ -33,17 +33,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::ecosystem::{
+    apply_ecosystem_palette_sync, connect_wifi_network, disconnect_wifi, list_bluetooth_devices,
+    list_wifi_networks, toggle_bt_device_audio, BtDevice, WifiNetwork,
+};
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
     COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, SMOOTHING_HIGH_QUALITY, STRING_ALIGN_CENTER,
     STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
 };
+use crate::i18n::{day_full, month_full, month_short, tr, week_headers_mon0, Lang};
 use crate::smtc::{wait_winrt_op, MediaSnapshot, SmtcBridge};
 use crate::suite_ipc::{
-    is_mutex_alive, is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
-    DashboardConfig, SuiteConfig, ACT_MODULE_QUIT, MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD,
-    MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MUTEX_LAUNCHER,
+    broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
+    set_suite_autostart_enabled, DashboardConfig, SuiteConfig, ACT_MODULE_QUIT,
+    MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD, MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD,
+    MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MUTEX_LAUNCHER,
+};
+use crate::theme::{
+    broadcast_theme_sync, build_adaptive_theme_from_bitmap, load_all_themes_with_adaptive,
+    save_adaptive_theme, SuiteTheme,
 };
 use crate::sys_controls::{
     cycle_audio_output_device, fetch_weather_report, get_default_audio_device_name,
@@ -57,7 +67,7 @@ use crate::win_utils::{
     cursor_pos, exe_dir, get_window_dpi_scale, is_fullscreen_game_or_video_active,
     month_calendar_grid, my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string,
     register_window_message, resolve_target_monitor, scale, set_dpi_aware, shell_open_uri,
-    spawn_dir_watcher, to_wide, uk_month_full_name, unix_millis_stamp, FrostedBackdrop, LocalClock,
+    spawn_dir_watcher, to_wide, unix_millis_stamp, FrostedBackdrop, LocalClock,
 };
 
 const HOTKEY_ID: i32 = 9077;
@@ -79,28 +89,7 @@ const WM_APP_ADAPTIVE_THEME: u32 = WM_APP + 33;
 const WM_APP_WE_FS_EVENT: u32 = WM_APP + 34;
 const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 35;
 
-#[allow(dead_code)]
-#[derive(Clone)]
-struct DashTheme {
-    name: &'static str,
-    swatch_color: Color,
-    is_liquid_glass: bool,
-    bg_top: Color,
-    bg_bot: Color,
-    sub_top: Color,
-    sub_bot: Color,
-    rim_top: Color,
-    rim_mid: Color,
-    rim_bot: Color,
-    sub_rim: Color,
-    accent1: Color,
-    accent2: Color,
-    cpu_col: Color,
-    ram_col: Color,
-    bat_col: Color,
-    text_main: Color,
-    text_sub: Color,
-}
+type DashTheme = SuiteTheme;
 
 struct LiveSample {
     cpu_pct: i32,
@@ -113,6 +102,8 @@ struct LiveSample {
     radios: RadioSnapshot,
     audio_device: String,
     media: MediaSnapshot,
+    wifi_list: Option<Vec<WifiNetwork>>,
+    bt_list: Option<Vec<BtDevice>>,
 }
 
 enum WorkerCmd {
@@ -126,6 +117,10 @@ enum WorkerCmd {
     ToggleWifi,
     ToggleBt,
     CycleAudio,
+    ScanWifi,
+    ConnectWifi { ssid: String, disconnect: bool },
+    ScanBt,
+    ToggleBtDev { address: u64, connect: bool },
 }
 
 #[allow(dead_code)]
@@ -206,7 +201,14 @@ struct DashApp {
     r_vol_icon: RectI,
     r_vol_track: RectI,
     r_bright_track: RectI,
-    r_sys_toggles: [RectI; 3], // 0=Wi-Fi, 1=Bluetooth, 2=Audio output
+    r_sys_toggles: [RectI; 3], // 0=Wi-Fi toggle, 1=BT toggle, 2=Audio output
+    r_sys_expand: [RectI; 2],  // 0=Wi-Fi drawer chevron, 1=BT drawer chevron
+    wifi_drawer_open: bool,
+    bt_drawer_open: bool,
+    wifi_networks: Vec<WifiNetwork>,
+    bt_devices: Vec<BtDevice>,
+    r_drawer_items: Vec<RectI>,
+    r_drawer_settings: RectI,
     r_actions: [RectI; 4],
     r_themes: [RectI; 6],
     hover_id: i32,
@@ -229,6 +231,7 @@ static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static SUITE_RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static THEME_SYNC_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
 static LL_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
 static DASH_OPEN_ATOMIC: AtomicBool = AtomicBool::new(false);
@@ -250,131 +253,6 @@ fn with_app<R>(f: impl FnOnce(&mut DashApp) -> R) -> Option<R> {
             None
         }
     })
-}
-
-fn build_themes() -> [DashTheme; 6] {
-    [
-        DashTheme {
-            name: "Авто (шпалери)",
-            swatch_color: Color::rgb(128, 224, 186),
-            is_liquid_glass: true,
-            bg_top: Color::argb(196, 15, 26, 24),
-            bg_bot: Color::argb(218, 10, 18, 16),
-            sub_top: Color::argb(38, 200, 245, 225),
-            sub_bot: Color::argb(15, 128, 224, 186),
-            rim_top: Color::argb(215, 220, 250, 238),
-            rim_mid: Color::argb(56, 128, 224, 186),
-            rim_bot: Color::argb(165, 200, 245, 225),
-            sub_rim: Color::argb(88, 210, 248, 232),
-            accent1: Color::argb(225, 128, 224, 186),
-            accent2: Color::argb(248, 220, 250, 238),
-            cpu_col: Color::rgb(128, 224, 186),
-            ram_col: Color::rgb(148, 212, 255),
-            bat_col: Color::rgb(142, 242, 188),
-            text_main: Color::WHITE,
-            text_sub: Color::argb(205, 210, 240, 228),
-        },
-        DashTheme {
-            name: "Liquid Glass",
-            swatch_color: Color::rgb(224, 240, 255),
-            is_liquid_glass: true,
-            bg_top: Color::argb(172, 16, 22, 34),
-            bg_bot: Color::argb(196, 10, 14, 24),
-            sub_top: Color::argb(36, 255, 255, 255),
-            sub_bot: Color::argb(14, 210, 232, 255),
-            rim_top: Color::argb(225, 255, 255, 255),
-            rim_mid: Color::argb(54, 215, 236, 255),
-            rim_bot: Color::argb(185, 255, 255, 255),
-            sub_rim: Color::argb(95, 255, 255, 255),
-            accent1: Color::argb(205, 195, 232, 255),
-            accent2: Color::argb(248, 255, 255, 255),
-            cpu_col: Color::rgb(130, 215, 255),
-            ram_col: Color::rgb(198, 160, 255),
-            bat_col: Color::rgb(142, 242, 188),
-            text_main: Color::WHITE,
-            text_sub: Color::argb(205, 224, 238, 255),
-        },
-        DashTheme {
-            name: "Aether Eclipse",
-            swatch_color: Color::rgb(245, 169, 66),
-            is_liquid_glass: false,
-            bg_top: Color::argb(236, 19, 14, 32),
-            bg_bot: Color::argb(244, 11, 8, 20),
-            sub_top: Color::argb(34, 180, 142, 242),
-            sub_bot: Color::argb(14, 245, 169, 66),
-            rim_top: Color::argb(175, 245, 169, 66),
-            rim_mid: Color::argb(55, 180, 142, 242),
-            rim_bot: Color::argb(125, 180, 142, 242),
-            sub_rim: Color::argb(65, 210, 185, 255),
-            accent1: Color::argb(230, 180, 142, 242),
-            accent2: Color::argb(248, 245, 169, 66),
-            cpu_col: Color::rgb(245, 169, 66),
-            ram_col: Color::rgb(180, 142, 242),
-            bat_col: Color::rgb(166, 227, 161),
-            text_main: Color::rgb(250, 246, 255),
-            text_sub: Color::rgb(196, 184, 224),
-        },
-        DashTheme {
-            name: "Misty Forest",
-            swatch_color: Color::rgb(110, 205, 152),
-            is_liquid_glass: true,
-            bg_top: Color::argb(210, 15, 28, 24),
-            bg_bot: Color::argb(228, 10, 19, 16),
-            sub_top: Color::argb(36, 186, 240, 212),
-            sub_bot: Color::argb(14, 110, 185, 150),
-            rim_top: Color::argb(190, 209, 250, 229),
-            rim_mid: Color::argb(52, 134, 239, 172),
-            rim_bot: Color::argb(140, 167, 243, 208),
-            sub_rim: Color::argb(72, 187, 247, 208),
-            accent1: Color::argb(215, 110, 215, 165),
-            accent2: Color::argb(245, 209, 250, 229),
-            cpu_col: Color::rgb(134, 239, 172),
-            ram_col: Color::rgb(125, 211, 252),
-            bat_col: Color::rgb(253, 224, 71),
-            text_main: Color::rgb(242, 252, 246),
-            text_sub: Color::rgb(182, 218, 200),
-        },
-        DashTheme {
-            name: "Catppuccin Mocha",
-            swatch_color: Color::rgb(203, 166, 247),
-            is_liquid_glass: false,
-            bg_top: Color::argb(238, 30, 30, 46),
-            bg_bot: Color::argb(245, 24, 24, 37),
-            sub_top: Color::argb(46, 69, 71, 90),
-            sub_bot: Color::argb(28, 49, 50, 68),
-            rim_top: Color::argb(170, 203, 166, 247),
-            rim_mid: Color::argb(55, 137, 180, 250),
-            rim_bot: Color::argb(140, 250, 179, 135),
-            sub_rim: Color::argb(68, 180, 190, 254),
-            accent1: Color::argb(230, 203, 166, 247),
-            accent2: Color::argb(245, 250, 179, 135),
-            cpu_col: Color::rgb(137, 220, 235),
-            ram_col: Color::rgb(203, 166, 247),
-            bat_col: Color::rgb(166, 227, 161),
-            text_main: Color::rgb(205, 214, 244),
-            text_sub: Color::rgb(166, 173, 200),
-        },
-        DashTheme {
-            name: "Tokyo Night",
-            swatch_color: Color::rgb(122, 162, 247),
-            is_liquid_glass: false,
-            bg_top: Color::argb(238, 20, 24, 39),
-            bg_bot: Color::argb(245, 15, 17, 28),
-            sub_top: Color::argb(40, 65, 92, 160),
-            sub_bot: Color::argb(18, 36, 46, 82),
-            rim_top: Color::argb(185, 125, 207, 255),
-            rim_mid: Color::argb(55, 122, 162, 247),
-            rim_bot: Color::argb(150, 187, 154, 247),
-            sub_rim: Color::argb(72, 122, 162, 247),
-            accent1: Color::argb(230, 122, 162, 247),
-            accent2: Color::argb(248, 125, 207, 255),
-            cpu_col: Color::rgb(125, 207, 255),
-            ram_col: Color::rgb(187, 154, 247),
-            bat_col: Color::rgb(158, 206, 106),
-            text_main: Color::rgb(215, 226, 255),
-            text_sub: Color::rgb(154, 165, 206),
-        },
-    ]
 }
 
 fn make_tray_icon() -> Option<HICON> {
@@ -668,99 +546,6 @@ fn load_best_wallpaper_bitmap(active_file: &str) -> Option<Bitmap> {
     None
 }
 
-fn build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> DashTheme {
-    let mut sum_r: i64 = 0;
-    let mut sum_g: i64 = 0;
-    let mut sum_b: i64 = 0;
-    let mut cnt: i64 = 0;
-    let mut acc_r: i64 = 0;
-    let mut acc_g: i64 = 0;
-    let mut acc_b: i64 = 0;
-    let mut acc_w: i64 = 0;
-
-    let step_x = (bmp.width() / 32).max(1);
-    let step_y = (bmp.height() / 20).max(1);
-
-    let mut y = 0;
-    while y < bmp.height() {
-        let mut x = 0;
-        while x < bmp.width() {
-            let c = bmp.get_pixel(x, y);
-            sum_r += c.r() as i64;
-            sum_g += c.g() as i64;
-            sum_b += c.b() as i64;
-            cnt += 1;
-
-            let max = c.r().max(c.g()).max(c.b()) as i64;
-            let min = c.r().min(c.g()).min(c.b()) as i64;
-            let sat = max - min;
-            if max > 18 && max < 252 {
-                let w = 1 + (sat * sat) / 140;
-                acc_r += (c.r() as i64) * w;
-                acc_g += (c.g() as i64) * w;
-                acc_b += (c.b() as i64) * w;
-                acc_w += w;
-            }
-            x += step_x;
-        }
-        y += step_y;
-    }
-
-    let avg_r = if cnt > 0 { (sum_r / cnt) as i32 } else { 18 };
-    let avg_g = if cnt > 0 { (sum_g / cnt) as i32 } else { 20 };
-    let avg_b = if cnt > 0 { (sum_b / cnt) as i32 } else { 26 };
-
-    let ar = if acc_w > 0 { (acc_r / acc_w) as i32 } else { 200 };
-    let ag = if acc_w > 0 { (acc_g / acc_w) as i32 } else { 215 };
-    let ab = if acc_w > 0 { (acc_b / acc_w) as i32 } else { 235 };
-
-    let a_max = ar.max(ag).max(ab).max(1) as f64;
-    let boost = (236.0 / a_max).min(3.2);
-    let br = ((ar as f64 * boost).round() as i32).clamp(36, 255);
-    let bg = ((ag as f64 * boost).round() as i32).clamp(36, 255);
-    let bb = ((ab as f64 * boost).round() as i32).clamp(36, 255);
-
-    let dr = ((avg_r as f64 * 0.12 + br as f64 * 0.08) as i32 + 6).clamp(10, 38);
-    let dg = ((avg_g as f64 * 0.12 + bg as f64 * 0.08) as i32 + 6).clamp(10, 38);
-    let db = ((avg_b as f64 * 0.12 + bb as f64 * 0.08) as i32 + 8).clamp(12, 42);
-
-    let accent = Color::rgb(br as u8, bg as u8, bb as u8);
-    let sr = (br + 42).min(255) as u8;
-    let sg = (bg + 42).min(255) as u8;
-    let sb = (bb + 42).min(255) as u8;
-
-    DashTheme {
-        name: "Авто (шпалери)",
-        swatch_color: accent,
-        is_liquid_glass: true,
-        bg_top: Color::argb(204, dr as u8, dg as u8, db as u8),
-        bg_bot: Color::argb(
-            224,
-            (dr - 5).max(6) as u8,
-            (dg - 5).max(6) as u8,
-            (db - 5).max(8) as u8,
-        ),
-        sub_top: Color::argb(40, sr, sg, sb),
-        sub_bot: Color::argb(16, br as u8, bg as u8, bb as u8),
-        rim_top: Color::argb(220, sr, sg, sb),
-        rim_mid: Color::argb(65, br as u8, bg as u8, bb as u8),
-        rim_bot: Color::argb(170, sr, sg, sb),
-        sub_rim: Color::argb(95, sr, sg, sb),
-        accent1: Color::argb(230, br as u8, bg as u8, bb as u8),
-        accent2: Color::argb(248, sr, sg, sb),
-        cpu_col: accent,
-        ram_col: Color::rgb(sr, sg, sb),
-        bat_col: Color::rgb(142, 242, 188),
-        text_main: Color::WHITE,
-        text_sub: Color::argb(
-            215,
-            ((br + 460) / 3).min(255) as u8,
-            ((bg + 460) / 3).min(255) as u8,
-            ((bb + 460) / 3).min(255) as u8,
-        ),
-    }
-}
-
 fn wait_winrt_action(act: IAsyncAction, timeout_ms: u64) {
     if act.Status().ok() == Some(AsyncStatus::Completed) {
         return;
@@ -875,8 +660,14 @@ impl DashApp {
         );
     }
 
+    fn lang(&self) -> Lang {
+        self.suite_cfg.lang()
+    }
+
     fn apply_suite_settings(&mut self) {
+        let prev_lang = self.suite_cfg.language.clone();
         self.suite_cfg = SuiteConfig::load();
+        self.cfg = DashboardConfig::load();
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
             let hk = self.suite_cfg.hotkey_dashboard;
@@ -890,22 +681,52 @@ impl DashApp {
             }
         }
         self.refresh_monitor_layout();
+        if prev_lang != self.suite_cfg.language {
+            self.spawn_weather_fetch();
+        }
         self.spawn_wallpaper_sync();
+        if self.is_open && !self.is_animating {
+            self.render_dashboard(self.open_x);
+        }
     }
 
     fn recalc_dimensions(&mut self) {
         self.pad = self.s(16.0);
         self.card_w = self.s(374.0);
-        let mut ch = self.s(596.0);
-        if self.forecast_expanded && !self.weather.forecast.is_empty() {
+        let mut ch = self.s(84.0);
+        if self.cfg.show_weather_pill && self.forecast_expanded && !self.weather.forecast.is_empty()
+        {
             ch += self.s(82.0);
         }
-        if self.cal_expanded {
-            ch += self.s(122.0);
+        for blk in &self.cfg.blocks {
+            if !blk.enabled {
+                continue;
+            }
+            ch += match blk.id.as_str() {
+                "calendar" => {
+                    if self.cal_expanded {
+                        self.s(186.0)
+                    } else {
+                        self.s(64.0)
+                    }
+                }
+                "media" => self.s(106.0),
+                "telemetry" => self.s(96.0),
+                "sliders" => self.s(96.0),
+                "toggles" => {
+                    let mut h = self.s(44.0);
+                    if self.wifi_drawer_open || self.bt_drawer_open {
+                        h += self.s(154.0);
+                    }
+                    h
+                }
+                "actions" => self.s(76.0),
+                "themes" => self.s(30.0),
+                _ => 0,
+            };
         }
-        // Clamp card height to fit monitor work area
-        let max_ch = (self.mon_work_area.height - self.s(28.0)).max(self.s(420.0));
-        self.card_h = ch.min(max_ch);
+        let max_ch = (self.mon_work_area.height - self.s(28.0)).max(self.s(340.0));
+        self.card_h = ch.clamp(self.s(140.0), max_ch);
         self.width = self.card_w + self.pad * 2;
         self.height = self.card_h + self.pad * 2;
         self.open_x = self.mon_work_area.right() - self.card_w - self.pad - self.s(14.0);
@@ -963,6 +784,7 @@ impl DashApp {
     fn select_theme(&mut self, idx: usize) {
         self.cfg.theme_index = idx.min(self.themes.len() - 1);
         self.save_config();
+        broadcast_theme_sync();
         if self.is_open && !self.is_animating {
             self.render_dashboard(self.open_x);
         }
@@ -982,8 +804,9 @@ impl DashApp {
         let hwnd_val = self.hwnd.0 as isize;
         let slot = Arc::clone(&self.latest_weather);
         let manual_city = self.cfg.weather_city.clone();
+        let lang = self.lang();
         std::thread::spawn(move || {
-            let res = fetch_weather_report(&manual_city);
+            let res = fetch_weather_report(&manual_city, lang);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(res);
             }
@@ -1009,6 +832,9 @@ impl DashApp {
         let adaptive_slot = Arc::clone(&self.latest_adaptive);
         let hwnd_val = self.hwnd.0 as isize;
         let mon_idx = self.mon_index;
+        let sync_win = self.suite_cfg.sync_windows_accent;
+        let sync_term = self.suite_cfg.sync_terminal_palette;
+        let sync_vsc = self.suite_cfg.sync_vscode_palette;
 
         std::thread::spawn(move || {
             unsafe {
@@ -1025,6 +851,8 @@ impl DashApp {
 
                 if let Some(bmp) = load_best_wallpaper_bitmap(&active_file) {
                     let adaptive = build_adaptive_theme_from_bitmap(&bmp);
+                    let accent = adaptive.accent1;
+                    save_adaptive_theme(&adaptive);
                     if let Ok(mut slot) = adaptive_slot.lock() {
                         *slot = Some(adaptive);
                     }
@@ -1032,8 +860,12 @@ impl DashApp {
                     unsafe {
                         let _ = PostMessageW(target, WM_APP_ADAPTIVE_THEME, WPARAM(0), LPARAM(0));
                     }
+                    broadcast_theme_sync();
                     if changed {
                         save_and_apply_lock_screen_bitmap(&bmp);
+                    }
+                    if sync_win || sync_term || sync_vsc {
+                        apply_ecosystem_palette_sync(accent, sync_win, sync_term, sync_vsc);
                     }
                 }
             }
@@ -1333,7 +1165,24 @@ impl DashApp {
                     }
                 }
 
-                // --- MODULES ---
+                // --- MODULES (Dynamic Block Builder Order & Visibility) ---
+                self.r_weather_pill = RectI::empty();
+                self.r_cal_area = RectI::empty();
+                self.r_cal_prev = RectI::empty();
+                self.r_cal_next = RectI::empty();
+                self.r_prev = RectI::empty();
+                self.r_play = RectI::empty();
+                self.r_next = RectI::empty();
+                self.r_vol_icon = RectI::empty();
+                self.r_vol_track = RectI::empty();
+                self.r_bright_track = RectI::empty();
+                self.r_sys_toggles = [RectI::empty(); 3];
+                self.r_sys_expand = [RectI::empty(); 2];
+                self.r_drawer_items.clear();
+                self.r_drawer_settings = RectI::empty();
+                self.r_actions = [RectI::empty(); 4];
+                self.r_themes = [RectI::empty(); 6];
+
                 let mx = card.x + self.s(16.0);
                 let mw = card.width - self.s(32.0);
                 let mut y = card.y + self.s(16.0);
@@ -1341,36 +1190,66 @@ impl DashApp {
                 self.draw_header_and_weather(&g, &th, mx, y, mw);
                 y += self.s(54.0);
 
-                if self.forecast_expanded && !self.weather.forecast.is_empty() {
+                if self.cfg.show_weather_pill
+                    && self.forecast_expanded
+                    && !self.weather.forecast.is_empty()
+                {
                     self.draw_forecast_card(&g, &th, RectI::new(mx, y, mw, self.s(74.0)));
                     y += self.s(82.0);
                 }
 
-                if self.cal_expanded {
-                    let cal_h = self.s(176.0);
-                    self.draw_month_calendar(&g, &th, RectI::new(mx, y, mw, cal_h));
-                    y += cal_h + self.s(10.0);
-                } else {
-                    self.draw_week_calendar(&g, &th, RectI::new(mx, y, mw, self.s(54.0)));
-                    y += self.s(64.0);
+                let blocks = self.cfg.blocks.clone();
+                for blk in &blocks {
+                    if !blk.enabled {
+                        continue;
+                    }
+                    match blk.id.as_str() {
+                        "calendar" => {
+                            if self.cal_expanded {
+                                let cal_h = self.s(176.0);
+                                self.draw_month_calendar(&g, &th, RectI::new(mx, y, mw, cal_h));
+                                y += cal_h + self.s(10.0);
+                            } else {
+                                self.draw_week_calendar(&g, &th, RectI::new(mx, y, mw, self.s(54.0)));
+                                y += self.s(64.0);
+                            }
+                        }
+                        "media" => {
+                            self.draw_media_card(&g, &th, RectI::new(mx, y, mw, self.s(96.0)));
+                            y += self.s(106.0);
+                        }
+                        "telemetry" => {
+                            self.draw_system_gauges(&g, &th, RectI::new(mx, y, mw, self.s(86.0)));
+                            y += self.s(96.0);
+                        }
+                        "sliders" => {
+                            self.draw_sliders_card(&g, &th, RectI::new(mx, y, mw, self.s(88.0)));
+                            y += self.s(96.0);
+                        }
+                        "toggles" => {
+                            self.draw_sys_toggles_row(&g, &th, RectI::new(mx, y, mw, self.s(36.0)));
+                            y += self.s(44.0);
+                            if self.wifi_drawer_open {
+                                let dh = self.s(146.0);
+                                self.draw_wifi_drawer(&g, &th, RectI::new(mx, y, mw, dh));
+                                y += dh + self.s(8.0);
+                            } else if self.bt_drawer_open {
+                                let dh = self.s(146.0);
+                                self.draw_bt_drawer(&g, &th, RectI::new(mx, y, mw, dh));
+                                y += dh + self.s(8.0);
+                            }
+                        }
+                        "actions" => {
+                            self.draw_quick_actions(&g, RectI::new(mx, y, mw, self.s(68.0)));
+                            y += self.s(76.0);
+                        }
+                        "themes" => {
+                            self.draw_theme_bar(&g, &th, RectI::new(mx, y, mw, self.s(26.0)));
+                            y += self.s(30.0);
+                        }
+                        _ => {}
+                    }
                 }
-
-                self.draw_media_card(&g, &th, RectI::new(mx, y, mw, self.s(96.0)));
-                y += self.s(106.0);
-
-                self.draw_system_gauges(&g, &th, RectI::new(mx, y, mw, self.s(86.0)));
-                y += self.s(96.0);
-
-                self.draw_sliders_card(&g, &th, RectI::new(mx, y, mw, self.s(88.0)));
-                y += self.s(96.0);
-
-                self.draw_sys_toggles_row(&g, &th, RectI::new(mx, y, mw, self.s(36.0)));
-                y += self.s(44.0);
-
-                self.draw_quick_actions(&g, RectI::new(mx, y, mw, self.s(68.0)));
-                y += self.s(76.0);
-
-                self.draw_theme_bar(&g, &th, RectI::new(mx, y, mw, self.s(26.0)));
 
                 g.reset_clip();
 
@@ -1435,19 +1314,29 @@ impl DashApp {
             ),
             &sf_l,
         );
+        let lang = self.lang();
+        let date_str = format!(
+            "{}, {} {}",
+            day_full(lang, clock.day_of_week as usize),
+            clock.day,
+            month_short(lang, clock.month as usize)
+        );
         g.draw_string(
-            &clock.uk_date_label(),
+            &date_str,
             &f_date,
             &sub_b,
             RectF::new(
                 (x + self.s(2.0)) as f32,
                 (y + self.s(30.0)) as f32,
-                self.s(160.0) as f32,
+                self.s(165.0) as f32,
                 self.s(18.0) as f32,
             ),
             &sf_l,
         );
 
+        if !self.cfg.show_weather_pill {
+            return;
+        }
         let wp = RectI::new(
             x + w - self.s(166.0),
             y + self.s(6.0),
@@ -1496,10 +1385,20 @@ impl DashApp {
         let wb = SolidBrush::new(Color::WHITE);
         let sub = SolidBrush::new(th.text_sub);
 
+        let lang = self.lang();
         let title = if self.weather.city.is_empty() {
-            "Прогноз на 3 дні (Open-Meteo)".to_string()
+            tr(
+                lang,
+                "Прогноз на 3 дні (Open-Meteo)",
+                "3-Day Forecast (Open-Meteo)",
+            )
+            .to_string()
         } else {
-            format!("{} • Прогноз на 3 дні", self.weather.city)
+            format!(
+                "{} • {}",
+                self.weather.city,
+                tr(lang, "Прогноз на 3 дні", "3-Day Forecast")
+            )
         };
         g.draw_string(
             &title,
@@ -1553,7 +1452,7 @@ impl DashApp {
             }
         }
         let days = LocalClock::now().week_days_mon_to_sun();
-        const SHORT_UK: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
+        let short_days = week_headers_mon0(self.lang());
 
         let col_w = (r.width - self.s(12.0)) / 7;
         let f_dow = Font::new("Segoe UI", 7.4);
@@ -1589,7 +1488,7 @@ impl DashApp {
                 Color::argb(165, 210, 228, 250)
             });
             g.draw_string(
-                SHORT_UK[i],
+                short_days[i],
                 &f_dow,
                 &db,
                 RectF::new(
@@ -1622,7 +1521,7 @@ impl DashApp {
 
     fn draw_month_calendar(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
         self.draw_sub_glass(g, th, r, self.s(14.0));
-        const SHORT_UK: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
+        let short_days = week_headers_mon0(self.lang());
 
         let hdr_h = self.s(26.0);
         let nav_w = self.s(28.0);
@@ -1660,12 +1559,16 @@ impl DashApp {
                 g.fill_path(&hb, &p);
             }
         }
-        let title = format!("{} {} ▴", uk_month_full_name(self.cal_month), self.cal_year);
+        let title = format!(
+            "{} {} ▴",
+            month_full(self.lang(), self.cal_month as usize),
+            self.cal_year
+        );
         g.draw_string(&title, &f_hdr, &wb, RectF::from_rect(self.r_cal_area), &sf_c);
 
         let col_w = (r.width - self.s(14.0)) / 7;
         let dow_y = r.y + hdr_h + self.s(2.0);
-        for (i, &lbl) in SHORT_UK.iter().enumerate() {
+        for (i, &lbl) in short_days.iter().enumerate() {
             let cx = r.x + self.s(7.0) + (i as i32) * col_w;
             g.draw_string(
                 lbl,
@@ -1903,9 +1806,9 @@ impl DashApp {
             th,
             RectI::new(r.x + (cw + gap) * 2, r.y, r.width - (cw + gap) * 2, r.height),
             if self.bat_charging {
-                "⚡ БАТ"
+                tr(self.lang(), "⚡ БАТ", "⚡ BAT")
             } else {
-                "БАТАРЕЯ"
+                tr(self.lang(), "БАТАРЕЯ", "BATTERY")
             },
             self.bat_pct,
             th.bat_col,
@@ -2082,46 +1985,73 @@ impl DashApp {
     }
 
     fn draw_sys_toggles_row(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
-        let gap = self.s(8.0);
-        let w_wifi = self.s(88.0);
-        let w_bt = self.s(84.0);
-        let w_audio = (r.width - w_wifi - w_bt - gap * 2).max(self.s(90.0));
+        let gap = self.s(7.0);
+        let w_wifi = self.s(102.0);
+        let bt_bat_badge = self
+            .bt_devices
+            .iter()
+            .find(|d| d.connected && d.battery_pct.is_some())
+            .and_then(|d| d.battery_pct);
+        let w_bt = if bt_bat_badge.is_some() {
+            self.s(110.0)
+        } else {
+            self.s(94.0)
+        };
+        let w_audio = (r.width - w_wifi - w_bt - gap * 2).max(self.s(86.0));
+        let bt_lbl = match bt_bat_badge {
+            Some(p) => format!("BT {}%", p),
+            None => "BT".to_string(),
+        };
 
         let pills = [
             (
                 RectI::new(r.x, r.y, w_wifi, r.height),
                 "📶",
-                "Wi-Fi",
+                "Wi-Fi".to_string(),
                 self.radios.wifi_on,
                 40,
+                true,
+                self.wifi_drawer_open,
             ),
             (
                 RectI::new(r.x + w_wifi + gap, r.y, w_bt, r.height),
                 "ᛒ",
-                "BT",
+                bt_lbl,
                 self.radios.bt_on,
                 41,
+                true,
+                self.bt_drawer_open,
             ),
             (
                 RectI::new(r.x + w_wifi + w_bt + gap * 2, r.y, w_audio, r.height),
                 "🎧",
-                self.audio_device.as_str(),
+                self.audio_device.clone(),
                 false,
                 42,
+                false,
+                false,
             ),
         ];
 
-        let f_lbl = Font::new("Segoe UI Semibold", 7.8);
-        let f_sym = Font::new("Segoe UI Symbol", 9.5);
+        let f_lbl = Font::new("Segoe UI Semibold", 7.6);
+        let f_sym = Font::new("Segoe UI Symbol", 9.2);
+        let f_chev = Font::new("Segoe UI Semibold", 8.2);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
         let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
-        for (i, (pr, glyph, lbl, active, hid)) in pills.iter().enumerate() {
-            self.r_sys_toggles[i] = *pr;
-            let hov = self.hover_id == *hid;
+        for (i, (pr, glyph, lbl, active, hid, expandable, expanded)) in pills.iter().enumerate() {
+            let exp_w = if *expandable { self.s(24.0) } else { 0 };
+            let toggle_r = RectI::new(pr.x, pr.y, pr.width - exp_w, pr.height);
+            self.r_sys_toggles[i] = toggle_r;
+            if *expandable {
+                self.r_sys_expand[i] = RectI::new(pr.right() - exp_w, pr.y, exp_w, pr.height);
+            }
+            let hov_tog = self.hover_id == *hid;
+            let hov_exp = *expandable && self.hover_id == (43 + i as i32);
+            let hov = hov_tog || hov_exp;
 
             if let Some(p) = GraphicsPath::round_rect(*pr, self.s(12.0)) {
-                if *active {
+                if *active || *expanded {
                     let bg = LinearGradientBrush::new_i(
                         PointI::new(pr.x, pr.y),
                         PointI::new(pr.right(), pr.bottom()),
@@ -2144,28 +2074,300 @@ impl DashApp {
                 }
             }
 
-            let ico_r = RectI::new(pr.x + self.s(8.0), pr.y + (pr.height - self.s(18.0)) / 2, self.s(18.0), self.s(18.0));
-            let sb = SolidBrush::new(if *active { Color::WHITE } else { Color::argb(232, 235, 246, 255) });
+            let ico_r = RectI::new(
+                pr.x + self.s(7.0),
+                pr.y + (pr.height - self.s(18.0)) / 2,
+                self.s(16.0),
+                self.s(18.0),
+            );
+            let sb = SolidBrush::new(if *active || *expanded {
+                Color::WHITE
+            } else {
+                Color::argb(232, 235, 246, 255)
+            });
             g.draw_string(glyph, &f_sym, &sb, RectF::from_rect(ico_r), &sf_c);
-            let tb = SolidBrush::new(if *active { Color::WHITE } else { Color::argb(232, 235, 246, 255) });
+            let tb = SolidBrush::new(if *active || *expanded {
+                Color::WHITE
+            } else {
+                Color::argb(232, 235, 246, 255)
+            });
             g.draw_string(
                 lbl,
                 &f_lbl,
                 &tb,
                 RectF::new(
-                    (ico_r.right() + self.s(4.0)) as f32,
+                    (ico_r.right() + self.s(3.0)) as f32,
                     pr.y as f32,
-                    (pr.right() - ico_r.right() - self.s(8.0)) as f32,
+                    (toggle_r.right() - ico_r.right() - self.s(5.0)) as f32,
                     pr.height as f32,
                 ),
                 &sf_l,
             );
+
+            if *expandable {
+                let div_x = pr.right() - exp_w;
+                let div_pen = Pen::new(Color::argb(75, 255, 255, 255), 1.0);
+                g.draw_line(
+                    &div_pen,
+                    div_x as f32,
+                    (pr.y + self.s(7.0)) as f32,
+                    div_x as f32,
+                    (pr.bottom() - self.s(7.0)) as f32,
+                );
+                let exp_r = self.r_sys_expand[i];
+                if hov_exp {
+                    if let Some(ep) = GraphicsPath::round_rect(
+                        RectI::new(exp_r.x + 2, exp_r.y + 2, exp_r.width - 4, exp_r.height - 4),
+                        self.s(8.0),
+                    ) {
+                        let eb = SolidBrush::new(Color::argb(46, 255, 255, 255));
+                        g.fill_path(&eb, &ep);
+                    }
+                }
+                let chev = if *expanded { "▴" } else { "›" };
+                g.draw_string(chev, &f_chev, &tb, RectF::from_rect(exp_r), &sf_c);
+            }
         }
+    }
+
+    fn draw_wifi_drawer(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        let lang = self.lang();
+        let f_hdr = Font::new("Segoe UI Semibold", 7.6);
+        let f_item = Font::new("Segoe UI Semibold", 7.8);
+        let f_sub = Font::new("Segoe UI", 7.2);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+        let wb = SolidBrush::new(Color::WHITE);
+        let sub = SolidBrush::new(th.text_sub);
+
+        let hdr_r = RectI::new(r.x + self.s(10.0), r.y + self.s(5.0), r.width - self.s(20.0), self.s(16.0));
+        g.draw_string(
+            tr(lang, "Доступні мережі Wi-Fi", "Available Wi-Fi Networks"),
+            &f_hdr,
+            &sub,
+            RectF::from_rect(hdr_r),
+            &sf_l,
+        );
+
+        let row_h = self.s(22.0);
+        let mut ry = r.y + self.s(24.0);
+        let max_rows = 4;
+        if self.wifi_networks.is_empty() {
+            g.draw_string(
+                tr(lang, "Мереж не знайдено або Wi-Fi вимкнено", "No networks found or Wi-Fi is off"),
+                &f_sub,
+                &sub,
+                RectF::new(
+                    (r.x + self.s(10.0)) as f32,
+                    (ry + self.s(18.0)) as f32,
+                    (r.width - self.s(20.0)) as f32,
+                    self.s(22.0) as f32,
+                ),
+                &sf_l,
+            );
+        } else {
+            let count = self.wifi_networks.len().min(max_rows);
+            for i in 0..count {
+                let net = &self.wifi_networks[i];
+                let rr = RectI::new(r.x + self.s(8.0), ry, r.width - self.s(16.0), row_h);
+                self.r_drawer_items.push(rr);
+                let hov = self.hover_id == (60 + i as i32);
+                if net.connected || hov {
+                    if let Some(p) = GraphicsPath::round_rect(rr, self.s(8.0)) {
+                        let bg = SolidBrush::new(if net.connected {
+                            Color::argb(if hov { 95 } else { 68 }, th.accent1.r(), th.accent1.g(), th.accent1.b())
+                        } else {
+                            Color::argb(38, 255, 255, 255)
+                        });
+                        g.fill_path(&bg, &p);
+                    }
+                }
+                let lock = if net.secured { "🔒 " } else { "" };
+                let title = format!("{}{}", lock, net.ssid);
+                g.draw_string(
+                    &title,
+                    &f_item,
+                    &wb,
+                    RectF::new(
+                        (rr.x + self.s(8.0)) as f32,
+                        rr.y as f32,
+                        (rr.width - self.s(82.0)) as f32,
+                        rr.height as f32,
+                    ),
+                    &sf_l,
+                );
+                let status = if net.connected {
+                    format!("● {}%", net.signal_pct)
+                } else {
+                    format!("{}%", net.signal_pct)
+                };
+                g.draw_string(
+                    &status,
+                    &f_sub,
+                    if net.connected { &wb } else { &sub },
+                    RectF::new(
+                        (rr.right() - self.s(72.0)) as f32,
+                        rr.y as f32,
+                        self.s(64.0) as f32,
+                        rr.height as f32,
+                    ),
+                    &sf_r,
+                );
+                ry += row_h + self.s(2.0);
+            }
+        }
+
+        let foot_r = RectI::new(
+            r.x + self.s(8.0),
+            r.bottom() - self.s(24.0),
+            r.width - self.s(16.0),
+            self.s(19.0),
+        );
+        self.r_drawer_settings = foot_r;
+        if self.hover_id == 79 {
+            if let Some(p) = GraphicsPath::round_rect(foot_r, self.s(7.0)) {
+                let hb = SolidBrush::new(Color::argb(36, 255, 255, 255));
+                g.fill_path(&hb, &p);
+            }
+        }
+        g.draw_string(
+            tr(lang, "Усі налаштування Wi-Fi ↗", "All Wi-Fi Settings ↗"),
+            &f_sub,
+            &sub,
+            RectF::new(
+                (foot_r.x + self.s(8.0)) as f32,
+                foot_r.y as f32,
+                (foot_r.width - self.s(16.0)) as f32,
+                foot_r.height as f32,
+            ),
+            &sf_l,
+        );
+    }
+
+    fn draw_bt_drawer(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        let lang = self.lang();
+        let f_hdr = Font::new("Segoe UI Semibold", 7.6);
+        let f_item = Font::new("Segoe UI Semibold", 7.8);
+        let f_sub = Font::new("Segoe UI", 7.2);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+        let wb = SolidBrush::new(Color::WHITE);
+        let sub = SolidBrush::new(th.text_sub);
+
+        let hdr_r = RectI::new(r.x + self.s(10.0), r.y + self.s(5.0), r.width - self.s(20.0), self.s(16.0));
+        g.draw_string(
+            tr(lang, "Пристрої Bluetooth та батарея", "Bluetooth Devices & Battery"),
+            &f_hdr,
+            &sub,
+            RectF::from_rect(hdr_r),
+            &sf_l,
+        );
+
+        let row_h = self.s(22.0);
+        let mut ry = r.y + self.s(24.0);
+        let max_rows = 4;
+        if self.bt_devices.is_empty() {
+            g.draw_string(
+                tr(lang, "Спарених пристроїв не знайдено", "No paired Bluetooth devices found"),
+                &f_sub,
+                &sub,
+                RectF::new(
+                    (r.x + self.s(10.0)) as f32,
+                    (ry + self.s(18.0)) as f32,
+                    (r.width - self.s(20.0)) as f32,
+                    self.s(22.0) as f32,
+                ),
+                &sf_l,
+            );
+        } else {
+            let count = self.bt_devices.len().min(max_rows);
+            for i in 0..count {
+                let dev = &self.bt_devices[i];
+                let rr = RectI::new(r.x + self.s(8.0), ry, r.width - self.s(16.0), row_h);
+                self.r_drawer_items.push(rr);
+                let hov = self.hover_id == (60 + i as i32);
+                if dev.connected || hov {
+                    if let Some(p) = GraphicsPath::round_rect(rr, self.s(8.0)) {
+                        let bg = SolidBrush::new(if dev.connected {
+                            Color::argb(if hov { 95 } else { 68 }, th.accent1.r(), th.accent1.g(), th.accent1.b())
+                        } else {
+                            Color::argb(38, 255, 255, 255)
+                        });
+                        g.fill_path(&bg, &p);
+                    }
+                }
+                g.draw_string(
+                    &dev.name,
+                    &f_item,
+                    &wb,
+                    RectF::new(
+                        (rr.x + self.s(8.0)) as f32,
+                        rr.y as f32,
+                        (rr.width - self.s(104.0)) as f32,
+                        rr.height as f32,
+                    ),
+                    &sf_l,
+                );
+                let status = match (dev.connected, dev.battery_pct) {
+                    (true, Some(p)) => format!("● ⚡ {}%", p),
+                    (true, None) => tr(lang, "● Підкл.", "● Connected").to_string(),
+                    (false, Some(p)) => format!("⚡ {}%", p),
+                    (false, None) => tr(lang, "Спарено", "Paired").to_string(),
+                };
+                g.draw_string(
+                    &status,
+                    &f_sub,
+                    if dev.connected { &wb } else { &sub },
+                    RectF::new(
+                        (rr.right() - self.s(96.0)) as f32,
+                        rr.y as f32,
+                        self.s(88.0) as f32,
+                        rr.height as f32,
+                    ),
+                    &sf_r,
+                );
+                ry += row_h + self.s(2.0);
+            }
+        }
+
+        let foot_r = RectI::new(
+            r.x + self.s(8.0),
+            r.bottom() - self.s(24.0),
+            r.width - self.s(16.0),
+            self.s(19.0),
+        );
+        self.r_drawer_settings = foot_r;
+        if self.hover_id == 79 {
+            if let Some(p) = GraphicsPath::round_rect(foot_r, self.s(7.0)) {
+                let hb = SolidBrush::new(Color::argb(36, 255, 255, 255));
+                g.fill_path(&hb, &p);
+            }
+        }
+        g.draw_string(
+            tr(lang, "Усі пристрої Bluetooth ↗", "All Bluetooth Settings ↗"),
+            &f_sub,
+            &sub,
+            RectF::new(
+                (foot_r.x + self.s(8.0)) as f32,
+                foot_r.y as f32,
+                (foot_r.width - self.s(16.0)) as f32,
+                foot_r.height as f32,
+            ),
+            &sf_l,
+        );
     }
 
     fn draw_quick_actions(&mut self, g: &Graphics, r: RectI) {
         const GLYPHS: [&str; 4] = ["✂", "⊞", "🔒", "☾"];
-        const LABELS: [&str; 4] = ["Скрин", "Стіл 2.0", "Блок", "Сон"];
+        let lang = self.lang();
+        let labels: [&str; 4] = [
+            tr(lang, "Скрин", "Snip"),
+            tr(lang, "Стіл 2.0", "Desk 2.0"),
+            tr(lang, "Блок", "Lock"),
+            tr(lang, "Сон", "Sleep"),
+        ];
         let gap = self.s(9.0);
         let tw = (r.width - gap * 3) / 4;
 
@@ -2205,7 +2407,7 @@ impl DashApp {
                 &sf_c,
             );
             g.draw_string(
-                LABELS[i],
+                labels[i],
                 &f_l,
                 &lb,
                 RectF::new(
@@ -2224,7 +2426,7 @@ impl DashApp {
         let tb = SolidBrush::new(th.text_sub);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
         g.draw_string(
-            &format!("Тема: {}", th.name),
+            &format!("{}: {}", tr(self.lang(), "Тема", "Theme"), th.name),
             &f,
             &tb,
             RectF::new(
@@ -2313,10 +2515,23 @@ impl DashApp {
         if self.r_vol_icon.contains_pt(pt) {
             return 4;
         }
+        for i in 0..2 {
+            if self.r_sys_expand[i].contains_pt(pt) {
+                return 43 + i as i32;
+            }
+        }
         for i in 0..3 {
             if self.r_sys_toggles[i].contains_pt(pt) {
                 return 40 + i as i32;
             }
+        }
+        for (i, rr) in self.r_drawer_items.iter().enumerate() {
+            if rr.contains_pt(pt) {
+                return 60 + i as i32;
+            }
+        }
+        if !self.r_drawer_settings.is_empty() && self.r_drawer_settings.contains_pt(pt) {
+            return 79;
         }
         for i in 0..4 {
             if self.r_actions[i].contains_pt(pt) {
@@ -2560,6 +2775,12 @@ unsafe extern "system" fn dash_wnd_proc(
                     if !s.audio_device.is_empty() {
                         app.audio_device = s.audio_device;
                     }
+                    if let Some(wl) = s.wifi_list {
+                        app.wifi_networks = wl;
+                    }
+                    if let Some(bl) = s.bt_list {
+                        app.bt_devices = bl;
+                    }
                     let changed = s.media.track_key != app.media.track_key;
                     let thumb = s.media.thumb_bytes.clone();
                     app.media = s.media;
@@ -2737,14 +2958,17 @@ unsafe extern "system" fn dash_wnd_proc(
                 let h = app.hit_test(pt);
                 match h {
                     1 => {
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 1);
                         let _ = app.worker_tx.send(WorkerCmd::Prev);
                     }
                     2 => {
                         app.media.is_playing = !app.media.is_playing;
                         app.render_dashboard(app.open_x);
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 2);
                         let _ = app.worker_tx.send(WorkerCmd::TogglePlay);
                     }
                     3 => {
+                        broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 3);
                         let _ = app.worker_tx.send(WorkerCmd::Next);
                     }
                     4 => {
@@ -2824,6 +3048,60 @@ unsafe extern "system" fn dash_wnd_proc(
                     }
                     42 => {
                         let _ = app.worker_tx.send(WorkerCmd::CycleAudio);
+                    }
+                    43 => {
+                        app.wifi_drawer_open = !app.wifi_drawer_open;
+                        if app.wifi_drawer_open {
+                            app.bt_drawer_open = false;
+                            let _ = app.worker_tx.send(WorkerCmd::ScanWifi);
+                        }
+                        app.resize_and_redraw_open();
+                    }
+                    44 => {
+                        app.bt_drawer_open = !app.bt_drawer_open;
+                        if app.bt_drawer_open {
+                            app.wifi_drawer_open = false;
+                            let _ = app.worker_tx.send(WorkerCmd::ScanBt);
+                        }
+                        app.resize_and_redraw_open();
+                    }
+                    60..=75 => {
+                        let idx = (h - 60) as usize;
+                        if app.wifi_drawer_open {
+                            if let Some(net) = app.wifi_networks.get(idx).cloned() {
+                                if net.connected {
+                                    let _ = app.worker_tx.send(WorkerCmd::ConnectWifi {
+                                        ssid: net.ssid,
+                                        disconnect: true,
+                                    });
+                                } else if net.has_profile {
+                                    let _ = app.worker_tx.send(WorkerCmd::ConnectWifi {
+                                        ssid: net.ssid,
+                                        disconnect: false,
+                                    });
+                                } else {
+                                    shell_open_uri("ms-settings:network-wifi");
+                                }
+                            }
+                        } else if app.bt_drawer_open {
+                            if let Some(dev) = app.bt_devices.get(idx).cloned() {
+                                if dev.address != 0 {
+                                    let _ = app.worker_tx.send(WorkerCmd::ToggleBtDev {
+                                        address: dev.address,
+                                        connect: !dev.connected,
+                                    });
+                                } else {
+                                    shell_open_uri("ms-settings:bluetooth");
+                                }
+                            }
+                        }
+                    }
+                    79 => {
+                        if app.wifi_drawer_open {
+                            shell_open_uri("ms-settings:network-wifi");
+                        } else if app.bt_drawer_open {
+                            shell_open_uri("ms-settings:bluetooth");
+                        }
                     }
                     _ => {}
                 }
@@ -2907,6 +3185,17 @@ unsafe extern "system" fn dash_wnd_proc(
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
+            let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
+            if thm != 0 && msg == thm {
+                with_app(|app| {
+                    app.cfg = DashboardConfig::load();
+                    app.themes = load_all_themes_with_adaptive();
+                    if app.is_open && !app.is_animating {
+                        app.render_dashboard(app.open_x);
+                    }
+                });
+                return LRESULT(0);
+            }
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2927,6 +3216,7 @@ pub fn run() {
     );
     ACTION_MSG_ATOMIC.store(register_window_message(MSG_DASHBOARD_ACTION), Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
+    THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -3060,9 +3350,11 @@ pub fn run() {
             let mut sample_tick: u32 = 0;
 
             while let Ok(cmd) = worker_rx.recv() {
-                match cmd {
+                let mut wifi_list = None;
+                let mut bt_list = None;
+                match &cmd {
                     WorkerCmd::SetVol(v) => {
-                        set_master_volume(v);
+                        set_master_volume(*v);
                         continue;
                     }
                     WorkerCmd::ToggleMute => {
@@ -3070,18 +3362,20 @@ pub fn run() {
                         continue;
                     }
                     WorkerCmd::SetBright(b) => {
-                        set_laptop_brightness(b);
+                        set_laptop_brightness(*b);
                         continue;
                     }
                     WorkerCmd::ToggleWifi => {
                         toggle_radio(true);
-                        std::thread::sleep(Duration::from_millis(220));
+                        std::thread::sleep(Duration::from_millis(240));
                         last_radios = get_radios_state();
+                        wifi_list = Some(list_wifi_networks());
                     }
                     WorkerCmd::ToggleBt => {
                         toggle_radio(false);
-                        std::thread::sleep(Duration::from_millis(220));
+                        std::thread::sleep(Duration::from_millis(240));
                         last_radios = get_radios_state();
+                        bt_list = Some(list_bluetooth_devices());
                     }
                     WorkerCmd::CycleAudio => {
                         if let Some(next_name) = cycle_audio_output_device() {
@@ -3089,6 +3383,26 @@ pub fn run() {
                         } else {
                             last_audio = get_default_audio_device_name();
                         }
+                    }
+                    WorkerCmd::ScanWifi => {
+                        wifi_list = Some(list_wifi_networks());
+                    }
+                    WorkerCmd::ConnectWifi { ssid, disconnect } => {
+                        if *disconnect {
+                            disconnect_wifi();
+                        } else {
+                            let _ = connect_wifi_network(ssid);
+                        }
+                        std::thread::sleep(Duration::from_millis(350));
+                        wifi_list = Some(list_wifi_networks());
+                    }
+                    WorkerCmd::ScanBt => {
+                        bt_list = Some(list_bluetooth_devices());
+                    }
+                    WorkerCmd::ToggleBtDev { address, connect } => {
+                        let _ = toggle_bt_device_audio(*address, *connect);
+                        std::thread::sleep(Duration::from_millis(350));
+                        bt_list = Some(list_bluetooth_devices());
                     }
                     WorkerCmd::Prev => {
                         smtc.prev_track();
@@ -3107,6 +3421,9 @@ pub fn run() {
                         if sample_tick % 3 == 1 {
                             last_radios = get_radios_state();
                             last_audio = get_default_audio_device_name();
+                        }
+                        if sample_tick % 5 == 1 {
+                            bt_list = Some(list_bluetooth_devices());
                         }
                     }
                 }
@@ -3137,6 +3454,8 @@ pub fn run() {
                         radios: last_radios,
                         audio_device: last_audio.clone(),
                         media,
+                        wifi_list,
+                        bt_list,
                     });
                 }
                 let target = HWND(hwnd_val as *mut std::ffi::c_void);
@@ -3158,7 +3477,7 @@ pub fn run() {
             cfg_path: base_dir.join("dashboard_config.json"),
             cfg: DashboardConfig::default(),
             suite_cfg,
-            themes: build_themes(),
+            themes: load_all_themes_with_adaptive(),
             hot_zone: HotZoneState {
                 hwnd: hz_hwnd,
                 bounds: hz_bounds,
@@ -3222,6 +3541,13 @@ pub fn run() {
             r_vol_track: RectI::empty(),
             r_bright_track: RectI::empty(),
             r_sys_toggles: [RectI::empty(); 3],
+            r_sys_expand: [RectI::empty(); 2],
+            wifi_drawer_open: false,
+            bt_drawer_open: false,
+            wifi_networks: Vec::new(),
+            bt_devices: Vec::new(),
+            r_drawer_items: Vec::new(),
+            r_drawer_settings: RectI::empty(),
             r_actions: [RectI::empty(); 4],
             r_themes: [RectI::empty(); 6],
             hover_id: 0,
@@ -3237,7 +3563,7 @@ pub fn run() {
         };
 
         app.load_config();
-        app.apply_blur_now();
+        app.recalc_dimensions();
         app.spawn_weather_fetch();
         app.spawn_wallpaper_sync();
 
