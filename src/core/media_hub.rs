@@ -35,7 +35,7 @@ impl Default for SharedMedia {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MediaCmd {
     Refresh,
     Prev,
@@ -43,6 +43,16 @@ pub enum MediaCmd {
     Next,
     Seek(f64),
     CycleSession,
+}
+
+/// ISP read-only view of the active media snapshot.
+pub trait MediaReader: Send + Sync {
+    fn latest(&self) -> Arc<SharedMedia>;
+}
+
+/// ISP write-only command sink for media playback actions.
+pub trait MediaControls: Send + Sync {
+    fn send(&self, cmd: MediaCmd);
 }
 
 enum HubMsg {
@@ -330,5 +340,17 @@ impl MediaHub {
 
     pub fn send(&self, cmd: MediaCmd) {
         let _ = self.tx.send(HubMsg::Cmd(cmd));
+    }
+}
+
+impl MediaReader for MediaHub {
+    fn latest(&self) -> Arc<SharedMedia> {
+        MediaHub::latest(self)
+    }
+}
+
+impl MediaControls for MediaHub {
+    fn send(&self, cmd: MediaCmd) {
+        MediaHub::send(self, cmd)
     }
 }

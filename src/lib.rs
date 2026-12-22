@@ -7,6 +7,7 @@ pub mod launcher;
 pub mod md5;
 pub mod modules;
 pub mod quick_preview;
+pub mod services;
 pub mod smtc;
 pub mod suite_ipc;
 pub mod sys_controls;

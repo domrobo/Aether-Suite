@@ -362,6 +362,18 @@ pub struct SuiteProfile {
     pub dashboard: DashboardConfig,
 }
 
+impl Default for SuiteProfile {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            suite: SuiteConfig::default(),
+            desktop2: VeilConfig::default(),
+            widget: WidgetConfig::default(),
+            dashboard: DashboardConfig::default(),
+        }
+    }
+}
+
 impl SuiteProfile {
     pub fn capture_current() -> Self {
         Self {
