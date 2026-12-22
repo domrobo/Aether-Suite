@@ -173,23 +173,19 @@ fn main() {
 
     let rc_path = out_path.join("aether_suite.rc");
     let res_path = out_path.join("aether_suite.res");
-    let escaped_ico = ico_path.to_string_lossy().replace('\\', "\\\\");
-    let rc_content = format!("1 ICON \"{}\"\n", escaped_ico);
+    // Use relative filenames + current_dir so rc.exe handles non-ASCII (e.g. Cyrillic) user profile paths cleanly
+    let rc_content = "1 ICON \"aether_suite.ico\"\n";
     if fs::write(&rc_path, rc_content).is_err() {
         return;
     }
 
-    let status = Command::new(rc_exe)
-        .args([
-            "/nologo",
-            "/fo",
-            &res_path.to_string_lossy(),
-            &rc_path.to_string_lossy(),
-        ])
-        .status();
+    let output = Command::new(rc_exe)
+        .current_dir(&out_path)
+        .args(["/nologo", "/fo", "aether_suite.res", "aether_suite.rc"])
+        .output();
 
-    if let Ok(st) = status {
-        if st.success() && res_path.is_file() {
+    if let Ok(out) = output {
+        if out.status.success() && res_path.is_file() {
             println!("cargo:rustc-link-arg-bins={}", res_path.display());
         }
     }

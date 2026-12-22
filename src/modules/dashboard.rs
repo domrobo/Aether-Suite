@@ -33,7 +33,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::d2d_emoji::draw_color_emoji;
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
@@ -1427,10 +1426,8 @@ impl DashApp {
             }
         }
         let ico_r = RectI::new(wp.x + self.s(8.0), wp.y + self.s(5.0), self.s(20.0), self.s(20.0));
-        if !draw_color_emoji(g, &self.weather.emoji, ico_r) {
-            let fe = Font::new("Segoe UI Symbol", 10.0);
-            g.draw_string(&self.weather.emoji, &fe, &wb, RectF::from_rect(ico_r), &sf_c);
-        }
+        let fe = Font::new("Segoe UI Symbol", 10.5);
+        g.draw_string(&self.weather.emoji, &fe, &wb, RectF::from_rect(ico_r), &sf_c);
         let chevron = if self.weather.forecast.is_empty() {
             ""
         } else if self.forecast_expanded {
@@ -1495,9 +1492,8 @@ impl DashApp {
                 &sf_c,
             );
             let er = RectI::new(cx + (col_w - self.s(18.0)) / 2, r.y + self.s(34.0), self.s(18.0), self.s(18.0));
-            if !draw_color_emoji(g, em, er) {
-                g.draw_string(em, &f_day, &wb, RectF::from_rect(er), &sf_c);
-            }
+            let f_em = Font::new("Segoe UI Symbol", 10.0);
+            g.draw_string(em, &f_em, &wb, RectF::from_rect(er), &sf_c);
             g.draw_string(
                 desc,
                 &f_val,
@@ -1967,7 +1963,7 @@ impl DashApp {
             br.width - self.s(74.0),
             self.s(8.0),
         );
-        self.draw_slider_row(g, th, br, "☀️", self.bright_pct, self.r_bright_track, false);
+        self.draw_slider_row(g, th, br, "☀", self.bright_pct, self.r_bright_track, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1993,22 +1989,19 @@ impl DashApp {
                 RectI::new(row_r.x, row_r.y + self.s(2.0), self.s(24.0), self.s(24.0)),
             );
         }
-        let ico_r = RectI::new(row_r.x + self.s(2.0), row_r.y + (row_r.height - self.s(20.0)) / 2, self.s(20.0), self.s(20.0));
-        if !draw_color_emoji(g, glyph, ico_r) {
-            let gb = SolidBrush::new(Color::WHITE);
-            g.draw_string(
-                glyph,
-                &f_g,
-                &gb,
-                RectF::new(
-                    row_r.x as f32,
-                    row_r.y as f32,
-                    self.s(24.0) as f32,
-                    row_r.height as f32,
-                ),
-                &sf_c,
-            );
-        }
+        let gb = SolidBrush::new(Color::WHITE);
+        g.draw_string(
+            glyph,
+            &f_g,
+            &gb,
+            RectF::new(
+                row_r.x as f32,
+                row_r.y as f32,
+                self.s(24.0) as f32,
+                row_r.height as f32,
+            ),
+            &sf_c,
+        );
 
         if let Some(tp) = GraphicsPath::round_rect(track, track.height / 2) {
             let tb = SolidBrush::new(Color::argb(46, 255, 255, 255));
@@ -2115,11 +2108,8 @@ impl DashApp {
             }
 
             let ico_r = RectI::new(pr.x + self.s(8.0), pr.y + (pr.height - self.s(18.0)) / 2, self.s(18.0), self.s(18.0));
-            let is_emoji = *glyph != "ᛒ";
-            if !is_emoji || !draw_color_emoji(g, glyph, ico_r) {
-                let sb = SolidBrush::new(if *active { Color::WHITE } else { Color::rgb(175, 215, 255) });
-                g.draw_string(glyph, &f_sym, &sb, RectF::from_rect(ico_r), &sf_c);
-            }
+            let sb = SolidBrush::new(if *active { Color::WHITE } else { Color::argb(232, 235, 246, 255) });
+            g.draw_string(glyph, &f_sym, &sb, RectF::from_rect(ico_r), &sf_c);
             let tb = SolidBrush::new(if *active { Color::WHITE } else { Color::argb(232, 235, 246, 255) });
             g.draw_string(
                 lbl,
@@ -2137,7 +2127,7 @@ impl DashApp {
     }
 
     fn draw_quick_actions(&mut self, g: &Graphics, r: RectI) {
-        const GLYPHS: [&str; 4] = ["✂️", "⊞", "🔒", "🌙"];
+        const GLYPHS: [&str; 4] = ["✂", "⊞", "🔒", "☾"];
         const LABELS: [&str; 4] = ["Скрин", "Стіл 2.0", "Блок", "Сон"];
         let gap = self.s(9.0);
         let tw = (r.width - gap * 3) / 4;
@@ -2165,27 +2155,18 @@ impl DashApp {
                 g.draw_path(&rim, &tp);
             }
 
-            let ico_r = RectI::new(
-                tile.x + (tile.width - self.s(24.0)) / 2,
-                tile.y + self.s(10.0),
-                self.s(24.0),
-                self.s(24.0),
+            g.draw_string(
+                GLYPHS[i],
+                &f_g,
+                &gb,
+                RectF::new(
+                    tile.x as f32,
+                    (tile.y + self.s(8.0)) as f32,
+                    tile.width as f32,
+                    self.s(28.0) as f32,
+                ),
+                &sf_c,
             );
-            let use_d2d = i != 1;
-            if !use_d2d || !draw_color_emoji(g, GLYPHS[i], ico_r) {
-                g.draw_string(
-                    GLYPHS[i],
-                    &f_g,
-                    &gb,
-                    RectF::new(
-                        tile.x as f32,
-                        (tile.y + self.s(8.0)) as f32,
-                        tile.width as f32,
-                        self.s(28.0) as f32,
-                    ),
-                    &sf_c,
-                );
-            }
             g.draw_string(
                 LABELS[i],
                 &f_l,
@@ -3184,7 +3165,7 @@ pub fn run() {
             radios: RadioSnapshot::default(),
             audio_device: "Аудіо".to_string(),
             weather: WeatherReport {
-                emoji: "☁️".to_string(),
+                emoji: "☁".to_string(),
                 summary: "Завантаження...".to_string(),
                 city: String::new(),
                 forecast: Vec::new(),

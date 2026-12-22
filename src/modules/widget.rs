@@ -29,7 +29,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::d2d_emoji::draw_color_emoji;
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
@@ -617,12 +616,10 @@ impl WidgetApp {
                     }
                     let emoji = if vp <= 0 { "🔇" } else { "🔊" };
                     let ico_r = RectI::new(osd_r.x + self.s(6.0), osd_r.y + self.s(3.0), self.s(18.0), self.s(18.0));
-                    if !draw_color_emoji(&g, emoji, ico_r) {
-                        let fe = Font::new("Segoe UI Emoji", 8.5);
-                        let eb = SolidBrush::new(Color::WHITE);
-                        let sfc = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-                        g.draw_string(emoji, &fe, &eb, RectF::from_rect(ico_r), &sfc);
-                    }
+                    let fe = Font::new("Segoe UI Symbol", 8.5);
+                    let eb = SolidBrush::new(Color::WHITE);
+                    let sfc = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+                    g.draw_string(emoji, &fe, &eb, RectF::from_rect(ico_r), &sfc);
                     let fv = Font::new("Segoe UI Semibold", 8.2);
                     let vb = SolidBrush::new(Color::WHITE);
                     let sfl = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);

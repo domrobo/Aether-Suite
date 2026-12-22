@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
     MAX_PATH, POINT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, HDC,
@@ -285,18 +285,27 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-/// Enables or disables Windows DWM backdrop blur (`ACCENT_ENABLE_BLURBEHIND` / `ACCENT_ENABLE_ACRYLICBLURBEHIND`).
+/// Enables or disables Windows DWM backdrop blur (`ACCENT_ENABLE_BLURBEHIND` / `ACCENT_ENABLE_ACRYLICBLURBEHIND`)
+/// while explicitly suppressing Windows 11 DWM rectangular/rounded outer borders on per-pixel-alpha layered windows.
 pub fn apply_window_blur(hwnd: HWND, enabled: bool, acrylic: bool, tint_alpha: u8) {
     if hwnd.0.is_null() {
         return;
     }
     unsafe {
-        let pref = DWMWCP_ROUND;
+        // Prevent Windows 11 DWM from drawing a system frame/border around the outer layered HWND box.
+        let pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &pref as *const _ as *const c_void,
             std::mem::size_of_val(&pref) as u32,
+        );
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const _ as *const c_void,
+            std::mem::size_of_val(&no_border) as u32,
         );
 
         let user32_w = to_wide("user32.dll");

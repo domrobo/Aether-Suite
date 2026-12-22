@@ -18,12 +18,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, IDC_HAND, MSG,
+    LoadImageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
     WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_POPUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 
 use crate::gdip::{
@@ -1135,7 +1136,7 @@ impl LauncherApp {
                 sys_r.width - self.s(28.0),
                 self.s(34.0),
             ),
-            "🧩  Однопроцесний режим (Single-Process Mode — менше RAM)",
+            "◈  Однопроцесний режим (Single-Process Mode — менше RAM)",
             self.suite_cfg.single_process_mode,
             HitId::ToggleSingleProcess,
         );
@@ -1145,7 +1146,7 @@ impl LauncherApp {
         let f_lbl = Font::new("Segoe UI", 8.9);
         let lb = SolidBrush::new(Color::rgb(235, 232, 246));
         g.draw_string(
-            "🖥️  Цільовий монітор віджетів",
+            "▭  Цільовий монітор віджетів",
             &f_lbl,
             &lb,
             RectF::new(
@@ -1188,7 +1189,7 @@ impl LauncherApp {
             g,
             RectI::new(sys_r.x + self.s(14.0), btn_y, half_w, self.s(32.0)),
             HitId::CreateDesktopShortcut,
-            "📌  Створити ярлик на Столі",
+            "✦  Створити ярлик на Столі",
             true,
             false,
         );
@@ -1324,7 +1325,7 @@ impl LauncherApp {
             g,
             RectI::new(prof_r.x + self.s(14.0), prof_r.y + self.s(38.0), pb_w, self.s(32.0)),
             HitId::ExportProfile,
-            "📤  Експорт профілю (.json)",
+            "↗  Експорт профілю (.json)",
             true,
             false,
         );
@@ -1337,7 +1338,7 @@ impl LauncherApp {
                 self.s(32.0),
             ),
             HitId::ImportProfile,
-            "📥  Імпорт профілю (.json)",
+            "↙  Імпорт профілю (.json)",
             false,
             false,
         );
@@ -1629,7 +1630,7 @@ impl LauncherApp {
             g,
             RectI::new(r.x + half_w + self.s(12.0), y, half_w, self.s(38.0)),
             HitId::WidToggleShow,
-            "👁  Показати / Сховати",
+            "◎  Показати / Сховати",
             false,
             false,
         );
@@ -1905,7 +1906,7 @@ impl LauncherApp {
                 self.s(29.0),
             ),
             HitId::OpenWallpaperFolder,
-            "📂  Відкрити папку інтерактивних WebGL-шпалер Aether Nocturne",
+            "▤  Відкрити папку інтерактивних WebGL-шпалер Aether Nocturne",
             false,
             false,
         );
@@ -2939,10 +2940,34 @@ pub fn run_launcher(start_minimized: bool) {
 
     unsafe {
         let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+        let app_icon_big = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let app_icon_sm = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or(app_icon_big);
+
         let cls = to_wide("AetherSuiteLauncherWindowClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(launcher_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: app_icon_big,
             lpszClassName: PCWSTR(cls.as_ptr()),
             ..Default::default()
         };
@@ -2966,6 +2991,12 @@ pub fn run_launcher(start_minimized: bool) {
         .unwrap_or_default();
         if hwnd.0.is_null() {
             return;
+        }
+        if !app_icon_big.is_invalid() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon_big.0 as isize));
+        }
+        if !app_icon_sm.is_invalid() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon_sm.0 as isize));
         }
 
         let tray = build_suite_tray_icon().map(|hic| {
