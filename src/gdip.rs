@@ -569,6 +569,46 @@ impl Bitmap {
         }
     }
 
+    pub fn from_pargb_slice(width: i32, height: i32, pixels: &[u32]) -> Option<Self> {
+        if width <= 0 || height <= 0 || pixels.len() < (width * height) as usize {
+            return None;
+        }
+        let bmp = Self::new_with_format(width, height, PIXEL_FORMAT_32BPP_PARGB)?;
+        let rect = RectI::new(0, 0, width, height);
+        let mut bd = BitmapData {
+            width: 0,
+            height: 0,
+            stride: 0,
+            pixel_format: 0,
+            scan0: null_mut(),
+            reserved: 0,
+        };
+        unsafe {
+            if GdipBitmapLockBits(
+                bmp.ptr,
+                &rect,
+                IMAGE_LOCK_MODE_WRITE,
+                PIXEL_FORMAT_32BPP_PARGB,
+                &mut bd,
+            ) == 0
+            {
+                if !bd.scan0.is_null() {
+                    for row in 0..(height as usize) {
+                        let dst_row = (bd.scan0 as *mut u8)
+                            .offset((row as isize) * (bd.stride as isize))
+                            as *mut u32;
+                        let src_row = pixels.as_ptr().add(row * (width as usize));
+                        std::ptr::copy_nonoverlapping(src_row, dst_row, width as usize);
+                    }
+                }
+                let _ = GdipBitmapUnlockBits(bmp.ptr, &mut bd);
+                Some(bmp)
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         ensure_init();
         if bytes.is_empty() {

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering}
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::{Deserialize, Serialize};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Foundation::{AsyncActionCompletedHandler, AsyncStatus, IAsyncAction};
 use windows::Storage::StorageFile;
@@ -20,7 +19,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
-    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -28,12 +27,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, HHOOK, HICON, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
     MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::d2d_emoji::draw_color_emoji;
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
@@ -43,23 +43,25 @@ use crate::gdip::{
 use crate::smtc::{wait_winrt_op, MediaSnapshot, SmtcBridge};
 use crate::suite_ipc::{
     is_mutex_alive, is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
-    ACT_MODULE_QUIT, MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD, MSG_SUITE_QUIT_ALL,
-    MUTEX_LAUNCHER,
+    DashboardConfig, SuiteConfig, ACT_MODULE_QUIT, MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD,
+    MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MUTEX_LAUNCHER,
 };
 use crate::sys_controls::{
-    fetch_wttr_weather, get_laptop_brightness, get_master_volume, lock_workstation,
-    set_laptop_brightness, set_master_volume, suspend_system, toggle_master_mute, SystemTelemetry,
+    cycle_audio_output_device, fetch_weather_report, get_default_audio_device_name,
+    get_laptop_brightness, get_master_volume, get_radios_state, lock_workstation,
+    set_laptop_brightness, set_master_volume, suspend_system, toggle_master_mute, toggle_radio,
+    RadioSnapshot, SystemTelemetry, WeatherReport,
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, any_mouse_button_down, cursor_pos, exe_dir, get_system_dpi_scale,
-    is_fullscreen_game_or_video_active, my_pictures_dir, primary_screen_bounds,
-    primary_working_area, reg_read_hkcu_string, register_window_message, scale, set_dpi_aware,
-    shell_open_uri, spawn_dir_watcher, to_wide, unix_millis_stamp, LocalClock,
+    acquire_single_instance, add_months, any_mouse_button_down, apply_window_blur, cursor_pos,
+    exe_dir, get_window_dpi_scale, is_fullscreen_game_or_video_active, month_calendar_grid,
+    my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string, register_window_message,
+    resolve_target_monitor, scale, set_dpi_aware, shell_open_uri, spawn_dir_watcher, to_wide,
+    uk_month_full_name, unix_millis_stamp, LocalClock,
 };
 
 const HOTKEY_ID: i32 = 9077;
-const VK_S: u32 = 0x53;
 const WA_INACTIVE: usize = 0;
 
 // Timers
@@ -77,12 +79,6 @@ const WM_APP_WEATHER: u32 = WM_APP + 32;
 const WM_APP_ADAPTIVE_THEME: u32 = WM_APP + 33;
 const WM_APP_WE_FS_EVENT: u32 = WM_APP + 34;
 const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 35;
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct DashboardConfig {
-    theme_index: usize,
-}
 
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -115,6 +111,8 @@ struct LiveSample {
     vol_pct: i32,
     vol_muted: bool,
     bright_pct: Option<i32>,
+    radios: RadioSnapshot,
+    audio_device: String,
     media: MediaSnapshot,
 }
 
@@ -126,6 +124,9 @@ enum WorkerCmd {
     SetVol(i32),
     ToggleMute,
     SetBright(i32),
+    ToggleWifi,
+    ToggleBt,
+    CycleAudio,
 }
 
 #[allow(dead_code)]
@@ -142,11 +143,15 @@ struct DashApp {
     toggle_msg: u32,
     cfg_path: PathBuf,
     cfg: DashboardConfig,
+    suite_cfg: SuiteConfig,
     themes: [DashTheme; 6],
 
     hot_zone: HotZoneState,
     _tray: Option<TrayIcon>,
 
+    mon_index: usize,
+    mon_bounds: RectI,
+    mon_work_area: RectI,
     dpi: f32,
     pad: i32,
     card_w: i32,
@@ -175,21 +180,34 @@ struct DashApp {
     vol_pct: i32,
     vol_muted: bool,
     bright_pct: i32,
-    weather_text: String,
+    radios: RadioSnapshot,
+    audio_device: String,
+
+    weather: WeatherReport,
+    forecast_expanded: bool,
+    cal_expanded: bool,
+    cal_year: i32,
+    cal_month: i32,
+
     last_bright_write: Option<Instant>,
     eq_phase: f32,
 
     worker_tx: mpsc::Sender<WorkerCmd>,
     latest_live: Arc<Mutex<Option<LiveSample>>>,
-    latest_weather: Arc<Mutex<Option<String>>>,
+    latest_weather: Arc<Mutex<Option<Option<WeatherReport>>>>,
     latest_adaptive: Arc<Mutex<Option<DashTheme>>>,
 
+    r_weather_pill: RectI,
+    r_cal_area: RectI,
+    r_cal_prev: RectI,
+    r_cal_next: RectI,
     r_prev: RectI,
     r_play: RectI,
     r_next: RectI,
     r_vol_icon: RectI,
     r_vol_track: RectI,
     r_bright_track: RectI,
+    r_sys_toggles: [RectI; 3], // 0=Wi-Fi, 1=Bluetooth, 2=Audio output
     r_actions: [RectI; 4],
     r_themes: [RectI; 6],
     hover_id: i32,
@@ -208,6 +226,7 @@ struct DashApp {
 static DASH_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
 static TOGGLE_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static SUITE_RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
@@ -449,10 +468,12 @@ fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
         .map(|off| from + off)
 }
 
-fn read_active_wallpaper_file_from_config(cfg_path: &Path) -> Option<String> {
+fn read_active_wallpaper_file_from_config(cfg_path: &Path, monitor_idx: usize) -> Option<String> {
     let raw = std::fs::read_to_string(cfg_path).ok()?;
     let sw_idx = find_ascii_ci(&raw, "\"selectedwallpapers\"", 0).unwrap_or(0);
-    let mon_idx = find_ascii_ci(&raw, "\"Monitor0\"", sw_idx)?;
+    let mon_key = format!("\"Monitor{}\"", monitor_idx);
+    let mon_idx = find_ascii_ci(&raw, &mon_key, sw_idx)
+        .or_else(|| find_ascii_ci(&raw, "\"Monitor0\"", sw_idx))?;
     let f_idx = find_ascii_ci(&raw, "\"file\"", mon_idx)?;
     let after_file = &raw[f_idx + 6..];
     let colon = after_file.find(':')?;
@@ -828,8 +849,9 @@ impl DashApp {
 
     fn load_config(&mut self) {
         if let Ok(raw) = std::fs::read_to_string(&self.cfg_path) {
-            if let Ok(c) = serde_json::from_str::<DashboardConfig>(&raw) {
-                self.cfg.theme_index = c.theme_index.min(self.themes.len() - 1);
+            if let Ok(mut c) = serde_json::from_str::<DashboardConfig>(&raw) {
+                c.theme_index = c.theme_index.min(self.themes.len() - 1);
+                self.cfg = c;
                 return;
             }
         }
@@ -839,6 +861,96 @@ impl DashApp {
     fn save_config(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.cfg) {
             let _ = std::fs::write(&self.cfg_path, json);
+        }
+    }
+
+    fn apply_suite_settings(&mut self) {
+        self.suite_cfg = SuiteConfig::load();
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            let hk = self.suite_cfg.hotkey_dashboard;
+            if hk.vk != 0 {
+                let _ = RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_ID,
+                    HOT_KEY_MODIFIERS(hk.mods),
+                    hk.vk,
+                );
+            }
+        }
+        apply_window_blur(
+            self.hwnd,
+            self.suite_cfg.acrylic_blur_enabled,
+            true,
+            self.suite_cfg.acrylic_blur_opacity,
+        );
+        self.refresh_monitor_layout();
+        self.spawn_wallpaper_sync();
+    }
+
+    fn recalc_dimensions(&mut self) {
+        self.pad = self.s(16.0);
+        self.card_w = self.s(374.0);
+        let mut ch = self.s(596.0);
+        if self.forecast_expanded && !self.weather.forecast.is_empty() {
+            ch += self.s(82.0);
+        }
+        if self.cal_expanded {
+            ch += self.s(122.0);
+        }
+        // Clamp card height to fit monitor work area
+        let max_ch = (self.mon_work_area.height - self.s(28.0)).max(self.s(420.0));
+        self.card_h = ch.min(max_ch);
+        self.width = self.card_w + self.pad * 2;
+        self.height = self.card_h + self.pad * 2;
+        self.open_x = self.mon_work_area.right() - self.card_w - self.pad - self.s(14.0);
+        self.closed_x = self.mon_bounds.right() + self.s(12.0);
+        self.top_y = self.mon_work_area.top() + self.s(12.0) - self.pad;
+        CARD_L_ATOMIC.store(self.open_x + self.pad, Ordering::Relaxed);
+        CARD_T_ATOMIC.store(self.top_y + self.pad, Ordering::Relaxed);
+        CARD_R_ATOMIC.store(self.open_x + self.pad + self.card_w, Ordering::Relaxed);
+        CARD_B_ATOMIC.store(self.top_y + self.pad + self.card_h, Ordering::Relaxed);
+        self.back_buffer = None;
+    }
+
+    fn refresh_monitor_layout(&mut self) {
+        let mon = resolve_target_monitor(self.suite_cfg.target_monitor);
+        self.mon_index = mon.index;
+        self.mon_bounds = mon.bounds;
+        self.mon_work_area = mon.work_area;
+        self.dpi = mon.dpi_scale;
+        self.recalc_dimensions();
+
+        let hz_w = 18;
+        let hz_h = 14;
+        self.hot_zone.bounds = RectI::new(mon.bounds.right() - hz_w, mon.bounds.y, hz_w, hz_h);
+        if !self.hot_zone.hwnd.0.is_null() {
+            if let Some(ref b) = self.hot_zone.hit_bmp {
+                set_layered_bitmap(
+                    self.hot_zone.hwnd,
+                    b,
+                    self.hot_zone.bounds.x,
+                    self.hot_zone.bounds.y,
+                );
+            }
+        }
+    }
+
+    fn resize_and_redraw_open(&mut self) {
+        self.recalc_dimensions();
+        if self.is_open && !self.is_animating {
+            self.render_dashboard(self.open_x);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.open_x,
+                    self.top_y,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
     }
 
@@ -863,10 +975,11 @@ impl DashApp {
     fn spawn_weather_fetch(&self) {
         let hwnd_val = self.hwnd.0 as isize;
         let slot = Arc::clone(&self.latest_weather);
+        let manual_city = self.cfg.weather_city.clone();
         std::thread::spawn(move || {
-            let res = fetch_wttr_weather();
+            let res = fetch_weather_report(&manual_city);
             if let Ok(mut g) = slot.lock() {
-                *g = Some(res.unwrap_or_default());
+                *g = Some(res);
             }
             let target = HWND(hwnd_val as *mut std::ffi::c_void);
             unsafe {
@@ -889,12 +1002,13 @@ impl DashApp {
         let last_wp = Arc::clone(&self.last_synced_wallpaper);
         let adaptive_slot = Arc::clone(&self.latest_adaptive);
         let hwnd_val = self.hwnd.0 as isize;
+        let mon_idx = self.mon_index;
 
         std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            if let Some(active_file) = read_active_wallpaper_file_from_config(&cfg_path) {
+            if let Some(active_file) = read_active_wallpaper_file_from_config(&cfg_path, mon_idx) {
                 let changed = if let Ok(mut prev) = last_wp.lock() {
                     let diff = !prev.eq_ignore_ascii_case(&active_file);
                     *prev = active_file.clone();
@@ -988,16 +1102,7 @@ impl DashApp {
         if self.is_open && !self.is_animating {
             return;
         }
-        let wa = primary_working_area();
-        let mon = primary_screen_bounds();
-        self.open_x = wa.right() - self.card_w - self.pad - self.s(14.0);
-        self.closed_x = mon.right() + self.s(12.0);
-        self.top_y = wa.top() + self.s(12.0) - self.pad;
-
-        CARD_L_ATOMIC.store(self.open_x + self.pad, Ordering::Relaxed);
-        CARD_T_ATOMIC.store(self.top_y + self.pad, Ordering::Relaxed);
-        CARD_R_ATOMIC.store(self.open_x + self.pad + self.card_w, Ordering::Relaxed);
-        CARD_B_ATOMIC.store(self.top_y + self.pad + self.card_h, Ordering::Relaxed);
+        self.refresh_monitor_layout();
 
         let (v, m) = get_master_volume();
         self.vol_pct = v;
@@ -1200,8 +1305,19 @@ impl DashApp {
                 self.draw_header_and_weather(&g, &th, mx, y, mw);
                 y += self.s(54.0);
 
-                self.draw_week_calendar(&g, &th, RectI::new(mx, y, mw, self.s(54.0)));
-                y += self.s(64.0);
+                if self.forecast_expanded && !self.weather.forecast.is_empty() {
+                    self.draw_forecast_card(&g, &th, RectI::new(mx, y, mw, self.s(74.0)));
+                    y += self.s(82.0);
+                }
+
+                if self.cal_expanded {
+                    let cal_h = self.s(176.0);
+                    self.draw_month_calendar(&g, &th, RectI::new(mx, y, mw, cal_h));
+                    y += cal_h + self.s(10.0);
+                } else {
+                    self.draw_week_calendar(&g, &th, RectI::new(mx, y, mw, self.s(54.0)));
+                    y += self.s(64.0);
+                }
 
                 self.draw_media_card(&g, &th, RectI::new(mx, y, mw, self.s(96.0)));
                 y += self.s(106.0);
@@ -1210,7 +1326,10 @@ impl DashApp {
                 y += self.s(96.0);
 
                 self.draw_sliders_card(&g, &th, RectI::new(mx, y, mw, self.s(88.0)));
-                y += self.s(98.0);
+                y += self.s(96.0);
+
+                self.draw_sys_toggles_row(&g, &th, RectI::new(mx, y, mw, self.s(36.0)));
+                y += self.s(44.0);
 
                 self.draw_quick_actions(&g, RectI::new(mx, y, mw, self.s(68.0)));
                 y += self.s(76.0);
@@ -1258,11 +1377,11 @@ impl DashApp {
         }
     }
 
-    fn draw_header_and_weather(&self, g: &Graphics, th: &DashTheme, x: i32, y: i32, w: i32) {
+    fn draw_header_and_weather(&mut self, g: &Graphics, th: &DashTheme, x: i32, y: i32, w: i32) {
         let clock = LocalClock::now();
         let f_time = Font::new("Segoe UI Light", 21.0);
         let f_date = Font::new("Segoe UI", 8.5);
-        let f_weath = Font::new("Segoe UI Semibold", 8.2);
+        let f_weath = Font::new("Segoe UI Semibold", 8.0);
         let wb = SolidBrush::new(Color::WHITE);
         let sub_b = SolidBrush::new(Color::argb(205, 224, 238, 255));
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
@@ -1294,28 +1413,112 @@ impl DashApp {
         );
 
         let wp = RectI::new(
-            x + w - self.s(156.0),
+            x + w - self.s(166.0),
             y + self.s(6.0),
-            self.s(156.0),
+            self.s(166.0),
             self.s(30.0),
         );
+        self.r_weather_pill = wp;
         self.draw_sub_glass(g, th, wp, self.s(15.0));
+        if self.hover_id == 30 {
+            if let Some(hp) = GraphicsPath::round_rect(wp, self.s(15.0)) {
+                let hb = SolidBrush::new(Color::argb(32, 255, 255, 255));
+                g.fill_path(&hb, &hp);
+            }
+        }
+        let ico_r = RectI::new(wp.x + self.s(8.0), wp.y + self.s(5.0), self.s(20.0), self.s(20.0));
+        if !draw_color_emoji(g, &self.weather.emoji, ico_r) {
+            let fe = Font::new("Segoe UI Symbol", 10.0);
+            g.draw_string(&self.weather.emoji, &fe, &wb, RectF::from_rect(ico_r), &sf_c);
+        }
+        let chevron = if self.weather.forecast.is_empty() {
+            ""
+        } else if self.forecast_expanded {
+            " ▴"
+        } else {
+            " ▾"
+        };
         g.draw_string(
-            &format!("☁ {}", self.weather_text),
+            &format!("{}{}", self.weather.summary, chevron),
             &f_weath,
             &wb,
             RectF::new(
-                (wp.x + self.s(8.0)) as f32,
+                (ico_r.right() + self.s(3.0)) as f32,
                 wp.y as f32,
-                (wp.width - self.s(16.0)) as f32,
+                (wp.right() - ico_r.right() - self.s(10.0)) as f32,
                 wp.height as f32,
             ),
-            &sf_c,
+            &sf_l,
         );
     }
 
-    fn draw_week_calendar(&self, g: &Graphics, th: &DashTheme, r: RectI) {
+    fn draw_forecast_card(&self, g: &Graphics, th: &DashTheme, r: RectI) {
         self.draw_sub_glass(g, th, r, self.s(14.0));
+        let f_hdr = Font::new("Segoe UI Semibold", 7.4);
+        let f_day = Font::new("Segoe UI Semibold", 7.6);
+        let f_val = Font::new("Segoe UI", 7.2);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+        let wb = SolidBrush::new(Color::WHITE);
+        let sub = SolidBrush::new(th.text_sub);
+
+        let title = if self.weather.city.is_empty() {
+            "Прогноз на 3 дні (Open-Meteo)".to_string()
+        } else {
+            format!("{} • Прогноз на 3 дні", self.weather.city)
+        };
+        g.draw_string(
+            &title,
+            &f_hdr,
+            &sub,
+            RectF::new(
+                (r.x + self.s(12.0)) as f32,
+                (r.y + self.s(4.0)) as f32,
+                (r.width - self.s(24.0)) as f32,
+                self.s(15.0) as f32,
+            ),
+            &sf_l,
+        );
+
+        let n = self.weather.forecast.len().min(3);
+        if n == 0 {
+            return;
+        }
+        let col_w = (r.width - self.s(16.0)) / (n as i32);
+        for (i, (day_lbl, em, desc)) in self.weather.forecast.iter().take(3).enumerate() {
+            let cx = r.x + self.s(8.0) + (i as i32) * col_w;
+            g.draw_string(
+                day_lbl,
+                &f_day,
+                &wb,
+                RectF::new(cx as f32, (r.y + self.s(20.0)) as f32, col_w as f32, self.s(14.0) as f32),
+                &sf_c,
+            );
+            let er = RectI::new(cx + (col_w - self.s(18.0)) / 2, r.y + self.s(34.0), self.s(18.0), self.s(18.0));
+            if !draw_color_emoji(g, em, er) {
+                g.draw_string(em, &f_day, &wb, RectF::from_rect(er), &sf_c);
+            }
+            g.draw_string(
+                desc,
+                &f_val,
+                &sub,
+                RectF::new(cx as f32, (r.y + self.s(54.0)) as f32, col_w as f32, self.s(15.0) as f32),
+                &sf_c,
+            );
+        }
+    }
+
+    fn draw_week_calendar(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.r_cal_area = r;
+        self.r_cal_prev = RectI::empty();
+        self.r_cal_next = RectI::empty();
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        if self.hover_id == 31 {
+            if let Some(hp) = GraphicsPath::round_rect(r, self.s(14.0)) {
+                let hb = SolidBrush::new(Color::argb(20, 255, 255, 255));
+                g.fill_path(&hb, &hp);
+            }
+        }
         let days = LocalClock::now().week_days_mon_to_sun();
         const SHORT_UK: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
 
@@ -1379,6 +1582,99 @@ impl DashApp {
                     cell.width as f32,
                     self.s(22.0) as f32,
                 ),
+                &sf_c,
+            );
+        }
+    }
+
+    fn draw_month_calendar(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        self.draw_sub_glass(g, th, r, self.s(14.0));
+        const SHORT_UK: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
+
+        let hdr_h = self.s(26.0);
+        let nav_w = self.s(28.0);
+        self.r_cal_prev = RectI::new(r.x + self.s(8.0), r.y + self.s(4.0), nav_w, hdr_h - self.s(4.0));
+        self.r_cal_next = RectI::new(r.right() - self.s(8.0) - nav_w, r.y + self.s(4.0), nav_w, hdr_h - self.s(4.0));
+        self.r_cal_area = RectI::new(
+            self.r_cal_prev.right() + self.s(4.0),
+            r.y + self.s(4.0),
+            self.r_cal_next.left() - self.r_cal_prev.right() - self.s(8.0),
+            hdr_h - self.s(4.0),
+        );
+
+        let f_hdr = Font::new("Segoe UI Semibold", 8.6);
+        let f_dow = Font::new("Segoe UI Semibold", 7.2);
+        let f_day = Font::new("Segoe UI", 8.0);
+        let f_day_b = Font::new("Segoe UI Semibold", 8.2);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let wb = SolidBrush::new(Color::WHITE);
+        let sub = SolidBrush::new(th.text_sub);
+        let dim = SolidBrush::new(Color::argb(95, 200, 218, 240));
+
+        for (btn_id, br, lbl) in [(32, self.r_cal_prev, "‹"), (33, self.r_cal_next, "›")] {
+            if self.hover_id == btn_id {
+                if let Some(p) = GraphicsPath::round_rect(br, self.s(7.0)) {
+                    let hb = SolidBrush::new(Color::argb(46, 255, 255, 255));
+                    g.fill_path(&hb, &p);
+                }
+            }
+            g.draw_string(lbl, &f_hdr, &wb, RectF::from_rect(br), &sf_c);
+        }
+
+        if self.hover_id == 31 {
+            if let Some(p) = GraphicsPath::round_rect(self.r_cal_area, self.s(7.0)) {
+                let hb = SolidBrush::new(Color::argb(30, 255, 255, 255));
+                g.fill_path(&hb, &p);
+            }
+        }
+        let title = format!("{} {} ▴", uk_month_full_name(self.cal_month), self.cal_year);
+        g.draw_string(&title, &f_hdr, &wb, RectF::from_rect(self.r_cal_area), &sf_c);
+
+        let col_w = (r.width - self.s(14.0)) / 7;
+        let dow_y = r.y + hdr_h + self.s(2.0);
+        for (i, &lbl) in SHORT_UK.iter().enumerate() {
+            let cx = r.x + self.s(7.0) + (i as i32) * col_w;
+            g.draw_string(
+                lbl,
+                &f_dow,
+                &sub,
+                RectF::new(cx as f32, dow_y as f32, col_w as f32, self.s(15.0) as f32),
+                &sf_c,
+            );
+        }
+
+        let cells = month_calendar_grid(self.cal_year, self.cal_month);
+        let grid_top = dow_y + self.s(16.0);
+        let row_h = ((r.bottom() - grid_top - self.s(6.0)) / 6).max(self.s(18.0));
+        for (idx, &(d, in_month, is_today)) in cells.iter().enumerate() {
+            let row = (idx / 7) as i32;
+            let col = (idx % 7) as i32;
+            let cx = r.x + self.s(7.0) + col * col_w;
+            let cy = grid_top + row * row_h;
+            let cr = RectI::new(cx + self.s(4.0), cy + self.s(1.0), col_w - self.s(8.0), row_h - self.s(2.0));
+            if is_today {
+                if let Some(tp) = GraphicsPath::round_rect(cr, self.s(7.0)) {
+                    let tb = LinearGradientBrush::new_i(
+                        PointI::new(cr.x, cr.y),
+                        PointI::new(cr.right(), cr.bottom()),
+                        th.accent1,
+                        th.accent2,
+                    );
+                    g.fill_path(&tb, &tp);
+                }
+            }
+            let br_txt = if is_today {
+                &wb
+            } else if in_month {
+                &wb
+            } else {
+                &dim
+            };
+            g.draw_string(
+                &d.to_string(),
+                if is_today { &f_day_b } else { &f_day },
+                br_txt,
+                RectF::from_rect(cr),
                 &sf_c,
             );
         }
@@ -1671,7 +1967,7 @@ impl DashApp {
             br.width - self.s(74.0),
             self.s(8.0),
         );
-        self.draw_slider_row(g, th, br, "☀", self.bright_pct, self.r_bright_track, false);
+        self.draw_slider_row(g, th, br, "☀️", self.bright_pct, self.r_bright_track, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1697,19 +1993,22 @@ impl DashApp {
                 RectI::new(row_r.x, row_r.y + self.s(2.0), self.s(24.0), self.s(24.0)),
             );
         }
-        let gb = SolidBrush::new(Color::WHITE);
-        g.draw_string(
-            glyph,
-            &f_g,
-            &gb,
-            RectF::new(
-                row_r.x as f32,
-                row_r.y as f32,
-                self.s(24.0) as f32,
-                row_r.height as f32,
-            ),
-            &sf_c,
-        );
+        let ico_r = RectI::new(row_r.x + self.s(2.0), row_r.y + (row_r.height - self.s(20.0)) / 2, self.s(20.0), self.s(20.0));
+        if !draw_color_emoji(g, glyph, ico_r) {
+            let gb = SolidBrush::new(Color::WHITE);
+            g.draw_string(
+                glyph,
+                &f_g,
+                &gb,
+                RectF::new(
+                    row_r.x as f32,
+                    row_r.y as f32,
+                    self.s(24.0) as f32,
+                    row_r.height as f32,
+                ),
+                &sf_c,
+            );
+        }
 
         if let Some(tp) = GraphicsPath::round_rect(track, track.height / 2) {
             let tb = SolidBrush::new(Color::argb(46, 255, 255, 255));
@@ -1752,8 +2051,93 @@ impl DashApp {
         );
     }
 
+    fn draw_sys_toggles_row(&mut self, g: &Graphics, th: &DashTheme, r: RectI) {
+        let gap = self.s(8.0);
+        let w_wifi = self.s(88.0);
+        let w_bt = self.s(84.0);
+        let w_audio = (r.width - w_wifi - w_bt - gap * 2).max(self.s(90.0));
+
+        let pills = [
+            (
+                RectI::new(r.x, r.y, w_wifi, r.height),
+                "📶",
+                "Wi-Fi",
+                self.radios.wifi_on,
+                40,
+            ),
+            (
+                RectI::new(r.x + w_wifi + gap, r.y, w_bt, r.height),
+                "ᛒ",
+                "BT",
+                self.radios.bt_on,
+                41,
+            ),
+            (
+                RectI::new(r.x + w_wifi + w_bt + gap * 2, r.y, w_audio, r.height),
+                "🎧",
+                self.audio_device.as_str(),
+                false,
+                42,
+            ),
+        ];
+
+        let f_lbl = Font::new("Segoe UI Semibold", 7.8);
+        let f_sym = Font::new("Segoe UI Symbol", 9.5);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+
+        for (i, (pr, glyph, lbl, active, hid)) in pills.iter().enumerate() {
+            self.r_sys_toggles[i] = *pr;
+            let hov = self.hover_id == *hid;
+
+            if let Some(p) = GraphicsPath::round_rect(*pr, self.s(12.0)) {
+                if *active {
+                    let bg = LinearGradientBrush::new_i(
+                        PointI::new(pr.x, pr.y),
+                        PointI::new(pr.right(), pr.bottom()),
+                        Color::argb(if hov { 155 } else { 125 }, th.accent1.r(), th.accent1.g(), th.accent1.b()),
+                        Color::argb(if hov { 115 } else { 80 }, th.accent2.r(), th.accent2.g(), th.accent2.b()),
+                    );
+                    g.fill_path(&bg, &p);
+                    let rim = Pen::new(Color::argb(195, 255, 255, 255), 1.0);
+                    g.draw_path(&rim, &p);
+                } else {
+                    let bg = LinearGradientBrush::new_i(
+                        PointI::new(pr.x, pr.y),
+                        PointI::new(pr.x, pr.bottom()),
+                        Color::argb(if hov { 72 } else { 36 }, 255, 255, 255),
+                        Color::argb(if hov { 34 } else { 14 }, 200, 228, 255),
+                    );
+                    g.fill_path(&bg, &p);
+                    let rim = Pen::new(Color::argb(if hov { 165 } else { 78 }, 255, 255, 255), 1.0);
+                    g.draw_path(&rim, &p);
+                }
+            }
+
+            let ico_r = RectI::new(pr.x + self.s(8.0), pr.y + (pr.height - self.s(18.0)) / 2, self.s(18.0), self.s(18.0));
+            let is_emoji = *glyph != "ᛒ";
+            if !is_emoji || !draw_color_emoji(g, glyph, ico_r) {
+                let sb = SolidBrush::new(if *active { Color::WHITE } else { Color::rgb(175, 215, 255) });
+                g.draw_string(glyph, &f_sym, &sb, RectF::from_rect(ico_r), &sf_c);
+            }
+            let tb = SolidBrush::new(if *active { Color::WHITE } else { Color::argb(232, 235, 246, 255) });
+            g.draw_string(
+                lbl,
+                &f_lbl,
+                &tb,
+                RectF::new(
+                    (ico_r.right() + self.s(4.0)) as f32,
+                    pr.y as f32,
+                    (pr.right() - ico_r.right() - self.s(8.0)) as f32,
+                    pr.height as f32,
+                ),
+                &sf_l,
+            );
+        }
+    }
+
     fn draw_quick_actions(&mut self, g: &Graphics, r: RectI) {
-        const GLYPHS: [&str; 4] = ["✂", "⊞", "🔒", "☾"];
+        const GLYPHS: [&str; 4] = ["✂️", "⊞", "🔒", "🌙"];
         const LABELS: [&str; 4] = ["Скрин", "Стіл 2.0", "Блок", "Сон"];
         let gap = self.s(9.0);
         let tw = (r.width - gap * 3) / 4;
@@ -1781,18 +2165,27 @@ impl DashApp {
                 g.draw_path(&rim, &tp);
             }
 
-            g.draw_string(
-                GLYPHS[i],
-                &f_g,
-                &gb,
-                RectF::new(
-                    tile.x as f32,
-                    (tile.y + self.s(8.0)) as f32,
-                    tile.width as f32,
-                    self.s(28.0) as f32,
-                ),
-                &sf_c,
+            let ico_r = RectI::new(
+                tile.x + (tile.width - self.s(24.0)) / 2,
+                tile.y + self.s(10.0),
+                self.s(24.0),
+                self.s(24.0),
             );
+            let use_d2d = i != 1;
+            if !use_d2d || !draw_color_emoji(g, GLYPHS[i], ico_r) {
+                g.draw_string(
+                    GLYPHS[i],
+                    &f_g,
+                    &gb,
+                    RectF::new(
+                        tile.x as f32,
+                        (tile.y + self.s(8.0)) as f32,
+                        tile.width as f32,
+                        self.s(28.0) as f32,
+                    ),
+                    &sf_c,
+                );
+            }
             g.draw_string(
                 LABELS[i],
                 &f_l,
@@ -1878,6 +2271,18 @@ impl DashApp {
     }
 
     fn hit_test(&self, pt: PointI) -> i32 {
+        if self.r_weather_pill.contains_pt(pt) {
+            return 30;
+        }
+        if !self.r_cal_prev.is_empty() && self.r_cal_prev.contains_pt(pt) {
+            return 32;
+        }
+        if !self.r_cal_next.is_empty() && self.r_cal_next.contains_pt(pt) {
+            return 33;
+        }
+        if self.r_cal_area.contains_pt(pt) {
+            return 31;
+        }
         if self.r_prev.contains_pt(pt) {
             return 1;
         }
@@ -1889,6 +2294,11 @@ impl DashApp {
         }
         if self.r_vol_icon.contains_pt(pt) {
             return 4;
+        }
+        for i in 0..3 {
+            if self.r_sys_toggles[i].contains_pt(pt) {
+                return 40 + i as i32;
+            }
         }
         for i in 0..4 {
             if self.r_actions[i].contains_pt(pt) {
@@ -2032,7 +2442,7 @@ unsafe extern "system" fn hotzone_wnd_proc(
                     if any_mouse_button_down() {
                         return;
                     }
-                    if is_fullscreen_game_or_video_active(app.hwnd, hwnd) {
+                    if is_fullscreen_game_or_video_active(app.hwnd, hwnd, app.mon_bounds) {
                         return;
                     }
                     app.slide_open();
@@ -2128,6 +2538,10 @@ unsafe extern "system" fn dash_wnd_proc(
                             app.bright_pct = br;
                         }
                     }
+                    app.radios = s.radios;
+                    if !s.audio_device.is_empty() {
+                        app.audio_device = s.audio_device;
+                    }
                     let changed = s.media.track_key != app.media.track_key;
                     let thumb = s.media.thumb_bytes.clone();
                     app.media = s.media;
@@ -2145,14 +2559,14 @@ unsafe extern "system" fn dash_wnd_proc(
         WM_APP_WEATHER => {
             with_app(|app| {
                 let res = app.latest_weather.lock().ok().and_then(|mut g| g.take());
-                if let Some(txt) = res {
-                    if !txt.is_empty() {
-                        app.weather_text = txt;
-                    } else if app.weather_text == "Завантаження..." {
-                        app.weather_text = "Погода офлайн".to_string();
+                if let Some(opt_rep) = res {
+                    if let Some(rep) = opt_rep {
+                        app.weather = rep;
+                    } else if app.weather.summary == "Завантаження..." {
+                        app.weather.summary = "Погода офлайн".to_string();
                     }
                     if app.is_open && !app.is_animating {
-                        app.render_dashboard(app.open_x);
+                        app.resize_and_redraw_open();
                     }
                 }
             });
@@ -2349,7 +2763,61 @@ unsafe extern "system" fn dash_wnd_proc(
                     20..=25 => {
                         app.select_theme((h - 20) as usize);
                     }
+                    30 => {
+                        if app.weather.forecast.is_empty() {
+                            app.weather.summary = "Оновлення...".to_string();
+                            app.render_dashboard(app.open_x);
+                            app.spawn_weather_fetch();
+                        } else {
+                            app.forecast_expanded = !app.forecast_expanded;
+                            app.resize_and_redraw_open();
+                        }
+                    }
+                    31 => {
+                        if !app.cal_expanded {
+                            let now = LocalClock::now();
+                            app.cal_year = now.year as i32;
+                            app.cal_month = now.month as i32;
+                        }
+                        app.cal_expanded = !app.cal_expanded;
+                        app.resize_and_redraw_open();
+                    }
+                    32 => {
+                        let (ny, nm) = add_months(app.cal_year, app.cal_month, -1);
+                        app.cal_year = ny;
+                        app.cal_month = nm;
+                        app.render_dashboard(app.open_x);
+                    }
+                    33 => {
+                        let (ny, nm) = add_months(app.cal_year, app.cal_month, 1);
+                        app.cal_year = ny;
+                        app.cal_month = nm;
+                        app.render_dashboard(app.open_x);
+                    }
+                    40 => {
+                        app.radios.wifi_on = !app.radios.wifi_on;
+                        app.render_dashboard(app.open_x);
+                        let _ = app.worker_tx.send(WorkerCmd::ToggleWifi);
+                    }
+                    41 => {
+                        app.radios.bt_on = !app.radios.bt_on;
+                        app.render_dashboard(app.open_x);
+                        let _ = app.worker_tx.send(WorkerCmd::ToggleBt);
+                    }
+                    42 => {
+                        let _ = app.worker_tx.send(WorkerCmd::CycleAudio);
+                    }
                     _ => {}
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                app.dpi = get_window_dpi_scale(hwnd);
+                app.refresh_monitor_layout();
+                if app.is_open && !app.is_animating {
+                    app.resize_and_redraw_open();
                 }
             });
             return LRESULT(0);
@@ -2387,9 +2855,24 @@ unsafe extern "system" fn dash_wnd_proc(
             let rm = RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
             if rm != 0 && msg == rm {
                 with_app(|app| {
+                    let prev_city = app.cfg.weather_city.clone();
                     app.load_config();
+                    if app.cfg.weather_city != prev_city {
+                        app.weather.summary = "Оновлення...".to_string();
+                        app.spawn_weather_fetch();
+                    }
                     if app.is_open && !app.is_animating {
                         app.render_dashboard(app.open_x);
+                    }
+                });
+                return LRESULT(0);
+            }
+            let srm = SUITE_RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
+            if srm != 0 && msg == srm {
+                with_app(|app| {
+                    app.apply_suite_settings();
+                    if app.is_open && !app.is_animating {
+                        app.resize_and_redraw_open();
                     }
                 });
                 return LRESULT(0);
@@ -2420,6 +2903,10 @@ pub fn run() {
         return;
     };
     RELOAD_MSG_ATOMIC.store(register_window_message(MSG_DASHBOARD_RELOAD), Ordering::Relaxed);
+    SUITE_RELOAD_MSG_ATOMIC.store(
+        register_window_message(MSG_SUITE_CONFIG_RELOAD),
+        Ordering::Relaxed,
+    );
     ACTION_MSG_ATOMIC.store(register_window_message(MSG_DASHBOARD_ACTION), Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
 
@@ -2427,14 +2914,16 @@ pub fn run() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let dpi = get_system_dpi_scale();
+    let suite_cfg = SuiteConfig::load();
+    let target_mon = resolve_target_monitor(suite_cfg.target_monitor);
+    let dpi = target_mon.dpi_scale;
     let base_dir = exe_dir();
-    let wa = primary_working_area();
-    let mon = primary_screen_bounds();
+    let wa = target_mon.work_area;
+    let mon = target_mon.bounds;
 
     let pad = scale(16.0, dpi);
     let card_w = scale(374.0, dpi);
-    let card_h = scale(550.0, dpi);
+    let card_h = scale(596.0, dpi);
     let total_w = card_w + pad * 2;
     let total_h = card_h + pad * 2;
     let open_x = wa.right() - card_w - pad - scale(14.0, dpi);
@@ -2485,13 +2974,22 @@ pub fn run() {
         DASH_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Relaxed);
         TOGGLE_MSG_ATOMIC.store(instance_guard.toggle_msg, Ordering::Relaxed);
 
-        let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, VK_S);
+        let hk = suite_cfg.hotkey_dashboard;
+        if hk.vk != 0 {
+            let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
+        }
+        apply_window_blur(
+            hwnd,
+            suite_cfg.acrylic_blur_enabled,
+            true,
+            suite_cfg.acrylic_blur_opacity,
+        );
         let _ = ShowWindow(hwnd, SW_HIDE);
 
         // Top-right corner 18x14 invisible hot-zone
         let hz_w = 18;
         let hz_h = 14;
-        let hz_bounds = RectI::new(mon.right() - hz_w, 0, hz_w, hz_h);
+        let hz_bounds = RectI::new(mon.right() - hz_w, mon.y, hz_w, hz_h);
         let hz_title = to_wide("");
         let hz_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -2545,6 +3043,9 @@ pub fn run() {
             let mut smtc = SmtcBridge::new(true);
             let mut sys = SystemTelemetry::new();
             sys.sample();
+            let mut last_radios = get_radios_state();
+            let mut last_audio = get_default_audio_device_name();
+            let mut sample_tick: u32 = 0;
 
             while let Ok(cmd) = worker_rx.recv() {
                 match cmd {
@@ -2560,6 +3061,23 @@ pub fn run() {
                         set_laptop_brightness(b);
                         continue;
                     }
+                    WorkerCmd::ToggleWifi => {
+                        toggle_radio(true);
+                        std::thread::sleep(Duration::from_millis(220));
+                        last_radios = get_radios_state();
+                    }
+                    WorkerCmd::ToggleBt => {
+                        toggle_radio(false);
+                        std::thread::sleep(Duration::from_millis(220));
+                        last_radios = get_radios_state();
+                    }
+                    WorkerCmd::CycleAudio => {
+                        if let Some(next_name) = cycle_audio_output_device() {
+                            last_audio = next_name;
+                        } else {
+                            last_audio = get_default_audio_device_name();
+                        }
+                    }
                     WorkerCmd::Prev => {
                         smtc.prev_track();
                         std::thread::sleep(Duration::from_millis(180));
@@ -2572,7 +3090,13 @@ pub fn run() {
                         smtc.next_track();
                         std::thread::sleep(Duration::from_millis(180));
                     }
-                    WorkerCmd::Sample { .. } => {}
+                    WorkerCmd::Sample { .. } => {
+                        sample_tick = sample_tick.wrapping_add(1);
+                        if sample_tick % 3 == 1 {
+                            last_radios = get_radios_state();
+                            last_audio = get_default_audio_device_name();
+                        }
+                    }
                 }
 
                 let read_br = match cmd {
@@ -2598,6 +3122,8 @@ pub fn run() {
                         vol_pct,
                         vol_muted,
                         bright_pct,
+                        radios: last_radios,
+                        audio_device: last_audio.clone(),
                         media,
                     });
                 }
@@ -2612,12 +3138,14 @@ pub fn run() {
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        let now_clk = LocalClock::now();
 
         let mut app = DashApp {
             hwnd,
             toggle_msg: instance_guard.toggle_msg,
             cfg_path: base_dir.join("dashboard_config.json"),
             cfg: DashboardConfig::default(),
+            suite_cfg,
             themes: build_themes(),
             hot_zone: HotZoneState {
                 hwnd: hz_hwnd,
@@ -2626,6 +3154,9 @@ pub fn run() {
                 tracking_mouse: false,
             },
             _tray: tray,
+            mon_index: target_mon.index,
+            mon_bounds: mon,
+            mon_work_area: wa,
             dpi,
             pad,
             card_w,
@@ -2650,19 +3181,35 @@ pub fn run() {
             vol_pct: 50,
             vol_muted: false,
             bright_pct: 75,
-            weather_text: "Завантаження...".to_string(),
+            radios: RadioSnapshot::default(),
+            audio_device: "Аудіо".to_string(),
+            weather: WeatherReport {
+                emoji: "☁️".to_string(),
+                summary: "Завантаження...".to_string(),
+                city: String::new(),
+                forecast: Vec::new(),
+            },
+            forecast_expanded: false,
+            cal_expanded: false,
+            cal_year: now_clk.year as i32,
+            cal_month: now_clk.month as i32,
             last_bright_write: None,
             eq_phase: 0.0,
             worker_tx,
             latest_live,
             latest_weather: Arc::new(Mutex::new(None)),
             latest_adaptive: Arc::new(Mutex::new(None)),
+            r_weather_pill: RectI::empty(),
+            r_cal_area: RectI::empty(),
+            r_cal_prev: RectI::empty(),
+            r_cal_next: RectI::empty(),
             r_prev: RectI::empty(),
             r_play: RectI::empty(),
             r_next: RectI::empty(),
             r_vol_icon: RectI::empty(),
             r_vol_track: RectI::empty(),
             r_bright_track: RectI::empty(),
+            r_sys_toggles: [RectI::empty(); 3],
             r_actions: [RectI::empty(); 4],
             r_themes: [RectI::empty(); 6],
             hover_id: 0,
@@ -2696,11 +3243,15 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
 
+        DASH_HWND_ATOMIC.store(0, Ordering::Relaxed);
         with_app(|app| {
             app.remove_outside_click_hook();
             if !app.hot_zone.hwnd.0.is_null() {
                 let _ = DestroyWindow(app.hot_zone.hwnd);
             }
+        });
+        APP.with(|cell| {
+            *cell.borrow_mut() = None;
         });
     }
 }

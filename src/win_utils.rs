@@ -1,45 +1,67 @@
-//! Shared Win32 windowing, DPI, Z-order desktop detection, registry autostart,
-//! single-instance mutex, file watching, and local calendar utilities.
+//! Shared Win32 windowing, Per-Monitor DPI v2, multi-monitor enumeration, DWM Acrylic blur,
+//! Z-order desktop detection, Explorer context menu, Recycle Bin, file dialogs, registry autostart,
+//! single-instance mutex, file watching, hotkey formatting, and calendar utilities.
 
 #![allow(dead_code)]
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, LPARAM,
-    MAX_PATH, RECT, SYSTEMTIME, WPARAM,
+    MAX_PATH, POINT, RECT, SYSTEMTIME, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, HDC,
+    HMONITOR, LOGPIXELSX, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, GetAsyncKeyState, KEYEVENTF_KEYUP, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    VK_SHIFT,
 };
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
-    SHGetFolderPathW, SHQueryUserNotificationState, ShellExecuteW, CSIDL_COMMON_DESKTOPDIRECTORY,
-    CSIDL_DESKTOPDIRECTORY, CSIDL_MYPICTURES, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    FileOpenDialog, FileSaveDialog, IContextMenu, IFileOpenDialog, IFileSaveDialog, IShellFolder,
+    SHBindToParent, SHFileOperationW, SHGetFolderPathW, SHParseDisplayName,
+    SHQueryUserNotificationState, ShellExecuteW, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_DESKTOPDIRECTORY, CSIDL_MYPICTURES, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, IsIconic,
-    IsWindowVisible, PostMessageW, RegisterWindowMessageW, SendMessageW, SetProcessDPIAware,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL, WM_COMMAND, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    CreatePopupMenu, DestroyMenu, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
+    SendMessageW, SetForegroundWindow, SetProcessDPIAware, SystemParametersInfoW, TrackPopupMenu,
+    GWL_EXSTYLE, HWND_BROADCAST, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::gdip::{PointI, RectI};
@@ -67,9 +89,13 @@ pub fn exe_path_string() -> String {
         .unwrap_or_default()
 }
 
+// --- Per-Monitor DPI v2 & Multi-Monitor ---
+
 pub fn set_dpi_aware() {
     unsafe {
-        let _ = SetProcessDPIAware();
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDPIAware();
+        }
     }
 }
 
@@ -86,9 +112,128 @@ pub fn get_system_dpi_scale() -> f32 {
     }
 }
 
+pub fn get_window_dpi_scale(hwnd: HWND) -> f32 {
+    if hwnd.0.is_null() {
+        return get_system_dpi_scale();
+    }
+    unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d > 0 {
+            d as f32 / 96.0
+        } else {
+            get_system_dpi_scale()
+        }
+    }
+}
+
 #[inline]
 pub fn scale(v: f32, dpi: f32) -> i32 {
     (v * dpi).round() as i32
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub bounds: RectI,
+    pub work_area: RectI,
+    pub dpi_scale: f32,
+    pub is_primary: bool,
+    pub hmon_raw: isize,
+}
+
+fn monitor_info_from_hmon(hmon: HMONITOR, index: usize) -> Option<MonitorInfo> {
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
+            return None;
+        }
+        let r = mi.monitorInfo.rcMonitor;
+        let w = mi.monitorInfo.rcWork;
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let dpi_scale = if dpi_x > 0 {
+            dpi_x as f32 / 96.0
+        } else {
+            get_system_dpi_scale()
+        };
+        Some(MonitorInfo {
+            index,
+            bounds: RectI::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
+            work_area: RectI::new(w.left, w.top, w.right - w.left, w.bottom - w.top),
+            dpi_scale,
+            is_primary: (mi.monitorInfo.dwFlags & 1) != 0,
+            hmon_raw: hmon.0 as isize,
+        })
+    }
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+        let idx = list.len();
+        if let Some(info) = monitor_info_from_hmon(hmon, idx) {
+            list.push(info);
+        }
+        BOOL(1)
+    }
+
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(MonitorInfo {
+            index: 0,
+            bounds: primary_screen_bounds(),
+            work_area: primary_working_area(),
+            dpi_scale: get_system_dpi_scale(),
+            is_primary: true,
+            hmon_raw: 0,
+        });
+    } else {
+        // Put primary monitor first at index 0 for predictable numbering (Monitor0 = primary)
+        if let Some(pos) = list.iter().position(|m| m.is_primary) {
+            if pos > 0 {
+                let prim = list.remove(pos);
+                list.insert(0, prim);
+            }
+        }
+        for (i, m) in list.iter_mut().enumerate() {
+            m.index = i;
+        }
+    }
+    list
+}
+
+/// Resolves target monitor:
+/// - `target_idx < 0` (`-1`): monitor currently under the mouse cursor
+/// - `target_idx >= 0`: specific monitor index (clamped to available monitors, 0 = primary)
+pub fn resolve_target_monitor(target_idx: i32) -> MonitorInfo {
+    let mons = enumerate_monitors();
+    if target_idx < 0 {
+        let pt = cursor_pos();
+        let hmon = unsafe {
+            MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST)
+        };
+        if let Some(found) = mons.iter().find(|m| m.hmon_raw == hmon.0 as isize) {
+            return found.clone();
+        }
+        return mons[0].clone();
+    }
+    let idx = (target_idx as usize).min(mons.len().saturating_sub(1));
+    mons[idx].clone()
 }
 
 pub fn primary_screen_bounds() -> RectI {
@@ -120,9 +265,76 @@ pub fn primary_working_area() -> RectI {
     }
 }
 
+// --- Hardware DWM Acrylic / BlurBehind ---
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+
+/// Enables or disables Windows DWM backdrop blur (`ACCENT_ENABLE_BLURBEHIND` / `ACCENT_ENABLE_ACRYLICBLURBEHIND`).
+pub fn apply_window_blur(hwnd: HWND, enabled: bool, acrylic: bool, tint_alpha: u8) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+
+        let user32_w = to_wide("user32.dll");
+        let Ok(hmod) = GetModuleHandleW(PCWSTR(user32_w.as_ptr())) else {
+            return;
+        };
+        let proc_name = b"SetWindowCompositionAttribute\0";
+        let Some(fp) = GetProcAddress(hmod, windows::core::PCSTR(proc_name.as_ptr())) else {
+            return;
+        };
+        let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(fp);
+
+        // ABGR color for Acrylic tint (subtle dark obsidian tint)
+        let abgr = ((tint_alpha as u32) << 24) | 0x0018_1014;
+        let mut policy = AccentPolicy {
+            accent_state: if !enabled {
+                0 // ACCENT_DISABLED
+            } else if acrylic {
+                4 // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            } else {
+                3 // ACCENT_ENABLE_BLURBEHIND
+            },
+            accent_flags: if enabled { 2 } else { 0 },
+            gradient_color: if enabled { abgr } else { 0 },
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: &mut policy as *mut _ as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set_wca(hwnd, &mut data);
+    }
+}
+
 pub fn cursor_pos() -> PointI {
     unsafe {
-        let mut pt = windows::Win32::Foundation::POINT::default();
+        let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         PointI::new(pt.x, pt.y)
     }
@@ -140,8 +352,48 @@ pub fn is_ctrl_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+pub fn is_shift_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+pub fn format_hotkey(mods: u32, vk: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if (mods & 0x0002) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (mods & 0x0001) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (mods & 0x0004) != 0 {
+        parts.push("Shift".to_string());
+    }
+    if (mods & 0x0008) != 0 {
+        parts.push("Win".to_string());
+    }
+    let key_name = match vk {
+        0xC0 => "~".to_string(),
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        _ => format!("0x{:02X}", vk),
+    };
+    parts.push(key_name);
+    parts.join(" + ")
+}
+
 /// Acquires single-instance named mutex. If another instance is already running,
-/// broadcasts `toggle_msg_name` and returns `None`. Otherwise returns `(HANDLE, toggle_msg_id)`.
+/// broadcasts `toggle_msg_name` and returns `None`.
 pub struct SingleInstanceGuard {
     pub handle: HANDLE,
     pub toggle_msg: u32,
@@ -274,14 +526,12 @@ fn is_shell_or_cloaked_window(hwnd: HWND) -> Option<RectI> {
     }
 }
 
-/// Returns true ONLY when no normal user app window is open above the Desktop surface.
-pub fn is_clean_desktop_visible(ignore1: HWND, ignore2: HWND, screen_w: i32, screen_h: i32) -> bool {
+pub fn is_clean_desktop_visible(ignore1: HWND, ignore2: HWND, mon_bounds: RectI) -> bool {
     struct Ctx {
         desk_host: HWND,
         ignore1: HWND,
         ignore2: HWND,
-        screen_w: i32,
-        screen_h: i32,
+        mon: RectI,
         blocked: bool,
     }
 
@@ -299,10 +549,10 @@ pub fn is_clean_desktop_visible(ignore1: HWND, ignore2: HWND, screen_w: i32, scr
         if rect.width < 180 || rect.height < 140 {
             return BOOL(1);
         }
-        if rect.right() <= 20
-            || rect.bottom() <= 20
-            || rect.left() >= ctx.screen_w - 20
-            || rect.top() >= ctx.screen_h - 40
+        if rect.right() <= ctx.mon.left() + 20
+            || rect.bottom() <= ctx.mon.top() + 20
+            || rect.left() >= ctx.mon.right() - 20
+            || rect.top() >= ctx.mon.bottom() - 40
         {
             return BOOL(1);
         }
@@ -314,8 +564,7 @@ pub fn is_clean_desktop_visible(ignore1: HWND, ignore2: HWND, screen_w: i32, scr
         desk_host: get_desktop_host_window(),
         ignore1,
         ignore2,
-        screen_w,
-        screen_h,
+        mon: mon_bounds,
         blocked: false,
     };
     unsafe {
@@ -324,7 +573,6 @@ pub fn is_clean_desktop_visible(ignore1: HWND, ignore2: HWND, screen_w: i32, scr
     !ctx.blocked
 }
 
-/// Returns true when no open normal app window covers `card_screen_rect` (works with Wallpaper Engine & Win+D).
 pub fn is_widget_area_clear(self_hwnd: HWND, card_screen_rect: RectI) -> bool {
     struct Ctx {
         desk_host: HWND,
@@ -366,8 +614,7 @@ pub fn is_widget_area_clear(self_hwnd: HWND, card_screen_rect: RectI) -> bool {
     !ctx.covered
 }
 
-/// Returns true during fullscreen games (D3D/OpenGL/borderless) or fullscreen video (YouTube/Twitch/VLC).
-pub fn is_fullscreen_game_or_video_active(ignore1: HWND, ignore2: HWND) -> bool {
+pub fn is_fullscreen_game_or_video_active(ignore1: HWND, ignore2: HWND, mon: RectI) -> bool {
     unsafe {
         if let Ok(quns) = SHQueryUserNotificationState() {
             if quns == QUNS_BUSY
@@ -393,7 +640,6 @@ pub fn is_fullscreen_game_or_video_active(ignore1: HWND, ignore2: HWND) -> bool 
         if GetWindowRect(fg, &mut r).is_err() {
             return false;
         }
-        let mon = primary_screen_bounds();
         r.left <= mon.left() + 2
             && r.top <= mon.top() + 2
             && r.right >= mon.right() - 2
@@ -441,6 +687,174 @@ pub fn toggle_classic_desktop_icons() {
         }
         if !dv.0.is_null() {
             let _ = SendMessageW(dv, WM_COMMAND, WPARAM(0x7402), LPARAM(0));
+        }
+    }
+}
+
+// --- Native Recycle Bin & Explorer Shell Context Menu ---
+
+pub fn send_to_recycle_bin(paths: &[String]) -> bool {
+    let valid: Vec<&String> = paths
+        .iter()
+        .filter(|p| !p.is_empty() && !p.starts_with("::") && Path::new(p).exists())
+        .collect();
+    if valid.is_empty() {
+        return false;
+    }
+    // Double-null-terminated list of UTF-16 paths
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in valid {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0);
+
+    unsafe {
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide_list.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+            fAnyOperationsAborted: BOOL(0),
+            hNameMappings: null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool()
+    }
+}
+
+/// Opens the native Windows Explorer right-click shell context menu (`IContextMenu`) for `path`.
+pub fn show_explorer_context_menu(hwnd: HWND, path: &str, screen_pt: PointI) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pw = to_wide(path);
+        let mut pidl_full: *mut ITEMIDLIST = null_mut();
+        if SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut pidl_full, 0, None).is_err()
+            || pidl_full.is_null()
+        {
+            return false;
+        }
+
+        let mut child_pidl: *mut ITEMIDLIST = null_mut();
+        let parent_res: windows::core::Result<IShellFolder> =
+            SHBindToParent(pidl_full, Some(&mut child_pidl));
+
+        let ok = if let Ok(parent_folder) = parent_res {
+            if !child_pidl.is_null() {
+                let apidl = [child_pidl as *const ITEMIDLIST];
+                let cm_res: windows::core::Result<IContextMenu> =
+                    parent_folder.GetUIObjectOf(hwnd, &apidl, None);
+                if let Ok(cm) = cm_res {
+                    if let Ok(hmenu) = CreatePopupMenu() {
+                        let _ = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+                        let _ = SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenu(
+                            hmenu,
+                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                            screen_pt.x,
+                            screen_pt.y,
+                            0,
+                            hwnd,
+                            None,
+                        );
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                        if cmd.0 > 0 {
+                            let id_offset = (cmd.0 as usize).saturating_sub(1);
+                            let ici = CMINVOKECOMMANDINFO {
+                                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                                fMask: 0,
+                                hwnd,
+                                lpVerb: windows::core::PCSTR(id_offset as *const u8),
+                                lpParameters: windows::core::PCSTR::null(),
+                                lpDirectory: windows::core::PCSTR::null(),
+                                nShow: SW_SHOWNORMAL.0,
+                                dwHotKey: 0,
+                                hIcon: HANDLE::default(),
+                            };
+                            let _ = cm.InvokeCommand(&ici);
+                        }
+                        let _ = DestroyMenu(hmenu);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        CoTaskMemFree(Some(pidl_full as *const c_void));
+        ok
+    }
+}
+
+// --- Native File Open / Save Dialogs (for Profile Export / Import) ---
+
+pub fn pick_save_profile_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let name_w = to_wide("Aether Suite Profile (*.json)");
+        let spec_w = to_wide("*.json");
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name_w.as_ptr()),
+            pszSpec: PCWSTR(spec_w.as_ptr()),
+        }];
+        let _ = dlg.SetFileTypes(&filter);
+        let ext_w = to_wide("json");
+        let _ = dlg.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+        let def_name = to_wide("aether_profile.json");
+        let _ = dlg.SetFileName(PCWSTR(def_name.as_ptr()));
+        let title_w = to_wide("Експорт профілю Aether Suite");
+        let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
+
+        dlg.Show(owner).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr_to_string(pwstr);
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
+        }
+    }
+}
+
+pub fn pick_open_profile_path(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let name_w = to_wide("Aether Suite Profile (*.json)");
+        let spec_w = to_wide("*.json");
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name_w.as_ptr()),
+            pszSpec: PCWSTR(spec_w.as_ptr()),
+        }];
+        let _ = dlg.SetFileTypes(&filter);
+        let title_w = to_wide("Імпорт профілю Aether Suite");
+        let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
+
+        dlg.Show(owner).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr_to_string(pwstr);
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
         }
     }
 }
@@ -509,10 +923,8 @@ pub fn set_startup_enabled(value_name: &str, enable: bool) {
             if !exe.is_empty() {
                 let quoted = format!("\"{}\"", exe);
                 let data_w = to_wide(&quoted);
-                let bytes = std::slice::from_raw_parts(
-                    data_w.as_ptr() as *const u8,
-                    data_w.len() * 2,
-                );
+                let bytes =
+                    std::slice::from_raw_parts(data_w.as_ptr() as *const u8, data_w.len() * 2);
                 let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_SZ, Some(bytes));
             }
         } else {
@@ -611,8 +1023,6 @@ pub fn shell_select_in_explorer(path: &str) {
     let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
 }
 
-/// Spawns a quiet background directory watcher thread using `ReadDirectoryChangesW`
-/// and posts `notify_msg` to `hwnd` whenever files/folders change.
 pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include_writes: bool) {
     if !dir.exists() {
         return;
@@ -655,13 +1065,21 @@ pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include
                 break;
             }
             let hwnd = HWND(hwnd_val as *mut c_void);
+            if !IsWindowVisible(hwnd).as_bool() && !window_exists(hwnd) {
+                break;
+            }
             let _ = PostMessageW(hwnd, notify_msg, WPARAM(0), LPARAM(0));
         }
         let _ = CloseHandle(handle);
     });
 }
 
-// --- Local Date/Time & Week Calendar ---
+fn window_exists(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).is_ok() }
+}
+
+// --- Local Date/Time, Week & Month Calendar ---
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalClock {
@@ -711,7 +1129,6 @@ impl LocalClock {
         format!("{}, {} {}", DAYS_UK[d_idx], self.day, MONTHS_UK[m_idx])
     }
 
-    /// Returns `(day_of_month, is_today)` for Monday..Sunday of the current week.
     pub fn week_days_mon_to_sun(&self) -> [(u16, bool); 7] {
         unsafe {
             let st = SYSTEMTIME {
@@ -728,7 +1145,7 @@ impl LocalClock {
             let _ = SystemTimeToFileTime(&st, &mut ft);
             let ticks_today = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
             let one_day: u64 = 86_400 * 10_000_000;
-            let dow_mon0 = ((self.day_of_week as u64) + 6) % 7; // Mon=0..Sun=6
+            let dow_mon0 = ((self.day_of_week as u64) + 6) % 7;
             let monday_ticks = ticks_today.saturating_sub(dow_mon0 * one_day);
 
             let mut out = [(1u16, false); 7];
@@ -750,7 +1167,85 @@ impl LocalClock {
     }
 }
 
-/// Converts a C# `DateTime.Now.Ticks` style timestamp for unique lockscreen filenames.
+pub fn add_months(year: i32, month: i32, delta: i32) -> (i32, i32) {
+    let total = (year * 12 + (month - 1)) + delta;
+    let ny = total.div_euclid(12).clamp(1970, 2100);
+    let nm = total.rem_euclid(12) + 1;
+    (ny, nm)
+}
+
+pub fn uk_month_full_name(month: i32) -> &'static str {
+    const NAMES: [&str; 13] = [
+        "",
+        "Січень",
+        "Лютий",
+        "Березень",
+        "Квітень",
+        "Травень",
+        "Червень",
+        "Липень",
+        "Серпень",
+        "Вересень",
+        "Жовтень",
+        "Листопад",
+        "Грудень",
+    ];
+    NAMES[(month.clamp(1, 12)) as usize]
+}
+
+fn days_in_month(year: i32, month: i32) -> u16 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+/// Returns 42 cells (6 weeks x 7 days Mon..Sun) of `(day, in_target_month, is_today)`.
+pub fn month_calendar_grid(year: i32, month: i32) -> Vec<(u16, bool, bool)> {
+    let today = LocalClock::now();
+    let first_dow_mon0 = unsafe {
+        let st = SYSTEMTIME {
+            wYear: year as u16,
+            wMonth: month as u16,
+            wDayOfWeek: 0,
+            wDay: 1,
+            wHour: 12,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        let mut ft = FILETIME::default();
+        let _ = SystemTimeToFileTime(&st, &mut ft);
+        let mut out_st = SYSTEMTIME::default();
+        let _ = FileTimeToSystemTime(&ft, &mut out_st);
+        ((out_st.wDayOfWeek as usize) + 6) % 7
+    };
+
+    let (py, pm) = add_months(year, month, -1);
+    let prev_days = days_in_month(py, pm);
+    let cur_days = days_in_month(year, month);
+
+    let mut cells = Vec::with_capacity(42);
+    for i in 0..first_dow_mon0 {
+        let d = prev_days - (first_dow_mon0 - 1 - i) as u16;
+        cells.push((d, false, false));
+    }
+    for d in 1..=cur_days {
+        let is_today =
+            year == today.year as i32 && month == today.month as i32 && d == today.day;
+        cells.push((d, true, is_today));
+    }
+    let mut next_d = 1u16;
+    while cells.len() < 42 {
+        cells.push((next_d, false, false));
+        next_d += 1;
+    }
+    cells
+}
+
 pub fn unix_millis_stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -758,7 +1253,6 @@ pub fn unix_millis_stamp() -> u128 {
         .unwrap_or(0)
 }
 
-#[allow(unused)]
 pub fn pwstr_to_string(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();

@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: domrobo.AetherSuite
+PackageVersion: 2.0.0
+PackageLocale: uk-UA
+Publisher: domrobo
+PublisherUrl: https://github.com/domrobo/Widgets
+PackageName: Aether Suite
+PackageUrl: https://github.com/domrobo/Widgets
+License: MIT
+ShortDescription: Native Rust Liquid Glass Windows 11 desktop suite (Desktop 2.0, Media Widget, Control Center, and Launcher).
+Description: >-
+  Aether Suite is a lightweight pure-Rust native Windows 11 desktop enhancement suite combining
+  Desktop 2.0 pull-down translucent curtain, Aether Media Widget (WinRT SMTC), Aether Control Center
+  (Open-Meteo weather, DDC/CI & WMI brightness, Wi-Fi/BT/audio switcher, interactive calendar),
+  and a unified Liquid Glass Launcher in a single zero-runtime executable.
+Moniker: aethersuite
+Tags:
+  - windows11
+  - widgets
+  - desktop
+  - liquid-glass
+  - rust
+  - media-player
+  - control-center
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/domrobo/Widgets/releases/download/v2.0.0/AetherSuite.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    Commands:
+      - aethersuite
+ManifestType: singleton
+ManifestVersion: 1.6.0

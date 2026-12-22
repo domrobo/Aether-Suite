@@ -22,7 +22,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
-    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
+    HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -39,9 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, MSG,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gdip::{
@@ -50,20 +52,20 @@ use crate::gdip::{
 };
 use crate::md5::compute_icon_hash;
 use crate::suite_ipc::{
-    is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
-    ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE, ACT_MODULE_QUIT,
-    MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD, MSG_SUITE_QUIT_ALL,
+    is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled, SuiteConfig,
+    VeilConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE, ACT_MODULE_QUIT,
+    MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL,
 };
 use crate::win_utils::{
-    acquire_single_instance, cursor_pos, exe_dir, from_wide_nul, get_system_dpi_scale,
-    is_clean_desktop_visible, is_ctrl_down, primary_screen_bounds, primary_working_area,
-    public_desktop_dir, register_window_message, scale, set_dpi_aware, shell_launch_item,
-    shell_select_in_explorer, spawn_dir_watcher, to_wide, toggle_classic_desktop_icons,
+    acquire_single_instance, apply_window_blur, cursor_pos, exe_dir, from_wide_nul,
+    get_window_dpi_scale, is_clean_desktop_visible, is_ctrl_down, is_shift_down,
+    public_desktop_dir, register_window_message, resolve_target_monitor, scale,
+    send_to_recycle_bin, set_dpi_aware, shell_launch_item, shell_select_in_explorer,
+    show_explorer_context_menu, spawn_dir_watcher, to_wide, toggle_classic_desktop_icons,
     user_desktop_dir,
 };
 
 const HOTKEY_ID: i32 = 9002;
-const VK_OEM_3: u32 = 0xC0;
 const WA_INACTIVE: usize = 0;
 
 // Timer IDs
@@ -79,28 +81,6 @@ const TIMER_SENSOR_DWELL: usize = 7;
 const WM_APP_FS_CHANGED: u32 = WM_APP + 10;
 const WM_APP_WINEVENT: u32 = WM_APP + 11;
 const WM_APP_COMMIT_POS: u32 = WM_APP + 12;
-
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase", default)]
-struct VeilConfig {
-    single_click_launch: bool,
-    glass_tint_index: i32,
-    backdrop_alpha: i32,
-    top_edge_trigger_enabled: bool,
-    grid_snap_mode: bool,
-}
-
-impl Default for VeilConfig {
-    fn default() -> Self {
-        Self {
-            single_click_launch: false,
-            glass_tint_index: 0,
-            backdrop_alpha: 135,
-            top_edge_trigger_enabled: true,
-            grid_snap_mode: true,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
@@ -146,7 +126,11 @@ struct SpatialDesktopItem {
 enum MenuAction {
     OpenItem,
     OpenItemAdmin,
+    TogglePinFavorite,
+    RenameItem,
+    DeleteItem,
     ShowInExplorer,
+    NativeExplorerMenu,
     RestoreBaseline,
     SaveBaseline,
     ToggleSingleClick,
@@ -223,6 +207,7 @@ struct AppState {
     icon_cache_dir: PathBuf,
 
     cfg: VeilConfig,
+    suite_cfg: SuiteConfig,
     sensor: SensorState,
     menu: Option<MenuState>,
     context_item_idx: Option<usize>,
@@ -234,6 +219,9 @@ struct AppState {
     grid_cols: i32,
     grid_rows: i32,
 
+    mon_bounds: RectI,
+    mon_work_x: i32,
+    mon_work_y: i32,
     screen_w: i32,
     screen_h: i32,
     dpi: f32,
@@ -248,6 +236,21 @@ struct AppState {
     items: Vec<SpatialDesktopItem>,
     hover_idx: Option<usize>,
     selected_idx: Option<usize>,
+    selected_set: HashSet<usize>,
+
+    // Lasso multi-selection
+    lasso_down: bool,
+    lasso_active: bool,
+    lasso_start: PointI,
+    lasso_cur: PointI,
+
+    // Pinned favorites dock at top-center
+    pin_hit_rects: Vec<(usize, RectI)>,
+    pin_hover_idx: Option<usize>,
+
+    // Inline F2 file rename
+    rename_idx: Option<usize>,
+    rename_buffer: String,
 
     drag_idx: Option<usize>,
     is_dragging: bool,
@@ -267,6 +270,7 @@ struct AppState {
 static VEIL_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
 static TOGGLE_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
+static SUITE_RELOAD_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static ACTION_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 
@@ -432,6 +436,287 @@ impl AppState {
     fn save_config(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.cfg) {
             let _ = std::fs::write(&self.cfg_path, json);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = msg.into();
+        unsafe {
+            let _ = KillTimer(self.veil_hwnd, TIMER_TOAST);
+            let _ = SetTimer(self.veil_hwnd, TIMER_TOAST, 1800, None);
+        }
+        if self.is_open {
+            self.redraw_layered_surface(0);
+        }
+    }
+
+    fn apply_suite_settings(&mut self) {
+        self.suite_cfg = SuiteConfig::load();
+        unsafe {
+            let _ = UnregisterHotKey(self.veil_hwnd, HOTKEY_ID);
+            let hk = self.suite_cfg.hotkey_desktop2;
+            if hk.vk != 0 {
+                let _ = RegisterHotKey(
+                    self.veil_hwnd,
+                    HOTKEY_ID,
+                    HOT_KEY_MODIFIERS(hk.mods),
+                    hk.vk,
+                );
+            }
+        }
+        apply_window_blur(
+            self.veil_hwnd,
+            self.suite_cfg.acrylic_blur_enabled,
+            true,
+            self.suite_cfg.acrylic_blur_opacity,
+        );
+        self.refresh_monitor_layout();
+    }
+
+    fn refresh_monitor_layout(&mut self) {
+        let mon = resolve_target_monitor(self.suite_cfg.target_monitor);
+        self.mon_bounds = mon.bounds;
+        self.mon_work_x = mon.work_area.x;
+        self.mon_work_y = mon.work_area.y;
+        self.screen_w = mon.work_area.width;
+        self.screen_h = mon.work_area.height;
+        self.dpi = mon.dpi_scale;
+        self.recalc_grid_bounds();
+        self.update_all_hit_rects();
+
+        let sensor_w = 560;
+        let sensor_h = 10;
+        self.sensor.bounds = RectI::new(
+            mon.bounds.x + (mon.bounds.width - sensor_w) / 2,
+            mon.bounds.y,
+            sensor_w,
+            sensor_h,
+        );
+        if !self.sensor.hwnd.0.is_null() {
+            if let Some(ref b) = self.sensor.bmp_idle {
+                set_layered_bitmap(self.sensor.hwnd, b, self.sensor.bounds.x, self.sensor.bounds.y);
+            }
+        }
+    }
+
+    fn is_item_pinned(&self, idx: usize) -> bool {
+        let Some(it) = self.items.get(idx) else {
+            return false;
+        };
+        let kl = it.key.to_lowercase();
+        self.cfg
+            .pinned_keys
+            .iter()
+            .any(|k| k.to_lowercase() == kl)
+    }
+
+    fn toggle_pin_item(&mut self, idx: usize) {
+        let Some(it) = self.items.get(idx) else {
+            return;
+        };
+        let key = it.key.clone();
+        let kl = key.to_lowercase();
+        if let Some(pos) = self
+            .cfg
+            .pinned_keys
+            .iter()
+            .position(|k| k.to_lowercase() == kl)
+        {
+            self.cfg.pinned_keys.remove(pos);
+            self.save_config();
+            self.show_toast("Прибрано з Обраних");
+        } else {
+            self.cfg.pinned_keys.push(key);
+            self.save_config();
+            self.show_toast("★ Закріплено в Обраних");
+        }
+    }
+
+    fn start_rename_selected(&mut self) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(it) = self.items.get(idx) else {
+            return;
+        };
+        if it.parsing_path.is_empty() || it.parsing_path.starts_with("::") {
+            self.show_toast("Системний ярлик не можна перейменувати");
+            return;
+        }
+        self.rename_idx = Some(idx);
+        self.rename_buffer = it.display_name.clone();
+        self.type_buffer.clear();
+        self.redraw_layered_surface(0);
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(idx) = self.rename_idx.take() else {
+            return;
+        };
+        let new_name_raw = self.rename_buffer.trim().to_string();
+        self.rename_buffer.clear();
+        if new_name_raw.is_empty() {
+            self.redraw_layered_surface(0);
+            return;
+        }
+        let Some(it) = self.items.get(idx) else {
+            self.redraw_layered_surface(0);
+            return;
+        };
+        let src = PathBuf::from(&it.parsing_path);
+        let Some(parent) = src.parent() else {
+            self.redraw_layered_surface(0);
+            return;
+        };
+        // Preserve original extension if user didn't explicitly supply one
+        let final_name = if let Some(ext) = src.extension().and_then(|e| e.to_str()) {
+            let dot_ext = format!(".{}", ext);
+            if new_name_raw.to_lowercase().ends_with(&dot_ext.to_lowercase()) {
+                new_name_raw
+            } else {
+                format!("{}{}", new_name_raw, dot_ext)
+            }
+        } else {
+            new_name_raw
+        };
+        let dst = parent.join(&final_name);
+        if dst != src {
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => {
+                    self.sync_with_explorer_and_save_cache();
+                    self.show_toast(format!("Перейменовано: {}", final_name));
+                }
+                Err(_) => {
+                    self.show_toast("Помилка перейменування файлу");
+                }
+            }
+        } else {
+            self.redraw_layered_surface(0);
+        }
+    }
+
+    fn delete_selected_to_recycle_bin(&mut self) {
+        let mut indices: Vec<usize> = if !self.selected_set.is_empty() {
+            self.selected_set.iter().copied().collect()
+        } else if let Some(sel) = self.selected_idx {
+            vec![sel]
+        } else {
+            return;
+        };
+        indices.sort_unstable();
+        let paths: Vec<String> = indices
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .map(|it| it.parsing_path.clone())
+            .filter(|p| !p.is_empty() && !p.starts_with("::"))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let cnt = paths.len();
+        if send_to_recycle_bin(&paths) {
+            self.selected_set.clear();
+            self.selected_idx = None;
+            self.sync_with_explorer_and_save_cache();
+            self.show_toast(if cnt == 1 {
+                "Переміщено в Кошик".to_string()
+            } else {
+                format!("Переміщено в Кошик: {} об'єктів", cnt)
+            });
+        }
+    }
+
+    fn lasso_rect(&self) -> RectI {
+        let x0 = self.lasso_start.x.min(self.lasso_cur.x);
+        let y0 = self.lasso_start.y.min(self.lasso_cur.y);
+        let x1 = self.lasso_start.x.max(self.lasso_cur.x);
+        let y1 = self.lasso_start.y.max(self.lasso_cur.y);
+        RectI::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+    }
+
+    fn navigate_arrow(&mut self, dir_x: i32, dir_y: i32) {
+        let filtering = !self.type_buffer.is_empty();
+        let q = self.type_buffer.to_lowercase();
+        let candidates: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| !filtering || it.display_name.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(cur) = self.selected_idx.filter(|c| candidates.contains(c)) else {
+            let first = candidates[0];
+            self.selected_idx = Some(first);
+            self.selected_set.clear();
+            self.selected_set.insert(first);
+            self.redraw_layered_surface(0);
+            return;
+        };
+        let cx = self.items[cur].hit_rect.x + self.items[cur].hit_rect.width / 2;
+        let cy = self.items[cur].hit_rect.y + self.items[cur].hit_rect.height / 2;
+
+        let mut best: Option<(usize, i64)> = None;
+        for &idx in &candidates {
+            if idx == cur {
+                continue;
+            }
+            let ix = self.items[idx].hit_rect.x + self.items[idx].hit_rect.width / 2;
+            let iy = self.items[idx].hit_rect.y + self.items[idx].hit_rect.height / 2;
+            let dx = ix - cx;
+            let dy = iy - cy;
+            let primary = dx * dir_x + dy * dir_y;
+            if primary <= 12 {
+                continue;
+            }
+            let cross = if dir_x != 0 { dy.abs() } else { dx.abs() };
+            let score = (primary as i64) + (cross as i64) * 3;
+            if best.map_or(true, |(_, bs)| score < bs) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((next_idx, _)) = best {
+            self.selected_idx = Some(next_idx);
+            self.selected_set.clear();
+            self.selected_set.insert(next_idx);
+            self.redraw_layered_surface(0);
+        }
+    }
+
+    fn hit_test_pin_dock(&self, pt: PointI) -> Option<usize> {
+        for &(item_idx, r) in &self.pin_hit_rects {
+            if r.contains_pt(pt) {
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn move_selected_group(&mut self, dx: i32, dy: i32) {
+        let indices: Vec<usize> = self.selected_set.iter().copied().collect();
+        let mut changed = Vec::new();
+        for idx in indices {
+            if let Some(it) = self.items.get_mut(idx) {
+                let hw = it.hit_rect.width;
+                let hh = it.hit_rect.height;
+                let nx = (it.phys_x + dx).clamp(0, (self.screen_w - hw).max(0));
+                let ny = (it.phys_y + dy).clamp(0, (self.screen_h - hh).max(0));
+                it.phys_x = nx;
+                it.phys_y = ny;
+                it.hit_rect = RectI::new(nx, ny, hw, hh);
+                changed.push((it.parsing_path.clone(), nx, ny));
+            }
+        }
+        if self.cfg.grid_snap_mode {
+            self.align_all_to_grid_now();
+        } else {
+            self.redraw_layered_surface(0);
+            self.save_local_disk_cache();
+            if !changed.is_empty() {
+                self.queue_commit_positions(changed);
+            }
         }
     }
 
@@ -943,8 +1228,7 @@ impl AppState {
             let clean = is_clean_desktop_visible(
                 self.veil_hwnd,
                 self.sensor.hwnd,
-                self.screen_w,
-                self.screen_h,
+                self.mon_bounds,
             );
             let _ = ShowWindow(
                 self.sensor.hwnd,
@@ -1024,14 +1308,24 @@ impl AppState {
 
         let filtering = !self.type_buffer.is_empty();
         let query_lower = self.type_buffer.to_lowercase();
+        let group_drag = self.is_dragging
+            && self
+                .drag_idx
+                .map_or(false, |d| self.selected_set.len() > 1 && self.selected_set.contains(&d));
+        let group_dx = self.drag_cur_x - self.drag_orig_x;
+        let group_dy = self.drag_cur_y - self.drag_orig_y;
 
         for (idx, it) in self.items.iter().enumerate() {
-            if self.is_dragging && self.drag_idx == Some(idx) {
+            if self.is_dragging
+                && (self.drag_idx == Some(idx) || (group_drag && self.selected_set.contains(&idx)))
+            {
                 continue;
             }
             let dim = filtering && !it.display_name.to_lowercase().contains(&query_lower);
-            let is_sel = filtering && self.selected_idx == Some(idx);
-            let is_hov = !self.is_dragging && self.hover_idx == Some(idx);
+            let is_sel = self.selected_set.contains(&idx)
+                || self.selected_idx == Some(idx)
+                || self.rename_idx == Some(idx);
+            let is_hov = !self.is_dragging && !self.lasso_active && self.hover_idx == Some(idx);
 
             Self::draw_single_item(
                 &g,
@@ -1053,7 +1347,35 @@ impl AppState {
         }
 
         if self.is_dragging {
-            if let Some(d_idx) = self.drag_idx {
+            if group_drag {
+                for &idx in &self.selected_set {
+                    if let Some(it) = self.items.get(idx) {
+                        let drag_rect = RectI::new(
+                            (it.hit_rect.x + group_dx).clamp(0, self.screen_w - it.hit_rect.width),
+                            (it.hit_rect.y + group_dy).clamp(0, self.screen_h - it.hit_rect.height),
+                            it.hit_rect.width,
+                            it.hit_rect.height,
+                        );
+                        Self::draw_single_item(
+                            &g,
+                            self.dpi,
+                            it,
+                            drag_rect,
+                            icon_px,
+                            &font,
+                            &sf,
+                            &white_brush,
+                            &shadow_brush,
+                            &dim_white,
+                            &hover_brush,
+                            &match_brush,
+                            false,
+                            true,
+                            false,
+                        );
+                    }
+                }
+            } else if let Some(d_idx) = self.drag_idx {
                 if let Some(it) = self.items.get(d_idx) {
                     let drag_rect = RectI::new(
                         self.drag_cur_x,
@@ -1082,9 +1404,104 @@ impl AppState {
             }
         }
 
-        // 4. Type-to-find or HUD toast pill at top-center
-        let hud_badge = if filtering {
+        // 3b. Lasso selection translucent rectangle
+        if self.lasso_active {
+            let lr = self.lasso_rect();
+            if let Some(lp) = GraphicsPath::round_rect(lr, self.s(6.0)) {
+                let lb = SolidBrush::new(Color::argb(42, 245, 169, 66));
+                let lpen = Pen::new(Color::argb(190, 245, 190, 96), 1.4);
+                g.fill_path(&lb, &lp);
+                g.draw_path(&lpen, &lp);
+            }
+        }
+
+        // 3c. Pinned Favorites Glass Dock at top-center
+        self.pin_hit_rects.clear();
+        let mut pinned_indices: Vec<usize> = Vec::new();
+        for pk in &self.cfg.pinned_keys {
+            let pkl = pk.to_lowercase();
+            if let Some(idx) = self.items.iter().position(|it| it.key.to_lowercase() == pkl) {
+                pinned_indices.push(idx);
+            }
+        }
+        let has_dock = !pinned_indices.is_empty();
+        if has_dock {
+            let tile_sz = self.s(40.0);
+            let tile_gap = self.s(6.0);
+            let pad_x = self.s(14.0);
+            let dock_w = pad_x * 2
+                + self.s(22.0)
+                + (pinned_indices.len() as i32) * tile_sz
+                + ((pinned_indices.len() as i32 - 1).max(0)) * tile_gap;
+            let dock_h = self.s(50.0);
+            let dock_r = RectI::new((self.screen_w - dock_w) / 2, self.s(12.0), dock_w, dock_h);
+
+            if let Some(dp) = GraphicsPath::round_rect(dock_r, dock_h / 2) {
+                let db = LinearGradientBrush::new_i(
+                    PointI::new(dock_r.x, dock_r.y),
+                    PointI::new(dock_r.x, dock_r.bottom()),
+                    Color::argb(205, 22, 18, 36),
+                    Color::argb(220, 12, 10, 22),
+                );
+                let dpen = Pen::new(Color::argb(115, 245, 185, 92), 1.2);
+                g.fill_path(&db, &dp);
+                g.draw_path(&dpen, &dp);
+            }
+
+            let star_f = Font::new("Segoe UI Symbol", 10.0);
+            let star_b = SolidBrush::new(Color::rgb(245, 185, 86));
+            let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+            g.draw_string(
+                "★",
+                &star_f,
+                &star_b,
+                RectF::new(
+                    (dock_r.x + self.s(10.0)) as f32,
+                    dock_r.y as f32,
+                    self.s(18.0) as f32,
+                    dock_h as f32,
+                ),
+                &sf_c,
+            );
+
+            let mut tx = dock_r.x + pad_x + self.s(20.0);
+            let ty = dock_r.y + (dock_h - tile_sz) / 2;
+            let p_ico = self.s(28.0);
+            for idx in pinned_indices {
+                let tr = RectI::new(tx, ty, tile_sz, tile_sz);
+                self.pin_hit_rects.push((idx, tr));
+                if self.pin_hover_idx == Some(idx) {
+                    if let Some(hp) = GraphicsPath::round_rect(tr, self.s(10.0)) {
+                        let hb = SolidBrush::new(Color::argb(46, 245, 169, 66));
+                        g.fill_path(&hb, &hp);
+                    }
+                }
+                if let Some(ref bmp) = self.items[idx].icon_bitmap {
+                    let ir = RectI::new(
+                        tr.x + (tile_sz - p_ico) / 2,
+                        tr.y + (tile_sz - p_ico) / 2,
+                        p_ico,
+                        p_ico,
+                    );
+                    g.draw_image_rect(bmp, ir);
+                }
+                tx += tile_sz + tile_gap;
+            }
+        }
+
+        // 4. Inline Rename, Type-to-find, or HUD toast pill at top-center
+        let rename_badge = self
+            .rename_idx
+            .map(|_| format!("✎ Перейменування: {}│", self.rename_buffer));
+        let hud_badge = if let Some(ref rb) = rename_badge {
+            rb.as_str()
+        } else if filtering {
             self.type_buffer.as_str()
+        } else if let Some(pidx) = self.pin_hover_idx {
+            self.items
+                .get(pidx)
+                .map(|i| i.display_name.as_str())
+                .unwrap_or("")
         } else {
             self.toast_text.as_str()
         };
@@ -1092,10 +1509,11 @@ impl AppState {
             let (tw, th) = g.measure_string(hud_badge, &font, 1600.0, &sf);
             let pw = (tw as i32) + self.s(32.0);
             let ph = (th as i32) + self.s(12.0);
-            let pill_r = RectI::new((self.screen_w - pw) / 2, self.s(20.0), pw, ph);
+            let pill_y = if has_dock { self.s(70.0) } else { self.s(20.0) };
+            let pill_r = RectI::new((self.screen_w - pw) / 2, pill_y, pw, ph);
             if let Some(pp) = GraphicsPath::round_rect(pill_r, ph / 2) {
-                let pb = SolidBrush::new(Color::argb(228, 14, 11, 24));
-                let ppen = Pen::new(Color::argb(145, 245, 169, 66), 1.5);
+                let pb = SolidBrush::new(Color::argb(232, 14, 11, 24));
+                let ppen = Pen::new(Color::argb(165, 245, 169, 66), 1.5);
                 g.fill_path(&pb, &pp);
                 g.draw_path(&ppen, &pp);
             }
@@ -1113,7 +1531,12 @@ impl AppState {
             );
         }
 
-        set_layered_bitmap(self.veil_hwnd, bmp, 0, current_top_y);
+        set_layered_bitmap(
+            self.veil_hwnd,
+            bmp,
+            self.mon_work_x,
+            self.mon_work_y + current_top_y,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1197,13 +1620,17 @@ impl AppState {
         if self.is_open && !self.is_animating {
             return;
         }
-        let wa = primary_working_area();
-        self.screen_w = wa.width;
-        self.screen_h = wa.height;
+        self.refresh_monitor_layout();
 
         self.type_buffer.clear();
         self.toast_text.clear();
         self.selected_idx = None;
+        self.selected_set.clear();
+        self.rename_idx = None;
+        self.rename_buffer.clear();
+        self.lasso_down = false;
+        self.lasso_active = false;
+        self.pin_hover_idx = None;
         self.hover_idx = None;
 
         self.redraw_layered_surface(-self.screen_h);
@@ -1211,8 +1638,8 @@ impl AppState {
             let _ = SetWindowPos(
                 self.veil_hwnd,
                 HWND_TOPMOST,
-                0,
-                -self.screen_h,
+                self.mon_work_x,
+                self.mon_work_y - self.screen_h,
                 self.screen_w,
                 self.screen_h,
                 SWP_SHOWWINDOW,
@@ -1236,9 +1663,14 @@ impl AppState {
         self.anim_opening = false;
         self.is_dragging = false;
         self.drag_idx = None;
+        self.lasso_down = false;
+        self.lasso_active = false;
+        self.rename_idx = None;
+        self.rename_buffer.clear();
         self.type_buffer.clear();
         self.toast_text.clear();
         self.selected_idx = None;
+        self.selected_set.clear();
         self.close_context_menu();
 
         self.anim_start = Instant::now();
@@ -1265,8 +1697,8 @@ impl AppState {
             let _ = SetWindowPos(
                 self.veil_hwnd,
                 HWND::default(),
-                0,
-                target_y,
+                self.mon_work_x,
+                self.mon_work_y + target_y,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1346,6 +1778,7 @@ impl AppState {
             self.context_item_idx = Some(idx);
             let disp = self.items[idx].display_name.clone();
             let ppath = self.items[idx].parsing_path.clone();
+            let pinned = self.is_item_pinned(idx);
 
             rows.push(AetherMenuRow {
                 kind: "header",
@@ -1367,13 +1800,48 @@ impl AppState {
                 action: Some(MenuAction::OpenItemAdmin),
                 ..AetherMenuRow::simple("action")
             });
+            rows.push(AetherMenuRow {
+                kind: "action",
+                icon_glyph: if pinned { "☆" } else { "★" },
+                text: if pinned {
+                    "Прибрати з Обраних".to_string()
+                } else {
+                    "Закріпити в Обраних".to_string()
+                },
+                is_accent: !pinned,
+                action: Some(MenuAction::TogglePinFavorite),
+                ..AetherMenuRow::simple("action")
+            });
             if !ppath.is_empty() && !ppath.starts_with("::") {
                 rows.push(AetherMenuRow::simple("sep"));
+                rows.push(AetherMenuRow {
+                    kind: "action",
+                    icon_glyph: "✎",
+                    text: "Перейменувати (F2)".to_string(),
+                    action: Some(MenuAction::RenameItem),
+                    ..AetherMenuRow::simple("action")
+                });
                 rows.push(AetherMenuRow {
                     kind: "action",
                     icon_glyph: "❐",
                     text: "Показати в Провіднику".to_string(),
                     action: Some(MenuAction::ShowInExplorer),
+                    ..AetherMenuRow::simple("action")
+                });
+                rows.push(AetherMenuRow {
+                    kind: "action",
+                    icon_glyph: "☰",
+                    text: "Меню Windows (Shift+ПКМ)".to_string(),
+                    action: Some(MenuAction::NativeExplorerMenu),
+                    ..AetherMenuRow::simple("action")
+                });
+                rows.push(AetherMenuRow::simple("sep"));
+                rows.push(AetherMenuRow {
+                    kind: "action",
+                    icon_glyph: "✕",
+                    text: "Видалити в Кошик (Del)".to_string(),
+                    is_danger: true,
+                    action: Some(MenuAction::DeleteItem),
                     ..AetherMenuRow::simple("action")
                 });
             }
@@ -1486,7 +1954,7 @@ impl AppState {
         let total_w = menu_w + shadow_pad * 2;
         let total_h = menu_h + shadow_pad * 2;
 
-        let wa = primary_working_area();
+        let wa = RectI::new(self.mon_work_x, self.mon_work_y, self.screen_w, self.screen_h);
         let mut x = screen_pt.x - shadow_pad;
         let mut py = screen_pt.y - shadow_pad;
         if x + menu_w + shadow_pad > wa.right() - self.s(8.0) {
@@ -1574,6 +2042,43 @@ impl AppState {
             MenuAction::OpenItemAdmin => {
                 if let Some(idx) = self.context_item_idx {
                     self.launch_item_async(idx, true);
+                }
+            }
+            MenuAction::TogglePinFavorite => {
+                if let Some(idx) = self.context_item_idx {
+                    self.toggle_pin_item(idx);
+                }
+            }
+            MenuAction::RenameItem => {
+                if let Some(idx) = self.context_item_idx {
+                    self.selected_idx = Some(idx);
+                    self.start_rename_selected();
+                }
+            }
+            MenuAction::DeleteItem => {
+                if let Some(idx) = self.context_item_idx {
+                    if !self.selected_set.contains(&idx) {
+                        self.selected_set.clear();
+                        self.selected_set.insert(idx);
+                    }
+                    self.selected_idx = Some(idx);
+                    self.delete_selected_to_recycle_bin();
+                }
+            }
+            MenuAction::NativeExplorerMenu => {
+                if let Some(idx) = self.context_item_idx {
+                    if let Some(it) = self.items.get(idx) {
+                        let p = it.parsing_path.clone();
+                        let pt = cursor_pos();
+                        if !p.is_empty() {
+                            self.menu_open = true;
+                            show_explorer_context_menu(self.veil_hwnd, &p, pt);
+                            self.menu_open = false;
+                            unsafe {
+                                let _ = SetTimer(self.veil_hwnd, TIMER_FSW_DEBOUNCE, 600, None);
+                            }
+                        }
+                    }
                 }
             }
             MenuAction::ShowInExplorer => {
@@ -2238,6 +2743,29 @@ unsafe extern "system" fn veil_wnd_proc(
                 if !app.is_open || app.is_animating {
                     return;
                 }
+                if app.lasso_down && left_down {
+                    let dx = pt.x - app.lasso_start.x;
+                    let dy = pt.y - app.lasso_start.y;
+                    if !app.lasso_active && (dx.abs() > 8 || dy.abs() > 8) {
+                        app.lasso_active = true;
+                    }
+                    if app.lasso_active {
+                        app.lasso_cur = pt;
+                        let lr = app.lasso_rect();
+                        app.selected_set.clear();
+                        app.selected_idx = None;
+                        for (i, it) in app.items.iter().enumerate() {
+                            if it.hit_rect.intersects(&lr) {
+                                app.selected_set.insert(i);
+                                if app.selected_idx.is_none() {
+                                    app.selected_idx = Some(i);
+                                }
+                            }
+                        }
+                        app.redraw_layered_surface(0);
+                    }
+                    return;
+                }
                 if let Some(d_idx) = app.drag_idx {
                     if left_down {
                         let dx = pt.x - app.drag_start_mouse.x;
@@ -2255,9 +2783,15 @@ unsafe extern "system" fn veil_wnd_proc(
                         return;
                     }
                 }
-                let hit = app.hit_test(pt);
-                if hit != app.hover_idx {
+                let pin_hit = app.hit_test_pin_dock(pt);
+                let hit = if pin_hit.is_some() {
+                    None
+                } else {
+                    app.hit_test(pt)
+                };
+                if hit != app.hover_idx || pin_hit != app.pin_hover_idx {
                     app.hover_idx = hit;
+                    app.pin_hover_idx = pin_hit;
                     app.redraw_layered_surface(0);
                 }
             });
@@ -2269,11 +2803,36 @@ unsafe extern "system" fn veil_wnd_proc(
                 if !app.is_open {
                     return;
                 }
+                if app.rename_idx.is_some() {
+                    app.commit_rename();
+                }
+                if let Some(pin_idx) = app.hit_test_pin_dock(pt) {
+                    app.launch_item_async(pin_idx, false);
+                    return;
+                }
                 let hit = app.hit_test(pt);
                 let Some(idx) = hit else {
-                    app.slide_up();
+                    // Begin potential lasso selection; plain click without drag closes curtain
+                    app.lasso_down = true;
+                    app.lasso_active = false;
+                    app.lasso_start = pt;
+                    app.lasso_cur = pt;
+                    let _ = SetCapture(hwnd);
                     return;
                 };
+                if is_ctrl_down() {
+                    if !app.selected_set.remove(&idx) {
+                        app.selected_set.insert(idx);
+                    }
+                    app.selected_idx = Some(idx);
+                    app.redraw_layered_surface(0);
+                    return;
+                }
+                if !app.selected_set.contains(&idx) {
+                    app.selected_set.clear();
+                    app.selected_set.insert(idx);
+                }
+                app.selected_idx = Some(idx);
                 app.drag_idx = Some(idx);
                 app.is_dragging = false;
                 app.drag_start_mouse = pt;
@@ -2282,12 +2841,27 @@ unsafe extern "system" fn veil_wnd_proc(
                 app.drag_cur_x = app.drag_orig_x;
                 app.drag_cur_y = app.drag_orig_y;
                 let _ = SetCapture(hwnd);
+                app.redraw_layered_surface(0);
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
             with_app(|app| {
+                if app.lasso_down {
+                    app.lasso_down = false;
+                    if app.lasso_active {
+                        app.lasso_active = false;
+                        app.redraw_layered_surface(0);
+                    } else if !app.selected_set.is_empty() {
+                        app.selected_set.clear();
+                        app.selected_idx = None;
+                        app.redraw_layered_surface(0);
+                    } else {
+                        app.slide_up();
+                    }
+                    return;
+                }
                 let Some(idx) = app.drag_idx.take() else {
                     return;
                 };
@@ -2295,18 +2869,24 @@ unsafe extern "system" fn veil_wnd_proc(
                 app.is_dragging = false;
 
                 if was_drag {
-                    let cx = app.drag_cur_x;
-                    let cy = app.drag_cur_y;
-                    if app.cfg.grid_snap_mode {
-                        app.place_on_grid_with_auto_shift(idx, cx, cy);
+                    let dx = app.drag_cur_x - app.drag_orig_x;
+                    let dy = app.drag_cur_y - app.drag_orig_y;
+                    if app.selected_set.len() > 1 && app.selected_set.contains(&idx) {
+                        app.move_selected_group(dx, dy);
                     } else {
-                        app.items[idx].phys_x = cx;
-                        app.items[idx].phys_y = cy;
-                        app.items[idx].hit_rect = app.compute_hit_rect(cx, cy);
-                        let ppath = app.items[idx].parsing_path.clone();
-                        app.redraw_layered_surface(0);
-                        app.save_local_disk_cache();
-                        app.queue_commit_positions(vec![(ppath, cx, cy)]);
+                        let cx = app.drag_cur_x;
+                        let cy = app.drag_cur_y;
+                        if app.cfg.grid_snap_mode {
+                            app.place_on_grid_with_auto_shift(idx, cx, cy);
+                        } else {
+                            app.items[idx].phys_x = cx;
+                            app.items[idx].phys_y = cy;
+                            app.items[idx].hit_rect = app.compute_hit_rect(cx, cy);
+                            let ppath = app.items[idx].parsing_path.clone();
+                            app.redraw_layered_surface(0);
+                            app.save_local_disk_cache();
+                            app.queue_commit_positions(vec![(ppath, cx, cy)]);
+                        }
                     }
                 } else if app.cfg.single_click_launch {
                     app.launch_item_async(idx, false);
@@ -2336,6 +2916,20 @@ unsafe extern "system" fn veil_wnd_proc(
                     return;
                 }
                 let hit = app.hit_test(pt);
+                if let Some(idx) = hit {
+                    if is_shift_down() {
+                        let ppath = app.items[idx].parsing_path.clone();
+                        if !ppath.is_empty() && !ppath.starts_with("::") {
+                            app.menu_open = true;
+                            show_explorer_context_menu(hwnd, &ppath, screen_pt);
+                            app.menu_open = false;
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(hwnd);
+                            let _ = SetTimer(hwnd, TIMER_FSW_DEBOUNCE, 600, None);
+                            return;
+                        }
+                    }
+                }
                 app.show_custom_context_menu(hit, screen_pt);
             });
             return LRESULT(0);
@@ -2364,9 +2958,27 @@ unsafe extern "system" fn veil_wnd_proc(
                 if !app.is_open {
                     return;
                 }
+                if app.rename_idx.is_some() {
+                    if vk == VK_ESCAPE.0 {
+                        app.rename_idx = None;
+                        app.rename_buffer.clear();
+                        app.redraw_layered_surface(0);
+                    } else if vk == VK_RETURN.0 {
+                        app.commit_rename();
+                    } else if vk == VK_BACK.0 {
+                        app.rename_buffer.pop();
+                        app.redraw_layered_surface(0);
+                    }
+                    return;
+                }
+
                 if vk == VK_ESCAPE.0 {
                     if !app.type_buffer.is_empty() {
                         app.type_buffer.clear();
+                        app.selected_idx = None;
+                        app.redraw_layered_surface(0);
+                    } else if !app.selected_set.is_empty() {
+                        app.selected_set.clear();
                         app.selected_idx = None;
                         app.redraw_layered_surface(0);
                     } else {
@@ -2380,6 +2992,18 @@ unsafe extern "system" fn veil_wnd_proc(
                     app.type_buffer.pop();
                     app.update_quick_search_match();
                     app.redraw_layered_surface(0);
+                } else if vk == VK_F2.0 {
+                    app.start_rename_selected();
+                } else if vk == VK_DELETE.0 {
+                    app.delete_selected_to_recycle_bin();
+                } else if vk == VK_LEFT.0 {
+                    app.navigate_arrow(-1, 0);
+                } else if vk == VK_RIGHT.0 {
+                    app.navigate_arrow(1, 0);
+                } else if vk == VK_UP.0 {
+                    app.navigate_arrow(0, -1);
+                } else if vk == VK_DOWN.0 {
+                    app.navigate_arrow(0, 1);
                 }
             });
             return LRESULT(0);
@@ -2391,6 +3015,13 @@ unsafe extern "system" fn veil_wnd_proc(
                         if !app.is_open {
                             return;
                         }
+                        if app.rename_idx.is_some() {
+                            if !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                                app.rename_buffer.push(ch);
+                                app.redraw_layered_surface(0);
+                            }
+                            return;
+                        }
                         app.type_buffer.push(ch);
                         let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
                         let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);
@@ -2399,6 +3030,17 @@ unsafe extern "system" fn veil_wnd_proc(
                     });
                 }
             }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                app.dpi = get_window_dpi_scale(hwnd);
+                app.refresh_monitor_layout();
+                app.update_sensor_visibility_now();
+                if app.is_open {
+                    app.redraw_layered_surface(0);
+                }
+            });
             return LRESULT(0);
         }
         WM_DROPFILES => {
@@ -2449,6 +3091,17 @@ unsafe extern "system" fn veil_wnd_proc(
                     if !prev_grid && app.cfg.grid_snap_mode {
                         app.align_all_to_grid_now();
                     }
+                    app.update_sensor_visibility_now();
+                    if app.is_open {
+                        app.redraw_layered_surface(0);
+                    }
+                });
+                return LRESULT(0);
+            }
+            let srm = SUITE_RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
+            if srm != 0 && msg == srm {
+                with_app(|app| {
+                    app.apply_suite_settings();
                     app.update_sensor_visibility_now();
                     if app.is_open {
                         app.redraw_layered_surface(0);
@@ -2760,6 +3413,10 @@ pub fn run() {
         return;
     };
     RELOAD_MSG_ATOMIC.store(register_window_message(MSG_DESKTOP2_RELOAD), Ordering::Relaxed);
+    SUITE_RELOAD_MSG_ATOMIC.store(
+        register_window_message(MSG_SUITE_CONFIG_RELOAD),
+        Ordering::Relaxed,
+    );
     ACTION_MSG_ATOMIC.store(register_window_message(MSG_DESKTOP2_ACTION), Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
 
@@ -2771,9 +3428,11 @@ pub fn run() {
     let icon_cache_dir = base_dir.join("icon_cache");
     let _ = std::fs::create_dir_all(&icon_cache_dir);
 
-    let dpi = get_system_dpi_scale();
-    let wa = primary_working_area();
-    let screen_bounds = primary_screen_bounds();
+    let suite_cfg = SuiteConfig::load();
+    let mon = resolve_target_monitor(suite_cfg.target_monitor);
+    let dpi = mon.dpi_scale;
+    let wa = mon.work_area;
+    let screen_bounds = mon.bounds;
 
     unsafe {
         let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
@@ -2812,8 +3471,8 @@ pub fn run() {
             PCWSTR(veil_cls.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
-            0,
-            -wa.height - 20,
+            wa.x,
+            wa.y - wa.height - 20,
             wa.width,
             wa.height,
             HWND::default(),
@@ -2829,13 +3488,27 @@ pub fn run() {
         VEIL_HWND_ATOMIC.store(veil_hwnd.0 as isize, Ordering::Relaxed);
         TOGGLE_MSG_ATOMIC.store(_instance_guard.toggle_msg, Ordering::Relaxed);
 
-        let _ = RegisterHotKey(veil_hwnd, HOTKEY_ID, MOD_ALT, VK_OEM_3);
+        let hk = suite_cfg.hotkey_desktop2;
+        if hk.vk != 0 {
+            let _ = RegisterHotKey(veil_hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
+        }
+        apply_window_blur(
+            veil_hwnd,
+            suite_cfg.acrylic_blur_enabled,
+            true,
+            suite_cfg.acrylic_blur_opacity,
+        );
         DragAcceptFiles(veil_hwnd, true);
         let _ = ShowWindow(veil_hwnd, SW_HIDE);
 
         let sensor_w = 560;
         let sensor_h = 10;
-        let sensor_bounds = RectI::new((screen_bounds.width - sensor_w) / 2, 0, sensor_w, sensor_h);
+        let sensor_bounds = RectI::new(
+            screen_bounds.x + (screen_bounds.width - sensor_w) / 2,
+            screen_bounds.y,
+            sensor_w,
+            sensor_h,
+        );
         let sensor_title = to_wide("");
         let sensor_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -2877,6 +3550,7 @@ pub fn run() {
             layout_cache_path: base_dir.join("layout_cache.json"),
             icon_cache_dir,
             cfg: VeilConfig::default(),
+            suite_cfg,
             sensor: SensorState {
                 hwnd: sensor_hwnd,
                 bounds: sensor_bounds,
@@ -2892,6 +3566,9 @@ pub fn run() {
             grid_step_y: 164,
             grid_cols: 19,
             grid_rows: 9,
+            mon_bounds: screen_bounds,
+            mon_work_x: wa.x,
+            mon_work_y: wa.y,
             screen_w: wa.width,
             screen_h: wa.height,
             dpi,
@@ -2904,6 +3581,15 @@ pub fn run() {
             items: Vec::new(),
             hover_idx: None,
             selected_idx: None,
+            selected_set: HashSet::new(),
+            lasso_down: false,
+            lasso_active: false,
+            lasso_start: PointI::default(),
+            lasso_cur: PointI::default(),
+            pin_hit_rects: Vec::new(),
+            pin_hover_idx: None,
+            rename_idx: None,
+            rename_buffer: String::new(),
             drag_idx: None,
             is_dragging: false,
             drag_start_mouse: PointI::default(),
@@ -2944,6 +3630,7 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
 
+        VEIL_HWND_ATOMIC.store(0, Ordering::Relaxed);
         with_app(|app| {
             app.close_context_menu();
             for h in app.hooks.drain(..) {
@@ -2954,6 +3641,9 @@ pub fn run() {
             if !app.sensor.hwnd.0.is_null() {
                 let _ = DestroyWindow(app.sensor.hwnd);
             }
+        });
+        APP.with(|cell| {
+            *cell.borrow_mut() = None;
         });
     }
 }

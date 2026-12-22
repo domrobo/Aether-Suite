@@ -11,40 +11,46 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
-    MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+    VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
     PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
+    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_POPUP,
 };
 
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
     PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
-    COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
+    COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
+    STRING_ALIGN_NEAR,
 };
 use crate::suite_ipc::{
-    apply_vscode_preset, broadcast_msg, create_desktop_shortcut, find_repo_asset_dir,
-    is_suite_autostart_enabled, set_suite_autostart_enabled, stop_all_modules,
-    sync_modules_with_config, DashboardConfig, SuiteConfig, SuiteModule, VeilConfig, WidgetConfig,
-    ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE, ACT_WIDGET_RESET_POS,
-    MSG_DASHBOARD_RELOAD, MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD, MSG_LAUNCHER_SHOW,
-    MSG_SUITE_QUIT_ALL, MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
+    apply_vscode_preset, broadcast_msg, broadcast_suite_reload_all, create_desktop_shortcut,
+    find_repo_asset_dir, is_suite_autostart_enabled, set_suite_autostart_enabled, stop_all_modules,
+    sync_modules_with_config, DashboardConfig, HotkeyBinding, SuiteConfig, SuiteModule,
+    SuiteProfile, VeilConfig, WidgetConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC,
+    ACT_D2_SAVE_BASELINE, ACT_WIDGET_RESET_POS, MSG_DASHBOARD_RELOAD, MSG_DESKTOP2_ACTION,
+    MSG_DESKTOP2_RELOAD, MSG_LAUNCHER_SHOW, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL,
+    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, cursor_pos, get_system_dpi_scale, primary_working_area,
-    register_window_message, scale, set_dpi_aware, shell_open_uri, to_wide,
+    acquire_single_instance, apply_window_blur, cursor_pos, enumerate_monitors, format_hotkey,
+    get_system_dpi_scale, get_window_dpi_scale, pick_open_profile_path, pick_save_profile_path,
+    primary_working_area, register_window_message, scale, set_dpi_aware, shell_open_uri, to_wide,
     toggle_classic_desktop_icons,
 };
 
 const HOTKEY_LAUNCHER_ID: i32 = 9090;
-const VK_A: u32 = 0x41;
+const HOTKEY_TEST_ID: i32 = 9998;
 
 const TIMER_STATUS_POLL: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
@@ -68,6 +74,14 @@ enum HitId {
     TriggerModule(usize),
     ToggleAutostart,
     ToggleLauncherHotkey,
+    ToggleSingleProcess,
+    ToggleAcrylicBlur,
+    AcrylicSlider,
+    CycleTargetMonitor,
+    RecordHotkey(usize), // 0=Launcher, 1=Desktop2, 2=Widget, 3=Dashboard
+    ResetHotkeys,
+    ExportProfile,
+    ImportProfile,
     CreateDesktopShortcut,
     ToggleWindowsIcons,
 
@@ -90,6 +104,9 @@ enum HitId {
 
     // Tab 3: Control Center & Themes
     DashSelectTheme(usize),
+    DashEditCity,
+    DashSaveCity,
+    DashClearCity,
     ApplyVsCode(&'static str),
     OpenWallpaperFolder,
 }
@@ -98,6 +115,7 @@ enum HitId {
 struct HitZone {
     id: HitId,
     rect: RectI,
+    in_scroll_view: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +123,7 @@ enum DragSlider {
     None,
     D2Backdrop(RectI),
     WidgetDensity(RectI),
+    AcrylicOpacity(RectI),
 }
 
 struct LauncherApp {
@@ -120,6 +139,15 @@ struct LauncherApp {
     is_visible: bool,
 
     active_tab: usize,
+    scroll_y: i32,
+    max_scroll: i32,
+    content_viewport: RectI,
+    recording_in_scroll: bool,
+
+    recording_hotkey: Option<usize>,
+    editing_city: bool,
+    city_input_buf: String,
+
     suite_cfg: SuiteConfig,
     veil_cfg: VeilConfig,
     widget_cfg: WidgetConfig,
@@ -214,10 +242,22 @@ impl LauncherApp {
         changed
     }
 
+    fn push_hit(&mut self, id: HitId, rect: RectI) {
+        self.hit_zones.push(HitZone {
+            id,
+            rect,
+            in_scroll_view: self.recording_in_scroll,
+        });
+    }
+
     fn reload_sub_configs(&mut self) {
+        self.suite_cfg = SuiteConfig::load();
         self.veil_cfg = VeilConfig::load();
         self.widget_cfg = WidgetConfig::load();
         self.dash_cfg = DashboardConfig::load();
+        if !self.editing_city {
+            self.city_input_buf = self.dash_cfg.weather_city.clone();
+        }
         let _ = self.refresh_live_states();
     }
 
@@ -236,10 +276,136 @@ impl LauncherApp {
     fn apply_hotkey_registration(&self) {
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER_ID);
-            if self.suite_cfg.launcher_hotkey_alt_a {
-                let _ = RegisterHotKey(self.hwnd, HOTKEY_LAUNCHER_ID, MOD_ALT, VK_A);
+            let hk = self.suite_cfg.hotkey_launcher;
+            if self.suite_cfg.launcher_hotkey_alt_a && hk.vk != 0 {
+                let _ = RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_LAUNCHER_ID,
+                    HOT_KEY_MODIFIERS(hk.mods),
+                    hk.vk,
+                );
             }
         }
+    }
+
+    fn apply_blur_now(&self) {
+        apply_window_blur(
+            self.hwnd,
+            self.suite_cfg.acrylic_blur_enabled,
+            true,
+            self.suite_cfg.acrylic_blur_opacity,
+        );
+    }
+
+    fn try_record_hotkey(&mut self, vk: u32) {
+        let Some(slot) = self.recording_hotkey else {
+            return;
+        };
+        if vk == VK_ESCAPE.0 as u32 {
+            self.recording_hotkey = None;
+            self.show_toast("Запис хоткея скасовано", false);
+            return;
+        }
+        // Ignore pure modifier keys
+        if matches!(
+            vk as u16,
+            x if x == VK_SHIFT.0
+                || x == VK_LSHIFT.0
+                || x == VK_RSHIFT.0
+                || x == VK_CONTROL.0
+                || x == VK_LCONTROL.0
+                || x == VK_RCONTROL.0
+                || x == VK_MENU.0
+                || x == VK_LMENU.0
+                || x == VK_RMENU.0
+                || x == VK_LWIN.0
+                || x == VK_RWIN.0
+        ) {
+            return;
+        }
+
+        let mut mods = 0u32;
+        unsafe {
+            if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                mods |= 0x0001; // MOD_ALT
+            }
+            if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                mods |= 0x0002; // MOD_CONTROL
+            }
+            if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                mods |= 0x0004; // MOD_SHIFT
+            }
+            if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0)
+            {
+                mods |= 0x0008; // MOD_WIN
+            }
+        }
+        let is_fn_key = (0x70..=0x7B).contains(&vk);
+        if mods == 0 && !is_fn_key {
+            self.show_toast("Додай модифікатор (Alt / Ctrl / Shift / Win) або F1–F12", true);
+            return;
+        }
+
+        let candidate = HotkeyBinding::new(mods, vk);
+        // Check duplicate within Aether Suite itself
+        let existing = [
+            self.suite_cfg.hotkey_launcher,
+            self.suite_cfg.hotkey_desktop2,
+            self.suite_cfg.hotkey_widget,
+            self.suite_cfg.hotkey_dashboard,
+        ];
+        if existing
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| i != slot && b == candidate)
+        {
+            self.show_toast("Ця комбінація вже використовується іншим модулем Suite", true);
+            return;
+        }
+
+        // Probe OS-level conflict via RegisterHotKey when changing Launcher or a non-same key
+        if existing[slot] != candidate {
+            unsafe {
+                if slot == 0 {
+                    let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER_ID);
+                }
+                let ok = RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_TEST_ID,
+                    HOT_KEY_MODIFIERS(candidate.mods),
+                    candidate.vk,
+                )
+                .is_ok();
+                if ok {
+                    let _ = UnregisterHotKey(self.hwnd, HOTKEY_TEST_ID);
+                } else {
+                    if slot == 0 {
+                        self.apply_hotkey_registration();
+                    }
+                    self.show_toast(
+                        format!("Комбінація {} зайнята іншою програмою!", format_hotkey(mods, vk)),
+                        true,
+                    );
+                    return;
+                }
+            }
+        }
+
+        match slot {
+            0 => self.suite_cfg.hotkey_launcher = candidate,
+            1 => self.suite_cfg.hotkey_desktop2 = candidate,
+            2 => self.suite_cfg.hotkey_widget = candidate,
+            _ => self.suite_cfg.hotkey_dashboard = candidate,
+        }
+        self.recording_hotkey = None;
+        self.suite_cfg.save();
+        self.apply_hotkey_registration();
+        broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+        self.show_toast(
+            format!("Хоткей збережено: {}", format_hotkey(candidate.mods, candidate.vk)),
+            false,
+        );
     }
 
     fn show_window(&mut self) {
@@ -393,23 +559,62 @@ impl LauncherApp {
                 );
 
                 // 1. Header
+                self.recording_in_scroll = false;
                 self.draw_header(&g, RectI::new(card.x, card.y, card.width, header_h));
 
                 // 2. Sidebar
                 self.draw_sidebar(&g, sb_rect);
 
-                // 3. Active Tab Content
+                // 3. Active Tab Content (scrollable clipped viewport)
                 let content_r = RectI::new(
                     card.x + sidebar_w + self.s(22.0),
-                    card.y + header_h + self.s(18.0),
-                    card.width - sidebar_w - self.s(44.0),
-                    card.height - header_h - self.s(36.0),
+                    card.y + header_h + self.s(16.0),
+                    card.width - sidebar_w - self.s(36.0),
+                    card.height - header_h - self.s(30.0),
                 );
-                match self.active_tab {
-                    0 => self.draw_tab_modules(&g, content_r),
-                    1 => self.draw_tab_desktop2(&g, content_r),
-                    2 => self.draw_tab_widget(&g, content_r),
-                    _ => self.draw_tab_dashboard(&g, content_r),
+                self.content_viewport = content_r;
+                self.recording_in_scroll = true;
+
+                let saved_clip = g.save();
+                g.set_clip_rect(RectF::from_rect(content_r), COMBINE_MODE_INTERSECT);
+                let draw_r = RectI::new(
+                    content_r.x,
+                    content_r.y - self.scroll_y,
+                    content_r.width - self.s(10.0),
+                    content_r.height,
+                );
+                let content_h = match self.active_tab {
+                    0 => self.draw_tab_modules(&g, draw_r),
+                    1 => self.draw_tab_desktop2(&g, draw_r),
+                    2 => self.draw_tab_widget(&g, draw_r),
+                    _ => self.draw_tab_dashboard(&g, draw_r),
+                };
+                g.restore(saved_clip);
+                self.recording_in_scroll = false;
+
+                self.max_scroll = (content_h - content_r.height).max(0);
+                if self.scroll_y > self.max_scroll {
+                    self.scroll_y = self.max_scroll;
+                }
+
+                // Sleek glass scrollbar when content overflows
+                if self.max_scroll > 0 {
+                    let sb_w = self.s(4.0).max(3);
+                    let sb_x = content_r.right() - sb_w;
+                    let track_r = RectI::new(sb_x, content_r.y, sb_w, content_r.height);
+                    if let Some(tp) = GraphicsPath::round_rect(track_r, sb_w / 2) {
+                        let tb = SolidBrush::new(Color::argb(30, 210, 198, 255));
+                        g.fill_path(&tb, &tp);
+                    }
+                    let vis_ratio = (content_r.height as f64 / content_h.max(1) as f64).clamp(0.15, 1.0);
+                    let thumb_h = ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(26.0));
+                    let scroll_frac = self.scroll_y as f64 / self.max_scroll.max(1) as f64;
+                    let thumb_y = content_r.y + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
+                    let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
+                    if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
+                        let hb = SolidBrush::new(Color::argb(150, 245, 179, 82));
+                        g.fill_path(&hb, &hp);
+                    }
                 }
 
                 // Toast feedback banner at bottom of content area
@@ -585,14 +790,8 @@ impl LauncherApp {
         let r_close = RectI::new(r.right() - self.s(16.0) - btn_sz, by, btn_sz, btn_sz);
         let r_min = RectI::new(r_close.x - self.s(6.0) - btn_sz, by, btn_sz, btn_sz);
 
-        self.hit_zones.push(HitZone {
-            id: HitId::WinMinimize,
-            rect: r_min,
-        });
-        self.hit_zones.push(HitZone {
-            id: HitId::WinCloseToTray,
-            rect: r_close,
-        });
+        self.push_hit(HitId::WinMinimize, r_min);
+        self.push_hit(HitId::WinCloseToTray, r_close);
 
         if self.hover_hit == Some(HitId::WinMinimize) {
             let hb = SolidBrush::new(Color::argb(36, 255, 255, 255));
@@ -656,10 +855,7 @@ impl LauncherApp {
 
         for (i, &(glyph, label)) in TABS.iter().enumerate() {
             let tr = RectI::new(r.x + pad_x, y, r.width - pad_x * 2, item_h);
-            self.hit_zones.push(HitZone {
-                id: HitId::NavTab(i),
-                rect: tr,
-            });
+            self.push_hit(HitId::NavTab(i), tr);
             let active = self.active_tab == i;
             let hov = self.hover_hit == Some(HitId::NavTab(i));
 
@@ -775,38 +971,54 @@ impl LauncherApp {
 
     // --- Tab 0: Modules & System Integration ---
 
-    fn draw_tab_modules(&mut self, g: &Graphics, r: RectI) {
+    fn draw_tab_modules(&mut self, g: &Graphics, r: RectI) -> i32 {
         self.draw_section_heading(
             g,
             r.x,
             r.y,
             "Керування модулями Aether Suite",
-            "Вмикай потрібні віджети або відкривай їх у 1 клік. При закритті вікна лаунчер згортається в трей.",
+            "Вмикай потрібні віджети, налаштовуй монітор, розмиття, хоткеї та профілі. Прокрути вниз для додаткових опцій.",
         );
+
+        let hk_d2 = format_hotkey(
+            self.suite_cfg.hotkey_desktop2.mods,
+            self.suite_cfg.hotkey_desktop2.vk,
+        );
+        let hk_wid = format_hotkey(
+            self.suite_cfg.hotkey_widget.mods,
+            self.suite_cfg.hotkey_widget.vk,
+        );
+        let hk_dash = format_hotkey(
+            self.suite_cfg.hotkey_dashboard.mods,
+            self.suite_cfg.hotkey_dashboard.vk,
+        );
+        let d2_sub = format!("{}  •  Верхній край екрана", hk_d2);
+        let wid_sub = format!("{}  •  Spotify / YouTube / Браузери", hk_wid);
+        let dash_sub = format!("{}  •  Правий верхній кут", hk_dash);
 
         let cards: [(&str, &str, &str, bool); 3] = [
             (
                 "Desktop 2.0 — Прозора шторка столу",
-                "Alt + ~  •  Верхній край екрана",
+                d2_sub.as_str(),
                 "Відкрити",
                 self.suite_cfg.enable_desktop2,
             ),
             (
                 "Aether Media Widget — Музичний плеєр",
-                "Alt + M  •  Spotify / YouTube / Браузери",
+                wid_sub.as_str(),
                 "Показати",
                 self.suite_cfg.enable_widget,
             ),
             (
                 "Aether Control Center — Панель керування",
-                "Alt + S  •  Правий верхній кут",
+                dash_sub.as_str(),
                 "Відкрити",
                 self.suite_cfg.enable_dashboard,
             ),
         ];
 
         let mut y = r.y + self.s(50.0);
-        let card_h = self.s(74.0);
+        let card_h = self.s(70.0);
         let f_name = Font::new("Segoe UI Semibold", 9.6);
         let f_sub = Font::new("Segoe UI", 8.0);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
@@ -819,7 +1031,7 @@ impl LauncherApp {
             let dot_sz = self.s(9.0);
             let dot_r = RectI::new(
                 cr.x + self.s(16.0),
-                cr.y + self.s(18.0),
+                cr.y + self.s(17.0),
                 dot_sz,
                 dot_sz,
             );
@@ -837,7 +1049,7 @@ impl LauncherApp {
                 &tb,
                 RectF::new(
                     (cr.x + self.s(32.0)) as f32,
-                    (cr.y + self.s(10.0)) as f32,
+                    (cr.y + self.s(9.0)) as f32,
                     (cr.width - self.s(185.0)) as f32,
                     self.s(24.0) as f32,
                 ),
@@ -852,7 +1064,7 @@ impl LauncherApp {
                 &sb,
                 RectF::new(
                     (cr.x + self.s(32.0)) as f32,
-                    (cr.y + self.s(36.0)) as f32,
+                    (cr.y + self.s(34.0)) as f32,
                     (cr.width - self.s(185.0)) as f32,
                     self.s(22.0) as f32,
                 ),
@@ -877,12 +1089,12 @@ impl LauncherApp {
             );
             self.draw_switch(g, sw_r, HitId::ToggleModule(i), enabled && alive);
 
-            y += card_h + self.s(10.0);
+            y += card_h + self.s(9.0);
         }
 
-        // System integration card
+        // System integration & Multi-monitor + Single-Process card
         y += self.s(4.0);
-        let sys_r = RectI::new(r.x, y, r.width, self.s(134.0));
+        let sys_r = RectI::new(r.x, y, r.width, self.s(210.0));
         self.draw_glass_card(g, sys_r, self.s(13.0));
 
         self.draw_toggle_row(
@@ -891,7 +1103,7 @@ impl LauncherApp {
                 sys_r.x + self.s(14.0),
                 sys_r.y + self.s(8.0),
                 sys_r.width - self.s(28.0),
-                self.s(36.0),
+                self.s(34.0),
             ),
             "⚡  Автозапуск Aether Suite разом із Windows (тихий старт у треї)",
             self.autostart_on,
@@ -901,16 +1113,76 @@ impl LauncherApp {
             g,
             RectI::new(
                 sys_r.x + self.s(14.0),
-                sys_r.y + self.s(46.0),
+                sys_r.y + self.s(44.0),
                 sys_r.width - self.s(28.0),
-                self.s(36.0),
+                self.s(34.0),
             ),
-            "⌨  Глобальна гаряча клавіша Лаунчера (Alt + A)",
+            &format!(
+                "⌨  Глобальна гаряча клавіша Лаунчера ({})",
+                format_hotkey(
+                    self.suite_cfg.hotkey_launcher.mods,
+                    self.suite_cfg.hotkey_launcher.vk
+                )
+            ),
             self.suite_cfg.launcher_hotkey_alt_a,
             HitId::ToggleLauncherHotkey,
         );
+        self.draw_toggle_row(
+            g,
+            RectI::new(
+                sys_r.x + self.s(14.0),
+                sys_r.y + self.s(80.0),
+                sys_r.width - self.s(28.0),
+                self.s(34.0),
+            ),
+            "🧩  Однопроцесний режим (Single-Process Mode — менше RAM)",
+            self.suite_cfg.single_process_mode,
+            HitId::ToggleSingleProcess,
+        );
 
-        let btn_y = sys_r.y + self.s(90.0);
+        // Target monitor selector row
+        let mon_y = sys_r.y + self.s(120.0);
+        let f_lbl = Font::new("Segoe UI", 8.9);
+        let lb = SolidBrush::new(Color::rgb(235, 232, 246));
+        g.draw_string(
+            "🖥️  Цільовий монітор віджетів",
+            &f_lbl,
+            &lb,
+            RectF::new(
+                (sys_r.x + self.s(22.0)) as f32,
+                mon_y as f32,
+                self.s(220.0) as f32,
+                self.s(30.0) as f32,
+            ),
+            &sf_l,
+        );
+        let mons = enumerate_monitors();
+        let mon_label = if self.suite_cfg.target_monitor < 0 {
+            "Активний (за курсором)".to_string()
+        } else if let Some(m) = mons.get(self.suite_cfg.target_monitor as usize) {
+            if m.is_primary {
+                format!("Монітор {} (Основний)", m.index + 1)
+            } else {
+                format!("Монітор {} ({}×{})", m.index + 1, m.bounds.width, m.bounds.height)
+            }
+        } else {
+            "Монітор 1 (Основний)".to_string()
+        };
+        self.draw_pill_button(
+            g,
+            RectI::new(
+                sys_r.right() - self.s(214.0),
+                mon_y,
+                self.s(200.0),
+                self.s(30.0),
+            ),
+            HitId::CycleTargetMonitor,
+            &mon_label,
+            false,
+            false,
+        );
+
+        let btn_y = sys_r.y + self.s(164.0);
         let half_w = (sys_r.width - self.s(38.0)) / 2;
         self.draw_pill_button(
             g,
@@ -933,11 +1205,149 @@ impl LauncherApp {
             false,
             false,
         );
+
+        // Acrylic Backdrop Blur card
+        y += sys_r.height + self.s(10.0);
+        let blur_h = if self.suite_cfg.acrylic_blur_enabled {
+            self.s(108.0)
+        } else {
+            self.s(52.0)
+        };
+        let blur_r = RectI::new(r.x, y, r.width, blur_h);
+        self.draw_glass_card(g, blur_r, self.s(13.0));
+        self.draw_toggle_row(
+            g,
+            RectI::new(
+                blur_r.x + self.s(14.0),
+                blur_r.y + self.s(8.0),
+                blur_r.width - self.s(28.0),
+                self.s(36.0),
+            ),
+            "✨  Апаратне розмиття фону (DWM Acrylic Blur)",
+            self.suite_cfg.acrylic_blur_enabled,
+            HitId::ToggleAcrylicBlur,
+        );
+        if self.suite_cfg.acrylic_blur_enabled {
+            let blur_pct =
+                (((self.suite_cfg.acrylic_blur_opacity as f64 / 220.0) * 100.0).round() as i32)
+                    .clamp(0, 100);
+            let track = self.draw_labeled_slider(
+                g,
+                RectI::new(
+                    blur_r.x + self.s(18.0),
+                    blur_r.y + self.s(48.0),
+                    blur_r.width - self.s(36.0),
+                    self.s(50.0),
+                ),
+                "Інтенсивність Acrylic-тонування",
+                blur_pct,
+                HitId::AcrylicSlider,
+            );
+            if matches!(self.drag_slider, DragSlider::AcrylicOpacity(_)) {
+                self.drag_slider = DragSlider::AcrylicOpacity(track);
+            }
+        }
+
+        // Custom Hotkeys card
+        y += blur_r.height + self.s(10.0);
+        let hk_r = RectI::new(r.x, y, r.width, self.s(148.0));
+        self.draw_glass_card(g, hk_r, self.s(13.0));
+        let f_hdr = Font::new("Segoe UI Semibold", 9.0);
+        let hb = SolidBrush::new(Color::WHITE);
+        g.draw_string(
+            "Гарячі клавіші (натисни на кнопку, щоб записати нову комбінацію)",
+            &f_hdr,
+            &hb,
+            RectF::new(
+                (hk_r.x + self.s(16.0)) as f32,
+                (hk_r.y + self.s(10.0)) as f32,
+                (hk_r.width - self.s(105.0)) as f32,
+                self.s(22.0) as f32,
+            ),
+            &sf_l,
+        );
+        self.draw_pill_button(
+            g,
+            RectI::new(hk_r.right() - self.s(86.0), hk_r.y + self.s(8.0), self.s(72.0), self.s(24.0)),
+            HitId::ResetHotkeys,
+            "Скинути",
+            false,
+            false,
+        );
+
+        let hk_defs = [
+            (0usize, "Лаунчер", self.suite_cfg.hotkey_launcher),
+            (1usize, "Desktop 2.0", self.suite_cfg.hotkey_desktop2),
+            (2usize, "Медіа Віджет", self.suite_cfg.hotkey_widget),
+            (3usize, "Control Center", self.suite_cfg.hotkey_dashboard),
+        ];
+        let cell_w = (hk_r.width - self.s(38.0)) / 2;
+        for (idx, lbl, bind) in hk_defs {
+            let col = (idx % 2) as i32;
+            let row = (idx / 2) as i32;
+            let cx = hk_r.x + self.s(14.0) + col * (cell_w + self.s(10.0));
+            let cy = hk_r.y + self.s(42.0) + row * self.s(46.0);
+            let is_rec = self.recording_hotkey == Some(idx);
+            let btn_txt = if is_rec {
+                "Натисни клавішу…".to_string()
+            } else {
+                format!("{}:  {}", lbl, format_hotkey(bind.mods, bind.vk))
+            };
+            self.draw_pill_button(
+                g,
+                RectI::new(cx, cy, cell_w, self.s(36.0)),
+                HitId::RecordHotkey(idx),
+                &btn_txt,
+                is_rec,
+                false,
+            );
+        }
+
+        // Profiles Export / Import card
+        y += hk_r.height + self.s(10.0);
+        let prof_r = RectI::new(r.x, y, r.width, self.s(84.0));
+        self.draw_glass_card(g, prof_r, self.s(13.0));
+        g.draw_string(
+            "Профілі налаштувань (експорт / імпорт усіх конфігів в 1 клік)",
+            &f_hdr,
+            &hb,
+            RectF::new(
+                (prof_r.x + self.s(16.0)) as f32,
+                (prof_r.y + self.s(10.0)) as f32,
+                (prof_r.width - self.s(32.0)) as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        let pb_w = (prof_r.width - self.s(38.0)) / 2;
+        self.draw_pill_button(
+            g,
+            RectI::new(prof_r.x + self.s(14.0), prof_r.y + self.s(38.0), pb_w, self.s(32.0)),
+            HitId::ExportProfile,
+            "📤  Експорт профілю (.json)",
+            true,
+            false,
+        );
+        self.draw_pill_button(
+            g,
+            RectI::new(
+                prof_r.x + self.s(24.0) + pb_w,
+                prof_r.y + self.s(38.0),
+                pb_w,
+                self.s(32.0),
+            ),
+            HitId::ImportProfile,
+            "📥  Імпорт профілю (.json)",
+            false,
+            false,
+        );
+
+        (prof_r.bottom() - r.y) + self.s(24.0)
     }
 
     // --- Tab 1: Desktop 2.0 Settings ---
 
-    fn draw_tab_desktop2(&mut self, g: &Graphics, r: RectI) {
+    fn draw_tab_desktop2(&mut self, g: &Graphics, r: RectI) -> i32 {
         self.draw_section_heading(
             g,
             r.x,
@@ -1039,10 +1449,7 @@ impl LauncherApp {
                 chip_w,
                 self.s(30.0),
             );
-            self.hit_zones.push(HitZone {
-                id: HitId::D2Swatch(tid),
-                rect: cr,
-            });
+            self.push_hit(HitId::D2Swatch(tid), cr);
             let active = self.veil_cfg.glass_tint_index == tid;
             let hov = self.hover_hit == Some(HitId::D2Swatch(tid));
             if let Some(p) = GraphicsPath::round_rect(cr, self.s(8.0)) {
@@ -1147,11 +1554,12 @@ impl LauncherApp {
             false,
             false,
         );
+        (y + self.s(36.0) - r.y) + self.s(20.0)
     }
 
     // --- Tab 2: Media Widget Settings ---
 
-    fn draw_tab_widget(&mut self, g: &Graphics, r: RectI) {
+    fn draw_tab_widget(&mut self, g: &Graphics, r: RectI) -> i32 {
         self.draw_section_heading(
             g,
             r.x,
@@ -1221,15 +1629,16 @@ impl LauncherApp {
             g,
             RectI::new(r.x + half_w + self.s(12.0), y, half_w, self.s(38.0)),
             HitId::WidToggleShow,
-            "👁  Показати / Сховати (Alt + M)",
+            "👁  Показати / Сховати",
             false,
             false,
         );
+        (y + self.s(38.0) - r.y) + self.s(20.0)
     }
 
     // --- Tab 3: Control Center & Visual Themes ---
 
-    fn draw_tab_dashboard(&mut self, g: &Graphics, r: RectI) {
+    fn draw_tab_dashboard(&mut self, g: &Graphics, r: RectI) -> i32 {
         self.draw_section_heading(
             g,
             r.x,
@@ -1289,10 +1698,7 @@ impl LauncherApp {
                 col_w,
                 row_h,
             );
-            self.hit_zones.push(HitZone {
-                id: HitId::DashSelectTheme(i),
-                rect: tr,
-            });
+            self.push_hit(HitId::DashSelectTheme(i), tr);
 
             let active = self.dash_cfg.theme_index == i;
             let hov = self.hover_hit == Some(HitId::DashSelectTheme(i));
@@ -1357,12 +1763,99 @@ impl LauncherApp {
             );
         }
 
-        // VS Code & Wallpaper extras card
+        // Weather city selector card (Open-Meteo)
         y += 3 * (row_h + gap) + self.s(6.0);
+        let w_r = RectI::new(r.x, y, r.width, self.s(82.0));
+        self.draw_glass_card(g, w_r, self.s(13.0));
+        let lbl_b = SolidBrush::new(Color::rgb(228, 224, 244));
+        g.draw_string(
+            "Місто для погоди Open-Meteo (залиш порожнім для автовизначення по IP):",
+            &f_s,
+            &lbl_b,
+            RectF::new(
+                (w_r.x + self.s(14.0)) as f32,
+                (w_r.y + self.s(8.0)) as f32,
+                (w_r.width - self.s(28.0)) as f32,
+                self.s(20.0) as f32,
+            ),
+            &sf_l,
+        );
+        let btn_save_w = self.s(92.0);
+        let btn_auto_w = self.s(74.0);
+        let inp_w = w_r.width - self.s(44.0) - btn_save_w - btn_auto_w;
+        let inp_r = RectI::new(w_r.x + self.s(14.0), w_r.y + self.s(36.0), inp_w, self.s(32.0));
+        self.push_hit(HitId::DashEditCity, inp_r);
+        if let Some(ip) = GraphicsPath::round_rect(inp_r, self.s(8.0)) {
+            let ib = SolidBrush::new(if self.editing_city {
+                Color::argb(235, 16, 14, 28)
+            } else {
+                Color::argb(175, 10, 9, 18)
+            });
+            let ipen = Pen::new(
+                if self.editing_city {
+                    Color::rgb(245, 179, 82)
+                } else {
+                    Color::argb(72, 210, 198, 255)
+                },
+                if self.editing_city { 1.5 } else { 1.0 },
+            );
+            g.fill_path(&ib, &ip);
+            g.draw_path(&ipen, &ip);
+        }
+        let f_inp = Font::new("Segoe UI", 8.8);
+        let shown_city = if self.editing_city {
+            format!("{}│", self.city_input_buf)
+        } else if self.dash_cfg.weather_city.is_empty() {
+            "Автовизначення за IP (натисни, щоб ввести місто)".to_string()
+        } else {
+            self.dash_cfg.weather_city.clone()
+        };
+        let inp_col = SolidBrush::new(
+            if self.editing_city || !self.dash_cfg.weather_city.is_empty() {
+                Color::WHITE
+            } else {
+                Color::rgb(148, 142, 176)
+            },
+        );
+        g.draw_string(
+            &shown_city,
+            &f_inp,
+            &inp_col,
+            RectF::new(
+                (inp_r.x + self.s(10.0)) as f32,
+                inp_r.y as f32,
+                (inp_r.width - self.s(20.0)) as f32,
+                inp_r.height as f32,
+            ),
+            &sf_l,
+        );
+        self.draw_pill_button(
+            g,
+            RectI::new(inp_r.right() + self.s(8.0), inp_r.y, btn_save_w, self.s(32.0)),
+            HitId::DashSaveCity,
+            "✓ Зберегти",
+            true,
+            false,
+        );
+        self.draw_pill_button(
+            g,
+            RectI::new(
+                inp_r.right() + self.s(16.0) + btn_save_w,
+                inp_r.y,
+                btn_auto_w,
+                self.s(32.0),
+            ),
+            HitId::DashClearCity,
+            "Авто IP",
+            false,
+            false,
+        );
+
+        // VS Code & Wallpaper extras card
+        y += w_r.height + self.s(10.0);
         let ex_r = RectI::new(r.x, y, r.width, self.s(108.0));
         self.draw_glass_card(g, ex_r, self.s(13.0));
 
-        let lbl_b = SolidBrush::new(Color::rgb(228, 224, 244));
         g.draw_string(
             "Швидке застосування пресетів VS Code (з автобекапом settings.json):",
             &f_s,
@@ -1416,6 +1909,8 @@ impl LauncherApp {
             false,
             false,
         );
+
+        (ex_r.bottom() - r.y) + self.s(24.0)
     }
 
     // --- Reusable UI Components ---
@@ -1470,7 +1965,7 @@ impl LauncherApp {
         accent: bool,
         danger: bool,
     ) {
-        self.hit_zones.push(HitZone { id, rect: r });
+        self.push_hit(id, r);
         let hov = self.hover_hit == Some(id);
 
         if let Some(p) = GraphicsPath::round_rect(r, self.s(9.0)) {
@@ -1520,7 +2015,7 @@ impl LauncherApp {
     }
 
     fn draw_switch(&mut self, g: &Graphics, r: RectI, id: HitId, on: bool) {
-        self.hit_zones.push(HitZone { id, rect: r });
+        self.push_hit(id, r);
         if let Some(p) = GraphicsPath::round_rect(r, r.height / 2) {
             let b = SolidBrush::new(if on {
                 Color::argb(238, 245, 169, 66)
@@ -1544,7 +2039,7 @@ impl LauncherApp {
     }
 
     fn draw_toggle_row(&mut self, g: &Graphics, r: RectI, label: &str, on: bool, id: HitId) {
-        self.hit_zones.push(HitZone { id, rect: r });
+        self.push_hit(id, r);
         if self.hover_hit == Some(id) {
             if let Some(hp) = GraphicsPath::round_rect(r, self.s(8.0)) {
                 let hb = SolidBrush::new(Color::argb(18, 255, 255, 255));
@@ -1646,7 +2141,7 @@ impl LauncherApp {
             track.width + self.s(12.0),
             th + self.s(20.0),
         );
-        self.hit_zones.push(HitZone { id, rect: hit_rect });
+        self.push_hit(id, hit_rect);
 
         if let Some(tp) = GraphicsPath::round_rect(track, th / 2) {
             let tr_b = SolidBrush::new(Color::argb(50, 210, 195, 255));
@@ -1678,7 +2173,11 @@ impl LauncherApp {
     // --- Interaction Logic ---
 
     fn hit_at(&self, pt: PointI) -> Option<(HitId, RectI)> {
+        let in_vp = self.content_viewport.contains_pt(pt);
         for hz in self.hit_zones.iter().rev() {
+            if hz.in_scroll_view && !in_vp {
+                continue;
+            }
             if hz.rect.contains_pt(pt) {
                 return Some((hz.id, hz.rect));
             }
@@ -1716,6 +2215,20 @@ impl LauncherApp {
                     self.render();
                 }
             }
+            DragSlider::AcrylicOpacity(track) => {
+                if track.width <= 0 {
+                    return;
+                }
+                let ratio = (((mx - track.x) as f64) / (track.width as f64)).clamp(0.0, 1.0);
+                let op = ((ratio * 220.0).round() as i32).clamp(0, 220) as u8;
+                if self.suite_cfg.acrylic_blur_opacity != op {
+                    self.suite_cfg.acrylic_blur_opacity = op;
+                    self.suite_cfg.save();
+                    self.apply_blur_now();
+                    broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                    self.render();
+                }
+            }
         }
     }
 
@@ -1726,6 +2239,9 @@ impl LauncherApp {
             }
             HitId::NavTab(idx) => {
                 self.active_tab = idx;
+                self.scroll_y = 0;
+                self.recording_hotkey = None;
+                self.editing_city = false;
                 self.reload_sub_configs();
                 self.render();
             }
@@ -1808,6 +2324,114 @@ impl LauncherApp {
                 self.suite_cfg.save();
                 self.apply_hotkey_registration();
                 self.render();
+            }
+            HitId::ToggleSingleProcess => {
+                self.suite_cfg.single_process_mode = !self.suite_cfg.single_process_mode;
+                self.suite_cfg.save();
+                stop_all_modules();
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                sync_modules_with_config(&self.suite_cfg);
+                let _ = self.refresh_live_states();
+                self.show_toast(
+                    if self.suite_cfg.single_process_mode {
+                        "Однопроцесний режим увімкнено (усі модулі в одному AetherSuite.exe)"
+                    } else {
+                        "Мультипроцесний режим увімкнено (ізольовані процеси модулів)"
+                    },
+                    false,
+                );
+            }
+            HitId::ToggleAcrylicBlur => {
+                self.suite_cfg.acrylic_blur_enabled = !self.suite_cfg.acrylic_blur_enabled;
+                self.suite_cfg.save();
+                self.apply_blur_now();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                self.show_toast(
+                    if self.suite_cfg.acrylic_blur_enabled {
+                        "Апаратне розмиття фону (DWM Acrylic) увімкнено"
+                    } else {
+                        "Апаратне розмиття фону вимкнено"
+                    },
+                    false,
+                );
+            }
+            HitId::AcrylicSlider => {
+                let track = RectI::new(
+                    hit_rect.x + self.s(6.0),
+                    hit_rect.y + self.s(10.0),
+                    hit_rect.width - self.s(12.0),
+                    hit_rect.height - self.s(20.0),
+                );
+                self.drag_slider = DragSlider::AcrylicOpacity(track);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+                self.apply_slider_drag(pt.x);
+            }
+            HitId::CycleTargetMonitor => {
+                let mons = enumerate_monitors();
+                let count = mons.len().max(1) as i32;
+                // Cycle: -1 (cursor) -> 0 -> 1 -> ... -> count-1 -> -1
+                let next = if self.suite_cfg.target_monitor < 0 {
+                    0
+                } else if self.suite_cfg.target_monitor + 1 < count {
+                    self.suite_cfg.target_monitor + 1
+                } else {
+                    -1
+                };
+                self.suite_cfg.target_monitor = next;
+                self.suite_cfg.save();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                let msg = if next < 0 {
+                    "Монітор: автоматично за активним курсором".to_string()
+                } else {
+                    format!("Цільовий монітор: Монітор {}", next + 1)
+                };
+                self.show_toast(msg, false);
+            }
+            HitId::RecordHotkey(slot) => {
+                self.editing_city = false;
+                if self.recording_hotkey == Some(slot) {
+                    self.recording_hotkey = None;
+                } else {
+                    self.recording_hotkey = Some(slot);
+                }
+                self.render();
+            }
+            HitId::ResetHotkeys => {
+                let def = SuiteConfig::default();
+                self.suite_cfg.hotkey_launcher = def.hotkey_launcher;
+                self.suite_cfg.hotkey_desktop2 = def.hotkey_desktop2;
+                self.suite_cfg.hotkey_widget = def.hotkey_widget;
+                self.suite_cfg.hotkey_dashboard = def.hotkey_dashboard;
+                self.recording_hotkey = None;
+                self.suite_cfg.save();
+                self.apply_hotkey_registration();
+                broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                self.show_toast("Гарячі клавіші скинуто до стандартних", false);
+            }
+            HitId::ExportProfile => {
+                if let Some(path) = pick_save_profile_path(self.hwnd) {
+                    let prof = SuiteProfile::capture_current();
+                    match prof.export_to(&path) {
+                        Ok(()) => self.show_toast("Профіль успішно експортовано!", false),
+                        Err(e) => self.show_toast(format!("Помилка експорту: {}", e), true),
+                    }
+                }
+            }
+            HitId::ImportProfile => {
+                if let Some(path) = pick_open_profile_path(self.hwnd) {
+                    match SuiteProfile::import_from(&path) {
+                        Ok(_) => {
+                            self.reload_sub_configs();
+                            self.apply_hotkey_registration();
+                            self.apply_blur_now();
+                            broadcast_suite_reload_all();
+                            self.show_toast("Профіль імпортовано та застосовано!", false);
+                        }
+                        Err(e) => self.show_toast(format!("Помилка імпорту: {}", e), true),
+                    }
+                }
             }
             HitId::CreateDesktopShortcut => {
                 if create_desktop_shortcut() {
@@ -1914,6 +2538,36 @@ impl LauncherApp {
                 self.dash_cfg.save();
                 broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
                 self.show_toast("Тему Control Center оновлено", false);
+            }
+            HitId::DashEditCity => {
+                self.recording_hotkey = None;
+                self.editing_city = true;
+                self.city_input_buf = self.dash_cfg.weather_city.clone();
+                self.render();
+            }
+            HitId::DashSaveCity => {
+                let city = if self.editing_city {
+                    self.city_input_buf.trim().to_string()
+                } else {
+                    self.dash_cfg.weather_city.trim().to_string()
+                };
+                self.editing_city = false;
+                self.dash_cfg.weather_city = city.clone();
+                self.dash_cfg.save();
+                broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                if city.is_empty() {
+                    self.show_toast("Погода: автовизначення за IP", false);
+                } else {
+                    self.show_toast(format!("Місто погоди збережено: {}", city), false);
+                }
+            }
+            HitId::DashClearCity => {
+                self.editing_city = false;
+                self.city_input_buf.clear();
+                self.dash_cfg.weather_city.clear();
+                self.dash_cfg.save();
+                broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                self.show_toast("Погода перемкнута на автовизначення за IP", false);
             }
             HitId::ApplyVsCode(preset) => match apply_vscode_preset(preset) {
                 Ok(msg) => self.show_toast(msg, false),
@@ -2147,10 +2801,91 @@ unsafe extern "system" fn launcher_wnd_proc(
             });
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
-                with_app(|app| app.hide_to_tray());
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.is_visible || app.max_scroll <= 0 {
+                    return;
+                }
+                let step = if delta > 0 { -app.s(46.0) } else { app.s(46.0) };
+                let next = (app.scroll_y + step).clamp(0, app.max_scroll);
+                if next != app.scroll_y {
+                    app.scroll_y = next;
+                    app.render();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            let mut handled = false;
+            with_app(|app| {
+                if app.recording_hotkey.is_some() {
+                    app.try_record_hotkey(vk);
+                    handled = true;
+                    return;
+                }
+                if app.editing_city {
+                    if vk == VK_ESCAPE.0 as u32 {
+                        app.editing_city = false;
+                        app.city_input_buf = app.dash_cfg.weather_city.clone();
+                        app.render();
+                    } else if vk == VK_RETURN.0 as u32 {
+                        let city = app.city_input_buf.trim().to_string();
+                        app.editing_city = false;
+                        app.dash_cfg.weather_city = city.clone();
+                        app.dash_cfg.save();
+                        broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
+                        app.show_toast(
+                            if city.is_empty() {
+                                "Погода: автовизначення за IP".to_string()
+                            } else {
+                                format!("Місто погоди збережено: {}", city)
+                            },
+                            false,
+                        );
+                    } else if vk == VK_BACK.0 as u32 {
+                        app.city_input_buf.pop();
+                        app.render();
+                    }
+                    handled = true;
+                    return;
+                }
+                if vk == VK_ESCAPE.0 as u32 {
+                    app.hide_to_tray();
+                    handled = true;
+                }
+            });
+            if handled {
+                return LRESULT(0);
             }
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    with_app(|app| {
+                        if app.editing_city && app.city_input_buf.chars().count() < 42 {
+                            app.city_input_buf.push(ch);
+                            app.render();
+                        }
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            with_app(|app| {
+                app.dpi = get_window_dpi_scale(hwnd);
+                app.pad = app.s(18.0);
+                app.card_w = app.s(756.0);
+                app.card_h = app.s(554.0);
+                app.width = app.card_w + app.pad * 2;
+                app.height = app.card_h + app.pad * 2;
+                app.back_buffer = None;
+                if app.is_visible {
+                    app.render();
+                }
+            });
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -2243,6 +2978,8 @@ pub fn run_launcher(start_minimized: bool) {
             )
         });
 
+        let dash_cfg = DashboardConfig::load();
+        let city_init = dash_cfg.weather_city.clone();
         let mut app = LauncherApp {
             hwnd,
             dpi,
@@ -2255,13 +2992,20 @@ pub fn run_launcher(start_minimized: bool) {
             top,
             is_visible: false,
             active_tab: 0,
+            scroll_y: 0,
+            max_scroll: 0,
+            content_viewport: RectI::empty(),
+            recording_in_scroll: false,
+            recording_hotkey: None,
+            editing_city: false,
+            city_input_buf: city_init,
             suite_cfg,
             veil_cfg: VeilConfig::load(),
             widget_cfg: WidgetConfig::load(),
-            dash_cfg: DashboardConfig::load(),
+            dash_cfg,
             mod_alive: [false; 3],
             autostart_on: is_suite_autostart_enabled(),
-            hit_zones: Vec::with_capacity(32),
+            hit_zones: Vec::with_capacity(48),
             hover_hit: None,
             drag_slider: DragSlider::None,
             dragging_win: false,
@@ -2275,6 +3019,7 @@ pub fn run_launcher(start_minimized: bool) {
         };
 
         app.apply_hotkey_registration();
+        app.apply_blur_now();
         let _ = app.refresh_live_states();
 
         APP.with(|cell| {

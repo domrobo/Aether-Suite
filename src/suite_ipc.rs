@@ -1,7 +1,8 @@
-//! Unified Aether Suite configuration, live-reload IPC message bus, subprocess supervisor,
+//! Unified Aether Suite configuration, custom hotkeys, profiles (export/import),
+//! live-reload IPC message bus, multi-process & single-process module supervisor,
 //! native Windows `.lnk` shortcut creator, and VS Code theme applier.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, PCWSTR};
@@ -33,6 +34,7 @@ pub const MUTEX_DASHBOARD: &str = "Local\\AetherDashboardMutex";
 // IPC Window Message Names
 pub const MSG_LAUNCHER_SHOW: &str = "WM_AETHER_SUITE_LAUNCHER_SHOW";
 pub const MSG_SUITE_QUIT_ALL: &str = "WM_AETHER_SUITE_QUIT_ALL";
+pub const MSG_SUITE_CONFIG_RELOAD: &str = "WM_AETHER_SUITE_CONFIG_RELOAD";
 
 pub const MSG_DESKTOP2_TOGGLE: &str = "WM_AETHER_DESKTOP2_TOGGLE";
 pub const MSG_DESKTOP2_RELOAD: &str = "WM_AETHER_DESKTOP2_RELOAD";
@@ -55,6 +57,19 @@ pub const ACT_MODULE_QUIT: usize = 99;
 
 // --- Shared Config Structs ---
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "PascalCase")]
+pub struct HotkeyBinding {
+    pub mods: u32, // MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8
+    pub vk: u32,
+}
+
+impl HotkeyBinding {
+    pub const fn new(mods: u32, vk: u32) -> Self {
+        Self { mods, vk }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct SuiteConfig {
@@ -62,6 +77,18 @@ pub struct SuiteConfig {
     pub enable_widget: bool,
     pub enable_dashboard: bool,
     pub launcher_hotkey_alt_a: bool,
+    /// `-1` = monitor with active cursor, `0..N` = specific display index (0 = primary)
+    pub target_monitor: i32,
+    /// Run modules as STA threads inside one AetherSuite.exe process instead of child processes
+    pub single_process_mode: bool,
+    /// Enable Windows DWM Acrylic / BlurBehind backdrop blur
+    pub acrylic_blur_enabled: bool,
+    /// Acrylic tint opacity (0..220)
+    pub acrylic_blur_opacity: u8,
+    pub hotkey_launcher: HotkeyBinding,
+    pub hotkey_desktop2: HotkeyBinding,
+    pub hotkey_widget: HotkeyBinding,
+    pub hotkey_dashboard: HotkeyBinding,
 }
 
 impl Default for SuiteConfig {
@@ -71,6 +98,14 @@ impl Default for SuiteConfig {
             enable_widget: true,
             enable_dashboard: true,
             launcher_hotkey_alt_a: true,
+            target_monitor: 0,
+            single_process_mode: false,
+            acrylic_blur_enabled: false,
+            acrylic_blur_opacity: 85,
+            hotkey_launcher: HotkeyBinding::new(0x0001, 0x41), // Alt + A
+            hotkey_desktop2: HotkeyBinding::new(0x0001, 0xC0), // Alt + ~
+            hotkey_widget: HotkeyBinding::new(0x0001, 0x4D),   // Alt + M
+            hotkey_dashboard: HotkeyBinding::new(0x0001, 0x53), // Alt + S
         }
     }
 }
@@ -102,6 +137,7 @@ pub struct VeilConfig {
     pub backdrop_alpha: i32,
     pub top_edge_trigger_enabled: bool,
     pub grid_snap_mode: bool,
+    pub pinned_keys: Vec<String>,
 }
 
 impl Default for VeilConfig {
@@ -112,6 +148,7 @@ impl Default for VeilConfig {
             backdrop_alpha: 135,
             top_edge_trigger_enabled: true,
             grid_snap_mode: true,
+            pinned_keys: Vec::new(),
         }
     }
 }
@@ -193,6 +230,8 @@ impl WidgetConfig {
 #[serde(rename_all = "PascalCase", default)]
 pub struct DashboardConfig {
     pub theme_index: usize,
+    /// Optional manual city name for Open-Meteo weather (empty = automatic geolocation)
+    pub weather_city: String,
 }
 
 impl DashboardConfig {
@@ -217,6 +256,45 @@ impl DashboardConfig {
     }
 }
 
+/// Complete portable profile bundle for 1-click export & import in the Launcher.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+pub struct SuiteProfile {
+    pub version: u32,
+    pub suite: SuiteConfig,
+    pub desktop2: VeilConfig,
+    pub widget: WidgetConfig,
+    pub dashboard: DashboardConfig,
+}
+
+impl SuiteProfile {
+    pub fn capture_current() -> Self {
+        Self {
+            version: 2,
+            suite: SuiteConfig::load(),
+            desktop2: VeilConfig::load(),
+            widget: WidgetConfig::load(),
+            dashboard: DashboardConfig::load(),
+        }
+    }
+
+    pub fn export_to(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+
+    pub fn import_from(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let prof: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        prof.suite.save();
+        prof.desktop2.save();
+        prof.widget.save();
+        prof.dashboard.save();
+        broadcast_suite_reload_all();
+        Ok(prof)
+    }
+}
+
 // --- IPC & Process Management ---
 
 pub fn broadcast_msg(msg_name: &str, wparam: usize) {
@@ -226,6 +304,13 @@ pub fn broadcast_msg(msg_name: &str, wparam: usize) {
             let _ = PostMessageW(HWND_BROADCAST, id, WPARAM(wparam), LPARAM(0));
         }
     }
+}
+
+pub fn broadcast_suite_reload_all() {
+    broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+    broadcast_msg(MSG_DESKTOP2_RELOAD, 0);
+    broadcast_msg(MSG_WIDGET_RELOAD, 0);
+    broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
 }
 
 pub fn open_launcher_window() {
@@ -298,7 +383,15 @@ impl SuiteModule {
         if self.is_running() {
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
+        let cfg = SuiteConfig::load();
+        if cfg.single_process_mode {
+            // Single-Process Mode: run module directly on an isolated STA UI thread inside AetherSuite.exe!
+            std::thread::spawn(move || match self {
+                Self::Desktop2 => crate::modules::desktop2::run(),
+                Self::Widget => crate::modules::widget::run(),
+                Self::Dashboard => crate::modules::dashboard::run(),
+            });
+        } else if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(&exe)
                 .arg("--module")
                 .arg(self.cli_name())
@@ -323,26 +416,17 @@ impl SuiteModule {
                     broadcast_msg(toggle, 0);
                 });
             }
-        } else {
-            if matches!(self, Self::Widget) {
-                // Ensure widget becomes visible if it was hidden
-                let mut wc = WidgetConfig::load();
-                if wc.is_hidden {
-                    wc.is_hidden = false;
-                    wc.save();
-                    broadcast_msg(MSG_WIDGET_RELOAD, 0);
-                } else {
-                    broadcast_msg(toggle_or_reload_widget(), 0);
-                }
-            } else {
-                broadcast_msg(self.toggle_msg_name(), 0);
+        } else if matches!(self, Self::Widget) {
+            let mut wc = WidgetConfig::load();
+            if wc.is_hidden {
+                wc.is_hidden = false;
+                wc.save();
             }
+            broadcast_msg(MSG_WIDGET_RELOAD, 0);
+        } else {
+            broadcast_msg(self.toggle_msg_name(), 0);
         }
     }
-}
-
-fn toggle_or_reload_widget() -> &'static str {
-    MSG_WIDGET_RELOAD
 }
 
 pub fn sync_modules_with_config(cfg: &SuiteConfig) {
@@ -379,7 +463,6 @@ pub fn set_suite_autostart_enabled(enable: bool) {
         {
             return;
         }
-        // Clean up legacy separate autostart values so only AetherSuite runs
         for legacy in ["AetherDesktop2", "AetherMediaWidget", "AetherDashboard"] {
             let lw = to_wide(legacy);
             let _ = RegDeleteValueW(hkey, PCWSTR(lw.as_ptr()));
@@ -473,8 +556,7 @@ pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
         let bak = vsc_user.join(format!("settings.backup_{}.json", unix_millis_stamp()));
         let _ = std::fs::copy(&settings_path, &bak);
     }
-    std::fs::copy(&preset_file, &settings_path)
-        .map_err(|e| format!("Помилка запису: {}", e))?;
+    std::fs::copy(&preset_file, &settings_path).map_err(|e| format!("Помилка запису: {}", e))?;
 
     Ok(format!("Стиль VS Code '{}' застосовано!", preset_id))
 }

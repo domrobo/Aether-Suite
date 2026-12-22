@@ -1,5 +1,6 @@
 //! Native WinRT System Media Transport Controls (SMTC) bridge.
-//! Works with Spotify, Chrome, Edge, YouTube Music, Firefox, Telegram, VLC without API keys.
+//! Supports Spotify, Chrome, Edge, YouTube Music, Firefox, Telegram, VLC without API keys,
+//! including interactive track seeking (`TryChangePlaybackPositionAsync`) and multi-session switching.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ pub struct MediaSnapshot {
     pub is_playing: bool,
     pub position_sec: f64,
     pub duration_sec: f64,
+    pub timeline_start_ticks: i64,
+    pub session_count: usize,
     pub snapshot_instant: Instant,
     pub thumb_bytes: Option<Vec<u8>>,
     pub track_key: String,
@@ -40,6 +43,8 @@ impl MediaSnapshot {
             is_playing: false,
             position_sec: 0.0,
             duration_sec: 0.0,
+            timeline_start_ticks: 0,
+            session_count: 0,
             snapshot_instant: Instant::now(),
             thumb_bytes: None,
             track_key: String::new(),
@@ -55,6 +60,8 @@ impl MediaSnapshot {
             is_playing: false,
             position_sec: 0.0,
             duration_sec: 0.0,
+            timeline_start_ticks: 0,
+            session_count: 0,
             snapshot_instant: Instant::now(),
             thumb_bytes: None,
             track_key: String::new(),
@@ -73,7 +80,6 @@ impl MediaSnapshot {
     }
 }
 
-/// Waits on a WinRT `IAsyncOperation<T>` with a strict timeout so a frozen player never hangs polling.
 pub fn wait_winrt_op<T: RuntimeType>(op: IAsyncOperation<T>, timeout_ms: u64) -> Option<T> {
     if op.Status().ok() == Some(AsyncStatus::Completed) {
         return op.GetResults().ok();
@@ -107,6 +113,8 @@ pub struct SmtcBridge {
     last_track_key: String,
     cached_thumb: Option<Vec<u8>>,
     is_dashboard: bool,
+    preferred_app_id: Option<String>,
+    last_timeline_start: i64,
 }
 
 impl SmtcBridge {
@@ -116,6 +124,8 @@ impl SmtcBridge {
             last_track_key: String::new(),
             cached_thumb: None,
             is_dashboard,
+            preferred_app_id: None,
+            last_timeline_start: 0,
         }
     }
 
@@ -128,18 +138,77 @@ impl SmtcBridge {
         }
     }
 
-    fn best_session(&mut self) -> Option<GlobalSystemMediaTransportControlsSession> {
+    fn all_sessions(&mut self) -> Vec<GlobalSystemMediaTransportControlsSession> {
         self.ensure_manager();
-        let mgr = self.manager.as_ref()?;
-        if let Ok(cur) = mgr.GetCurrentSession() {
-            return Some(cur);
-        }
-        if let Ok(list) = mgr.GetSessions() {
-            if list.Size().unwrap_or(0) > 0 {
-                return list.GetAt(0).ok();
+        let Some(mgr) = self.manager.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(list) = mgr.GetSessions() else {
+            return Vec::new();
+        };
+        let n = list.Size().unwrap_or(0);
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if let Ok(s) = list.GetAt(i) {
+                out.push(s);
             }
         }
-        None
+        out
+    }
+
+    fn best_session(&mut self) -> (Option<GlobalSystemMediaTransportControlsSession>, usize) {
+        self.ensure_manager();
+        let sessions = self.all_sessions();
+        let count = sessions.len();
+
+        if let Some(ref pref) = self.preferred_app_id {
+            if let Some(found) = sessions.iter().find(|s| {
+                s.SourceAppUserModelId()
+                    .map(|id| id.to_string() == *pref)
+                    .unwrap_or(false)
+            }) {
+                return (Some(found.clone()), count);
+            }
+            self.preferred_app_id = None;
+        }
+
+        if let Some(mgr) = self.manager.as_ref() {
+            if let Ok(cur) = mgr.GetCurrentSession() {
+                return (Some(cur), count.max(1));
+            }
+        }
+        (sessions.into_iter().next(), count)
+    }
+
+    /// Switches to the next active SMTC media session (e.g. Spotify -> Chrome -> Telegram).
+    pub fn cycle_session(&mut self) {
+        let sessions = self.all_sessions();
+        if sessions.len() < 2 {
+            self.preferred_app_id = None;
+            return;
+        }
+        let ids: Vec<String> = sessions
+            .iter()
+            .map(|s| {
+                s.SourceAppUserModelId()
+                    .map(|h| h.to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let cur_id = self.preferred_app_id.clone().or_else(|| {
+            self.manager
+                .as_ref()
+                .and_then(|m| m.GetCurrentSession().ok())
+                .and_then(|s| s.SourceAppUserModelId().ok())
+                .map(|h| h.to_string())
+        });
+
+        let next_idx = cur_id
+            .and_then(|cid| ids.iter().position(|x| *x == cid))
+            .map(|i| (i + 1) % ids.len())
+            .unwrap_or(0);
+        self.preferred_app_id = Some(ids[next_idx].clone());
     }
 
     pub fn poll(&mut self) -> MediaSnapshot {
@@ -149,7 +218,9 @@ impl SmtcBridge {
             MediaSnapshot::default_widget()
         };
 
-        let Some(session) = self.best_session() else {
+        let (session_opt, count) = self.best_session();
+        snap.session_count = count;
+        let Some(session) = session_opt else {
             return snap;
         };
 
@@ -171,7 +242,8 @@ impl SmtcBridge {
             let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
             let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
             let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
-            // WinRT TimeSpan.Duration is in 100-nanosecond ticks (1e-7 seconds)
+            self.last_timeline_start = start;
+            snap.timeline_start_ticks = start;
             snap.duration_sec = ((end - start).max(0) as f64) / 10_000_000.0;
             snap.position_sec = ((pos - start).max(0) as f64) / 10_000_000.0;
             if snap.duration_sec > 0.0 && snap.position_sec > snap.duration_sec {
@@ -229,8 +301,19 @@ impl SmtcBridge {
         snap
     }
 
+    pub fn seek_to_seconds(&mut self, sec: f64) {
+        let (session_opt, _) = self.best_session();
+        if let Some(s) = session_opt {
+            let target_ticks = self.last_timeline_start + ((sec.max(0.0) * 10_000_000.0) as i64);
+            if let Ok(op) = s.TryChangePlaybackPositionAsync(target_ticks) {
+                let _ = wait_winrt_op(op, 700);
+            }
+        }
+    }
+
     pub fn toggle_play_pause(&mut self) {
-        if let Some(s) = self.best_session() {
+        let (session_opt, _) = self.best_session();
+        if let Some(s) = session_opt {
             if let Ok(op) = s.TryTogglePlayPauseAsync() {
                 if wait_winrt_op(op, 700).is_some() {
                     return;
@@ -241,7 +324,8 @@ impl SmtcBridge {
     }
 
     pub fn next_track(&mut self) {
-        if let Some(s) = self.best_session() {
+        let (session_opt, _) = self.best_session();
+        if let Some(s) = session_opt {
             if let Ok(op) = s.TrySkipNextAsync() {
                 if wait_winrt_op(op, 700).is_some() {
                     return;
@@ -252,7 +336,8 @@ impl SmtcBridge {
     }
 
     pub fn prev_track(&mut self) {
-        if let Some(s) = self.best_session() {
+        let (session_opt, _) = self.best_session();
+        if let Some(s) = session_opt {
             if let Ok(op) = s.TrySkipPreviousAsync() {
                 if wait_winrt_op(op, 700).is_some() {
                     return;

@@ -1,6 +1,7 @@
 # Build outputs & binaries
 target/
 bin/
+dist/
 *.exe
 *.pdb
 

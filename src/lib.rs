@@ -1,3 +1,4 @@
+pub mod d2d_emoji;
 pub mod gdip;
 pub mod launcher;
 pub mod md5;
