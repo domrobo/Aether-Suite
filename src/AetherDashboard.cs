@@ -149,6 +149,27 @@ namespace AetherDashboard
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("user32.dll")] public static extern bool LockWorkStation();
 
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_MBUTTONDOWN = 0x0207;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)] public static extern IntPtr GetModuleHandle(string lpModuleName);
+
         public static bool IsCleanDesktopVisibleNow(IntPtr ignore1, IntPtr ignore2)
         {
             IntPtr progman = FindWindow("Progman", null);
@@ -730,6 +751,10 @@ namespace AetherDashboard
         private DateTime _lastWeCfgWriteUtc = DateTime.MinValue;
         private string _lastSyncedWallpaperFile = "";
 
+        // Active ONLY while dashboard is open so clicking outside closes 100% reliably even if Windows blocks SetForegroundWindow!
+        private Win32.LowLevelMouseProc _mouseHookProc;
+        private IntPtr _mouseHook = IntPtr.Zero;
+
         public bool IsDashOpen { get { return _isOpen; } }
 
         public DashboardForm(uint toggleMsg)
@@ -824,6 +849,7 @@ namespace AetherDashboard
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            RemoveOutsideClickHook();
             if (IsHandleCreated) Win32.UnregisterHotKey(Handle, HOTKEY_ID);
             if (_animTimer != null) _animTimer.Stop();
             if (_liveTimer != null) _liveTimer.Stop();
@@ -1568,6 +1594,59 @@ namespace AetherDashboard
             else SlideOpen();
         }
 
+        private void InstallOutsideClickHook()
+        {
+            if (_mouseHook != IntPtr.Zero) return;
+            try
+            {
+                if (_mouseHookProc == null)
+                    _mouseHookProc = new Win32.LowLevelMouseProc(OnLowLevelMouse);
+                using (Process cur = Process.GetCurrentProcess())
+                using (ProcessModule mod = cur.MainModule)
+                {
+                    _mouseHook = Win32.SetWindowsHookEx(Win32.WH_MOUSE_LL, _mouseHookProc, Win32.GetModuleHandle(mod.ModuleName), 0);
+                }
+            }
+            catch { }
+        }
+
+        private void RemoveOutsideClickHook()
+        {
+            if (_mouseHook != IntPtr.Zero)
+            {
+                try { Win32.UnhookWindowsHookEx(_mouseHook); } catch { }
+                _mouseHook = IntPtr.Zero;
+            }
+        }
+
+        private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _isOpen && _dragSlider == 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN || msg == Win32.WM_MBUTTONDOWN)
+                {
+                    try
+                    {
+                        Win32.MSLLHOOKSTRUCT info = (Win32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Win32.MSLLHOOKSTRUCT));
+                        Rectangle visibleCard = new Rectangle(_openX + _pad, _topY + _pad, _cardW, _cardH);
+                        if (!visibleCard.Contains(info.pt.X, info.pt.Y))
+                        {
+                            if (IsHandleCreated && !IsDisposed)
+                            {
+                                BeginInvoke(new Action(delegate
+                                {
+                                    if (_isOpen && _dragSlider == 0) SlideClose();
+                                }));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
         public void SlideOpen()
         {
             if (_isOpen && !_isAnimating) return;
@@ -1590,6 +1669,7 @@ namespace AetherDashboard
             _animOpening = true;
             _animClock = Stopwatch.StartNew();
             _isAnimating = true;
+            InstallOutsideClickHook();
             _animTimer.Start();
             _liveTimer.Start();
         }
@@ -1601,6 +1681,7 @@ namespace AetherDashboard
             _animOpening = false;
             _dragSlider = 0;
             _hoverId = 0;
+            RemoveOutsideClickHook();
             _liveTimer.Stop();
 
             _animClock = Stopwatch.StartNew();
