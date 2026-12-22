@@ -1,3 +1,4 @@
+pub mod core;
 pub mod d2d_emoji;
 pub mod ecosystem;
 pub mod gdip;

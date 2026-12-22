@@ -6,10 +6,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, RuntimeType};
-use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation,
+    TypedEventHandler,
+};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
@@ -125,6 +130,14 @@ pub struct SmtcBridge {
     is_dashboard: bool,
     preferred_app_id: Option<String>,
     last_timeline_start: i64,
+    mgr_event_token: Option<EventRegistrationToken>,
+    subscribed_session: Option<GlobalSystemMediaTransportControlsSession>,
+    subscribed_app_id: String,
+    sess_tokens: Option<(
+        EventRegistrationToken,
+        EventRegistrationToken,
+        EventRegistrationToken,
+    )>,
 }
 
 impl SmtcBridge {
@@ -136,6 +149,93 @@ impl SmtcBridge {
             is_dashboard,
             preferred_app_id: None,
             last_timeline_start: 0,
+            mgr_event_token: None,
+            subscribed_session: None,
+            subscribed_app_id: String::new(),
+            sess_tokens: None,
+        }
+    }
+
+    /// Attaches WinRT SMTC change notifications (`CurrentSessionChanged`, `MediaPropertiesChanged`,
+    /// `PlaybackInfoChanged`, `TimelinePropertiesChanged`) so the caller wakes immediately on any
+    /// media event instead of polling in a tight loop.
+    pub fn attach_events(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        self.ensure_manager();
+        if self.mgr_event_token.is_none() {
+            if let Some(ref mgr) = self.manager {
+                let cb = Arc::clone(&notify);
+                let handler = TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSessionManager,
+                    CurrentSessionChangedEventArgs,
+                >::new(move |_, _| {
+                    cb();
+                    Ok(())
+                });
+                if let Ok(tok) = mgr.CurrentSessionChanged(&handler) {
+                    self.mgr_event_token = Some(tok);
+                }
+            }
+        }
+        self.refresh_event_subscriptions(&notify);
+    }
+
+    pub fn refresh_event_subscriptions(&mut self, notify: &Arc<dyn Fn() + Send + Sync>) {
+        let (session_opt, _) = self.best_session();
+        let next_id = session_opt
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+
+        if self.subscribed_session.is_some() && next_id == self.subscribed_app_id {
+            return;
+        }
+
+        // Detach old session handlers cleanly
+        if let (Some(old_sess), Some((t_props, t_pb, t_tl))) =
+            (self.subscribed_session.take(), self.sess_tokens.take())
+        {
+            let _ = old_sess.RemoveMediaPropertiesChanged(t_props);
+            let _ = old_sess.RemovePlaybackInfoChanged(t_pb);
+            let _ = old_sess.RemoveTimelinePropertiesChanged(t_tl);
+        }
+        self.subscribed_app_id.clear();
+
+        if let Some(sess) = session_opt {
+            let cb1 = Arc::clone(notify);
+            let h_props = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                cb1();
+                Ok(())
+            });
+            let cb2 = Arc::clone(notify);
+            let h_pb = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                cb2();
+                Ok(())
+            });
+            let cb3 = Arc::clone(notify);
+            let h_tl = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                cb3();
+                Ok(())
+            });
+
+            if let (Ok(t1), Ok(t2), Ok(t3)) = (
+                sess.MediaPropertiesChanged(&h_props),
+                sess.PlaybackInfoChanged(&h_pb),
+                sess.TimelinePropertiesChanged(&h_tl),
+            ) {
+                self.subscribed_session = Some(sess);
+                self.subscribed_app_id = next_id;
+                self.sess_tokens = Some((t1, t2, t3));
+            }
         }
     }
 

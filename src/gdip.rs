@@ -5,9 +5,12 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::Once;
 
 use windows::core::GUID;
@@ -1127,9 +1130,9 @@ impl Graphics {
                 self.ptr,
                 wide.as_ptr(),
                 wide.len() as i32,
-                font.ptr,
+                font.raw(),
                 &rect,
-                sf.ptr,
+                sf.raw(),
                 brush.brush_ptr(),
             );
         }
@@ -1147,9 +1150,9 @@ impl Graphics {
                 self.ptr,
                 wide.as_ptr(),
                 wide.len() as i32,
-                font.ptr,
+                font.raw(),
                 &layout,
-                sf.ptr,
+                sf.raw(),
                 &mut bound,
                 null_mut(),
                 null_mut(),
@@ -1410,39 +1413,12 @@ impl Drop for Pen {
     }
 }
 
-pub struct Font {
+struct FontInner {
     ptr: *mut GpFont,
     family: *mut GpFontFamily,
 }
 
-impl Font {
-    pub fn new(family_name: &str, size_pt: f32) -> Self {
-        Self::new_styled(family_name, size_pt, 0)
-    }
-
-    pub fn new_styled(family_name: &str, size_pt: f32, style: i32) -> Self {
-        ensure_init();
-        unsafe {
-            let wide = to_wide(family_name);
-            let mut fam: *mut GpFontFamily = null_mut();
-            if GdipCreateFontFamilyFromName(wide.as_ptr(), null_mut(), &mut fam) != 0 || fam.is_null()
-            {
-                let fallback = to_wide("Segoe UI");
-                if GdipCreateFontFamilyFromName(fallback.as_ptr(), null_mut(), &mut fam) != 0
-                    || fam.is_null()
-                {
-                    let arial = to_wide("Arial");
-                    let _ = GdipCreateFontFamilyFromName(arial.as_ptr(), null_mut(), &mut fam);
-                }
-            }
-            let mut ptr: *mut GpFont = null_mut();
-            let _ = GdipCreateFont(fam, size_pt, style, UNIT_POINT, &mut ptr);
-            Self { ptr, family: fam }
-        }
-    }
-}
-
-impl Drop for Font {
+impl Drop for FontInner {
     fn drop(&mut self) {
         unsafe {
             if !self.ptr.is_null() {
@@ -1457,15 +1433,98 @@ impl Drop for Font {
     }
 }
 
-pub struct StringFormat {
+thread_local! {
+    static FONT_CACHE: RefCell<HashMap<(String, u32, i32), Rc<FontInner>>> =
+        RefCell::new(HashMap::new());
+    static SF_CACHE: RefCell<HashMap<(i32, i32, bool, bool), Rc<StringFormatInner>>> =
+        RefCell::new(HashMap::new());
+}
+
+pub struct Font {
+    inner: Rc<FontInner>,
+}
+
+impl Font {
+    #[inline]
+    pub(crate) fn raw(&self) -> *mut GpFont {
+        self.inner.ptr
+    }
+
+    pub fn new(family_name: &str, size_pt: f32) -> Self {
+        Self::new_styled(family_name, size_pt, 0)
+    }
+
+    pub fn new_styled(family_name: &str, size_pt: f32, style: i32) -> Self {
+        ensure_init();
+        let size_key = (size_pt * 100.0).round().max(100.0) as u32;
+        if let Some(cached) = FONT_CACHE.with(|c| {
+            c.borrow()
+                .get(&(family_name.to_string(), size_key, style))
+                .cloned()
+        }) {
+            return Self { inner: cached };
+        }
+        let inner = unsafe {
+            let wide = to_wide(family_name);
+            let mut fam: *mut GpFontFamily = null_mut();
+            if GdipCreateFontFamilyFromName(wide.as_ptr(), null_mut(), &mut fam) != 0 || fam.is_null()
+            {
+                let fallback = to_wide("Segoe UI");
+                if GdipCreateFontFamilyFromName(fallback.as_ptr(), null_mut(), &mut fam) != 0
+                    || fam.is_null()
+                {
+                    let arial = to_wide("Arial");
+                    let _ = GdipCreateFontFamilyFromName(arial.as_ptr(), null_mut(), &mut fam);
+                }
+            }
+            let mut ptr: *mut GpFont = null_mut();
+            let _ = GdipCreateFont(fam, size_pt, style, UNIT_POINT, &mut ptr);
+            Rc::new(FontInner { ptr, family: fam })
+        };
+        FONT_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert((family_name.to_string(), size_key, style), Rc::clone(&inner));
+        });
+        Self { inner }
+    }
+}
+
+struct StringFormatInner {
     ptr: *mut GpStringFormat,
 }
 
+impl Drop for StringFormatInner {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = GdipDeleteStringFormat(self.ptr);
+            }
+            self.ptr = null_mut();
+        }
+    }
+}
+
+pub struct StringFormat {
+    inner: Rc<StringFormatInner>,
+}
+
 impl StringFormat {
+    #[inline]
+    pub(crate) fn raw(&self) -> *mut GpStringFormat {
+        self.inner.ptr
+    }
+
     pub fn new(align: i32, line_align: i32, no_wrap: bool, ellipsis: bool) -> Self {
         ensure_init();
+        let key = (align, line_align, no_wrap, ellipsis);
+        if let Some(cached) = SF_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return Self { inner: cached };
+        }
         let flags = if no_wrap { STRING_FORMAT_NO_WRAP } else { 0 };
-        unsafe {
+        let inner = unsafe {
             let mut ptr: *mut GpStringFormat = null_mut();
             let _ = GdipCreateStringFormat(flags, 0, &mut ptr);
             if !ptr.is_null() {
@@ -1475,19 +1534,16 @@ impl StringFormat {
                     let _ = GdipSetStringFormatTrimming(ptr, STRING_TRIMMING_ELLIPSIS_CHARACTER);
                 }
             }
-            Self { ptr }
-        }
-    }
-}
-
-impl Drop for StringFormat {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                let _ = GdipDeleteStringFormat(self.ptr);
+            Rc::new(StringFormatInner { ptr })
+        };
+        SF_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 64 {
+                map.clear();
             }
-            self.ptr = null_mut();
-        }
+            map.insert(key, Rc::clone(&inner));
+        });
+        Self { inner }
     }
 }
 

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
 use crate::ecosystem::list_bluetooth_devices;
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
@@ -38,7 +39,7 @@ use crate::gdip::{
     STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
-use crate::smtc::{MediaSnapshot, SmtcBridge};
+use crate::smtc::MediaSnapshot;
 use crate::suite_ipc::{
     SuiteConfig, ACT_MODULE_QUIT, MSG_ISLAND_ACTION, MSG_ISLAND_MANUAL_TRACK, MSG_ISLAND_RELOAD,
     MSG_ISLAND_TOGGLE, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MUTEX_ISLAND,
@@ -47,8 +48,8 @@ use crate::theme::{load_active_theme, SuiteTheme};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur, get_window_dpi_scale,
     is_fullscreen_game_or_video_active, register_window_message, resolve_target_monitor, scale,
-    send_media_key, set_dpi_aware, to_wide, FrostedBackdrop, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    set_dpi_aware, to_wide, FrostedBackdrop, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK,
 };
 
 const HOTKEY_ID: i32 = 9089;
@@ -56,6 +57,7 @@ const TIMER_HIDE: usize = 1;
 const TIMER_ANIM: usize = 2;
 const WM_APP_ISLAND_EVENT: u32 = WM_APP + 60;
 const WM_APP_MANUAL_MEDIA_KEY: u32 = WM_APP + 61;
+const WM_APP_MEDIA_HUB: u32 = WM_APP + 62;
 
 #[derive(Clone)]
 enum IslandPayload {
@@ -75,6 +77,10 @@ struct IslandApp {
     payload: Option<IslandPayload>,
     cover_bmp: Option<Bitmap>,
     last_cover_key: String,
+    last_thumb_hash: u64,
+    prev_track_key: String,
+    media_initialized: bool,
+    pending_manual_show: bool,
     last_media: MediaSnapshot,
     anim_t: f32, // 0.0 = compact, 1.0 = expanded
     btn_prev: RectI,
@@ -84,7 +90,7 @@ struct IslandApp {
     back_buffer: Option<Bitmap>,
     backdrop: FrostedBackdrop,
     pending_event: Arc<Mutex<Option<IslandPayload>>>,
-    manual_trigger_flag: Arc<Mutex<Option<Instant>>>,
+    _media_sub: Option<MediaSubGuard>,
     kb_hook: HHOOK,
 }
 
@@ -436,8 +442,15 @@ unsafe extern "system" fn island_wnd_proc(
                 with_app(|app| {
                     if app.visible {
                         app.hide_now();
-                    } else if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                        *g = Some(Instant::now() - Duration::from_millis(250));
+                    } else {
+                        let shared = MediaHub::global().latest();
+                        if shared.snap.has_session {
+                            app.last_thumb_hash = shared.thumb_hash;
+                            app.show_payload(IslandPayload::Track(shared.snap.clone()));
+                        } else {
+                            app.pending_manual_show = true;
+                            MediaHub::global().send(MediaCmd::Refresh);
+                        }
                     }
                 });
             }
@@ -452,11 +465,47 @@ unsafe extern "system" fn island_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_APP_MEDIA_HUB => {
+            with_app(|app| {
+                let shared = MediaHub::global().latest();
+                let snap = &shared.snap;
+                if !app.media_initialized {
+                    app.media_initialized = true;
+                    app.prev_track_key = snap.track_key.clone();
+                    app.last_thumb_hash = shared.thumb_hash;
+                    app.last_media = snap.clone();
+                    return;
+                }
+                let track_changed = snap.has_session
+                    && !snap.track_key.is_empty()
+                    && snap.track_key != app.prev_track_key;
+                let got_late_thumb = snap.has_session
+                    && shared.thumb_hash != 0
+                    && shared.thumb_hash != app.last_thumb_hash
+                    && (app.visible || app.cover_bmp.is_none());
+                let manual = app.pending_manual_show;
+
+                if snap.has_session && !snap.track_key.is_empty() {
+                    app.prev_track_key = snap.track_key.clone();
+                }
+
+                if (track_changed || got_late_thumb || manual) && snap.has_session {
+                    app.pending_manual_show = false;
+                    app.last_thumb_hash = shared.thumb_hash;
+                    app.show_payload(IslandPayload::Track(snap.clone()));
+                } else if app.visible && snap.has_session {
+                    // Keep play/pause button state synced while hovered/visible
+                    app.last_media = snap.clone();
+                    app.payload = Some(IslandPayload::Track(snap.clone()));
+                    app.render();
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_MANUAL_MEDIA_KEY => {
             with_app(|app| {
-                if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                    *g = Some(Instant::now());
-                }
+                app.pending_manual_show = true;
+                MediaHub::global().send(MediaCmd::Refresh);
             });
             return LRESULT(0);
         }
@@ -536,22 +585,16 @@ unsafe extern "system" fn island_wnd_proc(
                 let hb = app.hit_btn(pt);
                 match hb {
                     1 => {
-                        if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                            *g = Some(Instant::now());
-                        }
-                        send_media_key(VK_MEDIA_PREV_TRACK);
+                        app.pending_manual_show = true;
+                        MediaHub::global().send(MediaCmd::Prev);
                     }
                     2 => {
-                        if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                            *g = Some(Instant::now());
-                        }
-                        send_media_key(VK_MEDIA_PLAY_PAUSE);
+                        app.pending_manual_show = true;
+                        MediaHub::global().send(MediaCmd::TogglePlay);
                     }
                     3 => {
-                        if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                            *g = Some(Instant::now());
-                        }
-                        send_media_key(VK_MEDIA_NEXT_TRACK);
+                        app.pending_manual_show = true;
+                        MediaHub::global().send(MediaCmd::Next);
                     }
                     _ => {}
                 }
@@ -614,9 +657,8 @@ unsafe extern "system" fn island_wnd_proc(
             }
             if mtm != 0 && msg == mtm {
                 with_app(|app| {
-                    if let Ok(mut g) = app.manual_trigger_flag.lock() {
-                        *g = Some(Instant::now());
-                    }
+                    app.pending_manual_show = true;
+                    MediaHub::global().send(MediaCmd::Refresh);
                 });
                 return LRESULT(0);
             }
@@ -692,65 +734,34 @@ pub fn run() {
             .unwrap_or_default();
 
         let pending_event: Arc<Mutex<Option<IslandPayload>>> = Arc::new(Mutex::new(None));
-        let manual_trigger_flag: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-
         let ev_writer = Arc::clone(&pending_event);
-        let manual_reader = Arc::clone(&manual_trigger_flag);
         let hwnd_val = hwnd.0 as isize;
 
+        // Lightweight Bluetooth device connect/disconnect watcher (SMTC is handled by shared MediaHub!)
         std::thread::spawn(move || {
-            // Keep worker in implicit MTA (like widget/dashboard) so WinRT thumbnail async ops never STA-deadlock!
-            let mut smtc = SmtcBridge::new(false);
-            let init_snap = smtc.poll();
-            let mut prev_track_key = init_snap.track_key;
-            let mut waiting_thumb_ticks: u8 = 0;
             let mut prev_bt: HashMap<String, bool> = list_bluetooth_devices()
                 .into_iter()
                 .map(|d| (d.name, d.connected))
                 .collect();
-            let mut tick: u32 = 0;
 
             loop {
-                std::thread::sleep(Duration::from_millis(240));
-                tick = tick.wrapping_add(1);
-
-                // 1. Manual trigger (hotkey / widget controls / media keys)
-                let manual_ready = manual_reader
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| {
-                        if let Some(ts) = *g {
-                            if ts.elapsed() >= Duration::from_millis(200) {
-                                *g = None;
-                                return Some(true);
-                            }
-                        }
-                        None
-                    })
-                    .unwrap_or(false);
-
-                // 2. Poll SMTC on manual trigger OR every ~480ms to catch EVERY track change & late thumbnails
-                if manual_ready || tick % 2 == 0 {
-                    let snap = smtc.poll();
-                    let changed = snap.has_session
-                        && !snap.track_key.is_empty()
-                        && snap.track_key != prev_track_key;
-                    if snap.has_session && !snap.track_key.is_empty() {
-                        prev_track_key = snap.track_key.clone();
-                    }
-                    let got_late_thumb =
-                        waiting_thumb_ticks > 0 && snap.has_session && snap.thumb_bytes.is_some();
-                    if waiting_thumb_ticks > 0 {
-                        waiting_thumb_ticks -= 1;
-                    }
-                    if (changed || manual_ready || got_late_thumb) && snap.has_session {
-                        if snap.thumb_bytes.is_none() {
-                            waiting_thumb_ticks = 6;
-                        } else {
-                            waiting_thumb_ticks = 0;
-                        }
+                std::thread::sleep(Duration::from_secs(4));
+                if ISLAND_HWND_ATOMIC.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                let devs = list_bluetooth_devices();
+                for d in &devs {
+                    let changed_or_new = match prev_bt.get(&d.name) {
+                        Some(&was_conn) => was_conn != d.connected,
+                        None => d.connected,
+                    };
+                    if changed_or_new {
                         if let Ok(mut w) = ev_writer.lock() {
-                            *w = Some(IslandPayload::Track(snap));
+                            *w = Some(IslandPayload::Bluetooth {
+                                name: d.name.clone(),
+                                connected: d.connected,
+                                battery: d.battery_pct,
+                            });
                         }
                         let _ = PostMessageW(
                             HWND(hwnd_val as *mut c_void),
@@ -758,50 +769,13 @@ pub fn run() {
                             WPARAM(0),
                             LPARAM(0),
                         );
-                        continue;
                     }
                 }
-
-                // 3. Bluetooth device connect / disconnect (~3.6s interval)
-                if tick % 15 == 0 {
-                    let devs = list_bluetooth_devices();
-                    for d in &devs {
-                        if let Some(&was_conn) = prev_bt.get(&d.name) {
-                            if was_conn != d.connected {
-                                if let Ok(mut w) = ev_writer.lock() {
-                                    *w = Some(IslandPayload::Bluetooth {
-                                        name: d.name.clone(),
-                                        connected: d.connected,
-                                        battery: d.battery_pct,
-                                    });
-                                }
-                                let _ = PostMessageW(
-                                    HWND(hwnd_val as *mut c_void),
-                                    WM_APP_ISLAND_EVENT,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        } else if d.connected {
-                            if let Ok(mut w) = ev_writer.lock() {
-                                *w = Some(IslandPayload::Bluetooth {
-                                    name: d.name.clone(),
-                                    connected: true,
-                                    battery: d.battery_pct,
-                                });
-                            }
-                            let _ = PostMessageW(
-                                HWND(hwnd_val as *mut c_void),
-                                WM_APP_ISLAND_EVENT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                    prev_bt = devs.into_iter().map(|d| (d.name, d.connected)).collect();
-                }
+                prev_bt = devs.into_iter().map(|d| (d.name, d.connected)).collect();
             }
         });
+
+        let media_sub = MediaHub::global().subscribe(hwnd, WM_APP_MEDIA_HUB);
 
         let app = IslandApp {
             hwnd,
@@ -815,6 +789,10 @@ pub fn run() {
             payload: None,
             cover_bmp: None,
             last_cover_key: String::new(),
+            last_thumb_hash: 0,
+            prev_track_key: String::new(),
+            media_initialized: false,
+            pending_manual_show: false,
             last_media: MediaSnapshot::default_widget(),
             anim_t: 0.0,
             btn_prev: RectI::empty(),
@@ -824,7 +802,7 @@ pub fn run() {
             back_buffer: None,
             backdrop: FrostedBackdrop::new(),
             pending_event,
-            manual_trigger_flag,
+            _media_sub: Some(media_sub),
             kb_hook,
         };
 

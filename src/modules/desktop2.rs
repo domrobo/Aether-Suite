@@ -54,8 +54,8 @@ use crate::gdip::{
 use crate::i18n::tr;
 use crate::md5::compute_icon_hash;
 use crate::quick_preview::{
-    build_preview_for_path, classify_target, format_size, load_zip_image_bitmap, render_pdf_page,
-    PreviewContent, PreviewTarget,
+    classify_target, format_size, load_zip_image_bitmap, PreviewContent, PreviewJob, PreviewResult,
+    PreviewTarget, QuickLookWorker,
 };
 use crate::suite_ipc::{
     is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled, SuiteConfig,
@@ -89,6 +89,7 @@ const TIMER_SENSOR_DWELL: usize = 7;
 const WM_APP_FS_CHANGED: u32 = WM_APP + 10;
 const WM_APP_WINEVENT: u32 = WM_APP + 11;
 const WM_APP_COMMIT_POS: u32 = WM_APP + 12;
+const WM_APP_PREVIEW_READY: u32 = WM_APP + 13;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
@@ -293,6 +294,7 @@ struct AppState {
     type_buffer: String,
     toast_text: String,
     quick_look: Option<QuickLookState>,
+    ql_worker: QuickLookWorker,
 
     pending_commits: Vec<(String, i32, i32)>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -1745,6 +1747,23 @@ impl AppState {
             );
 
             match &ql.content {
+                PreviewContent::Loading { label } => {
+                    let pill_w = self.s(260.0).min(body.width - self.s(24.0));
+                    let pill_h = self.s(46.0);
+                    let pr = RectI::new(
+                        body.x + (body.width - pill_w) / 2,
+                        body.y + (body.height - pill_h) / 2,
+                        pill_w,
+                        pill_h,
+                    );
+                    if let Some(pp) = GraphicsPath::round_rect(pr, self.s(14.0)) {
+                        let pb = SolidBrush::new(Color::argb(38, 255, 255, 255));
+                        let pen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 140), 1.1);
+                        g.fill_path(&pb, &pp);
+                        g.draw_path(&pen, &pp);
+                    }
+                    g.draw_string(label, &f_sub, &white_brush, RectF::from_rect(pr), &sf_c);
+                }
                 PreviewContent::Image { bmp, dims } => {
                     let iw = bmp.width().max(1) as f64;
                     let ih = bmp.height().max(1) as f64;
@@ -2500,8 +2519,10 @@ impl AppState {
         let title = it.display_name.clone();
         let raw_path = PathBuf::from(&it.parsing_path);
 
-        let (current_path, subtitle, content) = match classify_target(&it.parsing_path) {
+        let (current_path, subtitle, content, async_path) = match classify_target(&it.parsing_path)
+        {
             PreviewTarget::Program => {
+                self.ql_worker.cancel_pending();
                 let ext = raw_path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -2520,11 +2541,17 @@ impl AppState {
                     size_str,
                     tr(lang, "Натисни Enter, щоб відкрити", "Press Enter to open").to_string(),
                 ];
-                (raw_path, subtitle, PreviewContent::Meta { lines })
+                (raw_path, subtitle, PreviewContent::Meta { lines }, None)
             }
             PreviewTarget::Folder(p) | PreviewTarget::File(p) => {
-                let (sub, content) = build_preview_for_path(&p, lang);
-                (p, sub, content)
+                let loading_lbl = tr(lang, "Завантаження прев'ю...", "Loading preview...").to_string();
+                let sub = tr(lang, "Завантаження...", "Loading...").to_string();
+                (
+                    p.clone(),
+                    sub,
+                    PreviewContent::Loading { label: loading_lbl },
+                    Some(p),
+                )
             }
         };
 
@@ -2547,6 +2574,14 @@ impl AppState {
             toggle_mode_rect: RectI::empty(),
             row_rects: Vec::new(),
         });
+        if let Some(p) = async_path {
+            let req_id = self.ql_worker.next_request_id();
+            self.ql_worker.submit(PreviewJob::BuildPath {
+                req_id,
+                path: p,
+                lang,
+            });
+        }
         self.redraw_layered_surface(0);
     }
 
@@ -2559,8 +2594,9 @@ impl AppState {
         ql.history.push(prev);
 
         let path_str = next_path.to_string_lossy().into_owned();
-        let (resolved_path, subtitle, content) = match classify_target(&path_str) {
+        let (resolved_path, subtitle, content, async_path) = match classify_target(&path_str) {
             PreviewTarget::Program => {
+                self.ql_worker.cancel_pending();
                 let ext = next_path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -2579,11 +2615,17 @@ impl AppState {
                     size_str,
                     tr(lang, "Натисни Enter, щоб відкрити", "Press Enter to open").to_string(),
                 ];
-                (next_path, sub, PreviewContent::Meta { lines })
+                (next_path, sub, PreviewContent::Meta { lines }, None)
             }
             PreviewTarget::Folder(p) | PreviewTarget::File(p) => {
-                let (sub, content) = build_preview_for_path(&p, lang);
-                (p, sub, content)
+                let loading_lbl = tr(lang, "Завантаження прев'ю...", "Loading preview...").to_string();
+                let sub = tr(lang, "Завантаження...", "Loading...").to_string();
+                (
+                    p.clone(),
+                    sub,
+                    PreviewContent::Loading { label: loading_lbl },
+                    Some(p),
+                )
             }
         };
 
@@ -2594,6 +2636,14 @@ impl AppState {
         ql.scroll = 0;
         ql.hover_row = None;
         ql.hover_btn = 0;
+        if let Some(p) = async_path {
+            let req_id = self.ql_worker.next_request_id();
+            self.ql_worker.submit(PreviewJob::BuildPath {
+                req_id,
+                path: p,
+                lang,
+            });
+        }
         self.redraw_layered_surface(0);
     }
 
@@ -2605,65 +2655,204 @@ impl AppState {
         let Some((prev_path, prev_title)) = ql.history.pop() else {
             return;
         };
-        let (sub, content) = build_preview_for_path(&prev_path, lang);
-        ql.current_path = prev_path;
+        ql.current_path = prev_path.clone();
         ql.title = prev_title;
-        ql.subtitle = sub;
-        ql.content = content;
+        ql.subtitle = tr(lang, "Завантаження...", "Loading...").to_string();
+        ql.content = PreviewContent::Loading {
+            label: tr(lang, "Завантаження прев'ю...", "Loading preview...").to_string(),
+        };
         ql.scroll = 0;
         ql.hover_row = None;
         ql.hover_btn = 0;
+        let req_id = self.ql_worker.next_request_id();
+        self.ql_worker.submit(PreviewJob::BuildPath {
+            req_id,
+            path: prev_path,
+            lang,
+        });
         self.redraw_layered_surface(0);
     }
 
-    fn quick_look_pdf_step(&mut self, delta: i32) {
-        let Some(ref mut ql) = self.quick_look else {
+    fn quick_look_prefetch_neighbors(&self, req_id: u64) {
+        let Some(ref ql) = self.quick_look else {
             return;
         };
-        match ql.content {
+        match &ql.content {
             PreviewContent::Pdf {
-                ref mut bmp,
-                ref mut page_index,
+                page_index,
                 page_count,
-                ref pdf_path,
+                pdf_path,
+                ..
             } => {
-                if page_count <= 1 {
-                    return;
-                }
-                let target =
-                    ((*page_index as i32) + delta).clamp(0, (page_count as i32) - 1) as u32;
-                if target == *page_index {
-                    return;
-                }
-                if let Some((new_bmp, _)) = render_pdf_page(pdf_path, target, 960) {
-                    *bmp = new_bmp;
-                    *page_index = target;
-                    self.redraw_layered_surface(0);
+                if *page_index + 1 < *page_count {
+                    self.ql_worker.submit(PreviewJob::PdfPage {
+                        req_id,
+                        pdf_path: pdf_path.clone(),
+                        page_index: *page_index + 1,
+                        max_dim: 960,
+                        prefetch: true,
+                    });
                 }
             }
             PreviewContent::DocxGallery {
-                ref mut bmp,
-                ref mut img_index,
-                ref img_entries,
-                ref archive_path,
+                img_index,
+                img_entries,
+                archive_path,
                 ..
             } => {
-                if img_entries.len() <= 1 {
-                    return;
-                }
-                let target = ((*img_index as i32) + delta)
-                    .clamp(0, (img_entries.len() as i32) - 1) as usize;
-                if target == *img_index {
-                    return;
-                }
-                if let Some(new_bmp) = load_zip_image_bitmap(archive_path, &img_entries[target]) {
-                    *bmp = new_bmp;
-                    *img_index = target;
-                    self.redraw_layered_surface(0);
+                if *img_index + 1 < img_entries.len() {
+                    let next_idx = *img_index + 1;
+                    self.ql_worker.submit(PreviewJob::ZipImage {
+                        req_id,
+                        archive_path: archive_path.clone(),
+                        entry_name: img_entries[next_idx].clone(),
+                        img_index: next_idx,
+                        prefetch: true,
+                    });
                 }
             }
             _ => {}
         }
+    }
+
+    fn handle_preview_results(&mut self) {
+        let cur_req = self.ql_worker.current_request_id();
+        let results = self.ql_worker.drain_results();
+        let mut changed = false;
+        let mut prefetch_for: Option<u64> = None;
+
+        for res in results {
+            match res {
+                PreviewResult::Built {
+                    req_id,
+                    path,
+                    subtitle,
+                    content,
+                } => {
+                    if req_id != cur_req {
+                        continue;
+                    }
+                    if let Some(ref mut ql) = self.quick_look {
+                        ql.current_path = path;
+                        ql.subtitle = subtitle;
+                        ql.content = content.0;
+                        ql.scroll = 0;
+                        changed = true;
+                        prefetch_for = Some(req_id);
+                    }
+                }
+                PreviewResult::PdfPageReady {
+                    req_id,
+                    page_index,
+                    bmp,
+                } => {
+                    if req_id != cur_req {
+                        continue;
+                    }
+                    if let Some(ref mut ql) = self.quick_look {
+                        if let PreviewContent::Pdf {
+                            bmp: ref mut cur_bmp,
+                            page_index: ref mut cur_idx,
+                            ..
+                        } = ql.content
+                        {
+                            *cur_bmp = bmp.0;
+                            *cur_idx = page_index;
+                            changed = true;
+                            prefetch_for = Some(req_id);
+                        }
+                    }
+                }
+                PreviewResult::ZipImageReady {
+                    req_id,
+                    img_index,
+                    bmp,
+                } => {
+                    if req_id != cur_req {
+                        continue;
+                    }
+                    if let Some(ref mut ql) = self.quick_look {
+                        if let PreviewContent::DocxGallery {
+                            bmp: ref mut cur_bmp,
+                            img_index: ref mut cur_idx,
+                            ..
+                        } = ql.content
+                        {
+                            *cur_bmp = bmp.0;
+                            *cur_idx = img_index;
+                            changed = true;
+                            prefetch_for = Some(req_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(req_id) = prefetch_for {
+            self.quick_look_prefetch_neighbors(req_id);
+        }
+        if changed && self.is_open && !self.is_animating {
+            self.redraw_layered_surface(0);
+        }
+    }
+
+    fn quick_look_pdf_step(&mut self, delta: i32) {
+        let job = {
+            let Some(ref ql) = self.quick_look else {
+                return;
+            };
+            match &ql.content {
+                PreviewContent::Pdf {
+                    page_index,
+                    page_count,
+                    pdf_path,
+                    ..
+                } => {
+                    if *page_count <= 1 {
+                        return;
+                    }
+                    let target =
+                        ((*page_index as i32) + delta).clamp(0, (*page_count as i32) - 1) as u32;
+                    if target == *page_index {
+                        return;
+                    }
+                    let req_id = self.ql_worker.next_request_id();
+                    PreviewJob::PdfPage {
+                        req_id,
+                        pdf_path: pdf_path.clone(),
+                        page_index: target,
+                        max_dim: 960,
+                        prefetch: false,
+                    }
+                }
+                PreviewContent::DocxGallery {
+                    img_index,
+                    img_entries,
+                    archive_path,
+                    ..
+                } => {
+                    if img_entries.len() <= 1 {
+                        return;
+                    }
+                    let target = ((*img_index as i32) + delta)
+                        .clamp(0, (img_entries.len() as i32) - 1)
+                        as usize;
+                    if target == *img_index {
+                        return;
+                    }
+                    let req_id = self.ql_worker.next_request_id();
+                    PreviewJob::ZipImage {
+                        req_id,
+                        archive_path: archive_path.clone(),
+                        entry_name: img_entries[target].clone(),
+                        img_index: target,
+                        prefetch: false,
+                    }
+                }
+                _ => return,
+            }
+        };
+        self.ql_worker.submit(job);
     }
 
     fn quick_look_toggle_doc_mode(&mut self) {
@@ -3857,6 +4046,10 @@ unsafe extern "system" fn veil_wnd_proc(
             with_app(|app| app.flush_pending_commits());
             return LRESULT(0);
         }
+        WM_APP_PREVIEW_READY => {
+            with_app(|app| app.handle_preview_results());
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let pt = unpack_pt(lparam);
             let left_down = (wparam.0 & 0x0001) != 0;
@@ -4912,6 +5105,7 @@ pub fn run() {
             type_buffer: String::new(),
             toast_text: String::new(),
             quick_look: None,
+            ql_worker: QuickLookWorker::spawn(veil_hwnd, WM_APP_PREVIEW_READY),
             pending_commits: Vec::new(),
             hooks,
         };

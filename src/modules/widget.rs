@@ -29,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
+use crate::core::render_cache::StaticLayerCache;
 use crate::ecosystem::{fetch_synced_lyrics, LyricsTrack};
 use crate::gdip::{
     set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
@@ -37,7 +39,7 @@ use crate::gdip::{
     STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
-use crate::smtc::{MediaSnapshot, SmtcBridge};
+use crate::smtc::MediaSnapshot;
 use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
     set_suite_autostart_enabled, SuiteConfig, WidgetConfig, ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS,
@@ -57,7 +59,6 @@ const HOTKEY_ID: i32 = 9055;
 const WA_INACTIVE: usize = 0;
 
 // Timers
-const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_VIS_DEBOUNCE: usize = 3;
 const TIMER_VOL_OSD: usize = 4;
@@ -69,14 +70,25 @@ const WM_APP_WINEVENT: u32 = WM_APP + 22;
 const WM_APP_VOL_OSD: u32 = WM_APP + 23;
 const WM_APP_LYRICS: u32 = WM_APP + 24;
 
-enum SmtcCmd {
-    Poll,
-    Prev,
-    TogglePlay,
-    Next,
-    Seek(f64),
-    CycleSession,
-    AdjustVolume(i32),
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WidgetShellKey {
+    width: i32,
+    height: i32,
+    card_alpha: i32,
+    compact_mode: bool,
+    lyrics_open: bool,
+    blur_enabled: bool,
+    blur_opacity: u8,
+    blur_x: i32,
+    blur_y: i32,
+    backdrop_rev: u64,
+    is_liquid_glass: bool,
+    bg_top: u32,
+    bg_bot: u32,
+    rim_top: u32,
+    rim_mid: u32,
+    rim_bot: u32,
+    cover_accent: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,17 +149,21 @@ struct WidgetApp {
     card_h: i32,
 
     back_buffer: Option<Bitmap>,
+    shell_cache: StaticLayerCache<WidgetShellKey>,
     backdrop: FrostedBackdrop,
+    backdrop_rev: u64,
     was_visible_on_screen: bool,
+    anim_timer_on: bool,
     cover_bmp: Option<Bitmap>,
     prev_cover_bmp: Option<Bitmap>,
     cover_fade: f32,
     cover_accent: Color,
     target_accent: Color,
+    last_thumb_hash: u64,
 
     snap: MediaSnapshot,
-    smtc_tx: mpsc::Sender<SmtcCmd>,
-    latest_snap: Arc<Mutex<Option<MediaSnapshot>>>,
+    vol_tx: mpsc::Sender<i32>,
+    _media_sub: Option<MediaSubGuard>,
 
     hover_btn: i32, // 0=none, 1=prev, 2=play, 3=next, 4=hide, 5=source, 6=progress
     btn_prev: RectI,
@@ -368,7 +384,25 @@ impl WidgetApp {
 
     fn request_poll(&self) {
         if !self.cfg.is_hidden && !self.is_auto_hidden_by_app {
-            let _ = self.smtc_tx.send(SmtcCmd::Poll);
+            MediaHub::global().send(MediaCmd::Refresh);
+        }
+    }
+
+    fn sync_anim_timer(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let visible = !self.cfg.is_hidden && !self.is_auto_hidden_by_app;
+        let fading = self.cover_fade < 1.0 || self.prev_cover_bmp.is_some();
+        let need_anim = visible && (self.snap.is_playing || fading);
+        unsafe {
+            if need_anim && !self.anim_timer_on {
+                let _ = SetTimer(self.hwnd, TIMER_ANIM, 55, None);
+                self.anim_timer_on = true;
+            } else if !need_anim && self.anim_timer_on {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                self.anim_timer_on = false;
+            }
         }
     }
 
@@ -390,12 +424,14 @@ impl WidgetApp {
                 self.is_auto_hidden_by_app = false;
                 self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.sync_anim_timer();
                 return;
             }
             if self.cfg.always_on_top {
                 self.is_auto_hidden_by_app = false;
                 if !self.was_visible_on_screen || !self.backdrop.has_capture() {
                     self.backdrop.capture_monitor(self.mon_bounds);
+                    self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
                 }
                 self.was_visible_on_screen = true;
                 let _ = SetWindowPos(
@@ -407,6 +443,7 @@ impl WidgetApp {
                     self.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                self.sync_anim_timer();
                 self.render_widget();
                 return;
             }
@@ -423,6 +460,7 @@ impl WidgetApp {
             if clear {
                 if !self.was_visible_on_screen || was_hidden || !self.backdrop.has_capture() {
                     self.backdrop.capture_monitor(self.mon_bounds);
+                    self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
                 }
                 self.was_visible_on_screen = true;
                 let _ = SetWindowPos(
@@ -434,6 +472,7 @@ impl WidgetApp {
                     self.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                self.sync_anim_timer();
                 self.render_widget();
                 if was_hidden {
                     self.request_poll();
@@ -441,27 +480,32 @@ impl WidgetApp {
             } else {
                 self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.sync_anim_timer();
             }
         }
     }
 
-    fn apply_snapshot(&mut self, next: MediaSnapshot) {
+    fn apply_snapshot(&mut self, next: MediaSnapshot, thumb_hash: u64) {
         let track_changed = next.track_key != self.snap.track_key;
+        let thumb_changed = thumb_hash != 0 && thumb_hash != self.last_thumb_hash;
         let thumb_bytes = next.thumb_bytes.clone();
         self.snap = next;
 
         if track_changed {
             self.marquee_offset = 0.0;
             self.marquee_wait = 45;
+            self.last_thumb_hash = thumb_hash;
             self.update_cover_bitmap(thumb_bytes.as_deref());
             self.lyrics_track = None;
             if self.lyrics_open && self.snap.has_session {
                 self.spawn_lyrics_fetch();
             }
-        } else if self.cover_bmp.is_none() && thumb_bytes.is_some() {
+        } else if thumb_changed || (self.cover_bmp.is_none() && thumb_bytes.is_some()) {
+            self.last_thumb_hash = thumb_hash;
             self.update_cover_bitmap(thumb_bytes.as_deref());
         }
 
+        self.sync_anim_timer();
         if !self.cfg.is_hidden && !self.is_auto_hidden_by_app {
             self.render_widget();
         }
@@ -692,56 +736,80 @@ impl WidgetApp {
         if need_new {
             self.back_buffer = Bitmap::new(self.width, self.height);
         }
-        let Some(bmp) = self.back_buffer.take() else {
-            return;
+
+        let card = RectI::new(self.shadow_pad, self.shadow_pad, self.card_w, self.card_h);
+        let rad = if self.cfg.compact_mode {
+            self.s(22.0)
+        } else {
+            self.s(24.0)
+        };
+        let blur_x = if self.suite_cfg.acrylic_blur_enabled {
+            self.left + self.shadow_pad
+        } else {
+            0
+        };
+        let blur_y = if self.suite_cfg.acrylic_blur_enabled {
+            self.top + self.shadow_pad
+        } else {
+            0
+        };
+        let shell_key = WidgetShellKey {
+            width: self.width,
+            height: self.height,
+            card_alpha: self.cfg.card_alpha.clamp(30, 230),
+            compact_mode: self.cfg.compact_mode,
+            lyrics_open: self.lyrics_open,
+            blur_enabled: self.suite_cfg.acrylic_blur_enabled,
+            blur_opacity: self.suite_cfg.acrylic_blur_opacity,
+            blur_x,
+            blur_y,
+            backdrop_rev: self.backdrop_rev,
+            is_liquid_glass: self.theme.is_liquid_glass,
+            bg_top: self.theme.bg_top.0,
+            bg_bot: self.theme.bg_bot.0,
+            rim_top: self.theme.rim_top.0,
+            rim_mid: self.theme.rim_mid.0,
+            rim_bot: self.theme.rim_bot.0,
+            cover_accent: self.cover_accent.0,
         };
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
-            g.clear_transparent_and_setup();
+        let dpi = self.dpi;
+        let base_a = self.cfg.card_alpha.clamp(30, 230);
+        let blur_on = self.suite_cfg.acrylic_blur_enabled;
+        let blur_op = self.suite_cfg.acrylic_blur_opacity;
+        let th_snap = self.theme.clone();
+        let acc = self.cover_accent;
+        let backdrop_ref = &mut self.backdrop;
+        let w = self.width;
+        let h = self.height;
 
-            let card = RectI::new(self.shadow_pad, self.shadow_pad, self.card_w, self.card_h);
-            let rad = if self.cfg.compact_mode {
-                self.s(22.0)
-            } else {
-                self.s(24.0)
-            };
-
+        // Rebuild expensive static Liquid Glass shell ONLY when size/theme/alpha/blur/accent changed
+        let shell_bmp = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
             // Soft floating glass ambient shadow
             for i in (1..=4).rev() {
-                let sp = self.s(i as f32 * 2.5);
+                let sp = scale(i as f32 * 2.5, dpi);
                 let sr = RectI::new(
                     card.x - sp / 2,
-                    card.y + self.s(i as f32 * 1.4),
+                    card.y + scale(i as f32 * 1.4, dpi),
                     card.width + sp,
                     card.height + sp / 2,
                 );
                 if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
                     let sb = SolidBrush::new(Color::argb(14, 4, 8, 16));
-                    g.fill_path(&sb, &p);
+                    sg.fill_path(&sb, &p);
                 }
             }
 
-            let base_a = self.cfg.card_alpha.clamp(30, 230);
             let raw_tint_a = ((base_a as f64 * 0.68) as i32).clamp(22, 155);
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+                sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
                 // 0. Pixel-perfect rounded Frosted Glass backdrop blur
                 let mut drew_blur = false;
-                if self.suite_cfg.acrylic_blur_enabled {
-                    let screen_card = RectI::new(
-                        self.left + self.shadow_pad,
-                        self.top + self.shadow_pad,
-                        self.card_w,
-                        self.card_h,
-                    );
-                    drew_blur = self.backdrop.draw_aligned(
-                        &g,
-                        card,
-                        screen_card,
-                        self.suite_cfg.acrylic_blur_opacity,
-                    );
+                if blur_on {
+                    let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
+                    drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
                 }
 
                 let tint_a = if drew_blur {
@@ -753,44 +821,46 @@ impl WidgetApp {
                 let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
 
                 // 1. Theme-synchronized adaptive glass scrim
-                let th = &self.theme;
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
                     Color::argb(
-                        if th.is_liquid_glass { tint_a as u8 } else { (tint_a + 75).min(238) as u8 },
-                        th.bg_top.r(),
-                        th.bg_top.g(),
-                        th.bg_top.b(),
+                        if th_snap.is_liquid_glass {
+                            tint_a as u8
+                        } else {
+                            (tint_a + 75).min(238) as u8
+                        },
+                        th_snap.bg_top.r(),
+                        th_snap.bg_top.g(),
+                        th_snap.bg_top.b(),
                     ),
                     Color::argb(
-                        if th.is_liquid_glass {
+                        if th_snap.is_liquid_glass {
                             (tint_a + 24).min(220) as u8
                         } else {
                             (tint_a + 92).min(246) as u8
                         },
-                        th.bg_bot.r(),
-                        th.bg_bot.g(),
-                        th.bg_bot.b(),
+                        th_snap.bg_bot.r(),
+                        th_snap.bg_bot.g(),
+                        th_snap.bg_bot.b(),
                     ),
                 );
-                g.fill_rect_i(&scrim, card);
+                sg.fill_rect_i(&scrim, card);
 
                 // 2. Dynamic liquid album-art chromatic refraction aura
                 let glow_a = ((base_a as f64 * 0.34) as i32 + 12).clamp(20, 72) as u8;
                 if let Some(gp) = GraphicsPath::ellipse(
-                    card.x - self.s(35.0),
-                    card.y - self.s(35.0),
-                    self.s(210.0),
-                    card.height + self.s(70.0),
+                    card.x - scale(35.0, dpi),
+                    card.y - scale(35.0, dpi),
+                    scale(210.0, dpi),
+                    card.height + scale(70.0, dpi),
                 ) {
-                    let acc = self.cover_accent;
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp,
                         Color::argb(glow_a, acc.r(), acc.g(), acc.b()),
                         Color::argb(0, acc.r(), acc.g(), acc.b()),
                     ) {
-                        g.fill_path(&pgb, &gp);
+                        sg.fill_path(&pgb, &gp);
                     }
                 }
 
@@ -810,24 +880,74 @@ impl WidgetApp {
                     ],
                     &[0.0, 0.28, 0.72, 1.0],
                 );
-                g.fill_rect_i(&liquid_grad, card);
+                sg.fill_rect_i(&liquid_grad, card);
 
                 // 4. Glossy top liquid meniscus specular highlight strip
                 let gloss_arc = RectI::new(
-                    card.x + self.s(10.0),
-                    card.y + self.s(1.0),
-                    card.width - self.s(20.0),
-                    self.s(22.0),
+                    card.x + scale(10.0, dpi),
+                    card.y + scale(1.0, dpi),
+                    card.width - scale(20.0, dpi),
+                    scale(22.0, dpi),
                 );
-                if let Some(gloss_path) = GraphicsPath::round_rect(gloss_arc, self.s(11.0)) {
+                if let Some(gloss_path) = GraphicsPath::round_rect(gloss_arc, scale(11.0, dpi)) {
                     let gloss_brush = LinearGradientBrush::new_i(
                         PointI::new(gloss_arc.x, gloss_arc.y),
                         PointI::new(gloss_arc.x, gloss_arc.bottom()),
                         Color::argb(62, 255, 255, 255),
                         Color::argb(0, 255, 255, 255),
                     );
-                    g.fill_path(&gloss_brush, &gloss_path);
+                    sg.fill_path(&gloss_brush, &gloss_path);
                 }
+
+                sg.reset_clip();
+
+                // 5. Inner caustic dispersion rim (1px inset)
+                let inner_card =
+                    RectI::new(card.x + 1, card.y + 1, card.width - 2, card.height - 2);
+                if let Some(inner_path) = GraphicsPath::round_rect(inner_card, (rad - 1).max(4)) {
+                    let inner_rim = LinearGradientBrush::new_i(
+                        PointI::new(inner_card.x, inner_card.bottom()),
+                        PointI::new(inner_card.right(), inner_card.y),
+                        SuiteTheme::with_alpha(th_snap.rim_mid, 72),
+                        SuiteTheme::with_alpha(th_snap.rim_top, 110),
+                    );
+                    let inner_pen = Pen::from_brush(&inner_rim, scale(1.0, dpi) as f32);
+                    sg.draw_path(&inner_pen, &inner_path);
+                }
+
+                // 6. Signature Liquid Glass outer specular refraction border (theme-synced)
+                let outer_rim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    th_snap.rim_top,
+                    th_snap.rim_bot,
+                );
+                outer_rim.set_blend(
+                    &[
+                        th_snap.rim_top,
+                        th_snap.rim_mid,
+                        th_snap.rim_mid,
+                        th_snap.rim_bot,
+                    ],
+                    &[0.0, 0.35, 0.65, 1.0],
+                );
+                let border_pen = Pen::from_brush(&outer_rim, (1.35 * dpi).max(1.0));
+                sg.draw_path(&border_pen, &card_path);
+            }
+        });
+
+        let Some(bmp) = self.back_buffer.take() else {
+            return;
+        };
+
+        if let Some(g) = Graphics::from_bitmap(&bmp) {
+            g.clear_transparent_and_setup();
+            if let Some(shell) = shell_bmp {
+                g.draw_image_rect(shell, RectI::new(0, 0, w, h));
+            }
+
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
                 let base_h = if self.cfg.compact_mode {
                     self.s(64.0)
@@ -863,14 +983,21 @@ impl WidgetApp {
                         g.draw_path(&open, &op);
                     }
                     let emoji = if vp <= 0 { "🔇" } else { "🔊" };
-                    let ico_r = RectI::new(osd_r.x + self.s(6.0), osd_r.y + self.s(3.0), self.s(18.0), self.s(18.0));
+                    let ico_r = RectI::new(
+                        osd_r.x + self.s(6.0),
+                        osd_r.y + self.s(3.0),
+                        self.s(18.0),
+                        self.s(18.0),
+                    );
                     let fe = Font::new("Segoe UI Symbol", 8.5);
                     let eb = SolidBrush::new(Color::WHITE);
-                    let sfc = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+                    let sfc =
+                        StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
                     g.draw_string(emoji, &fe, &eb, RectF::from_rect(ico_r), &sfc);
                     let fv = Font::new("Segoe UI Semibold", 8.2);
                     let vb = SolidBrush::new(Color::WHITE);
-                    let sfl = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+                    let sfl =
+                        StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
                     g.draw_string(
                         &format!("{}%", vp),
                         &fv,
@@ -886,39 +1013,6 @@ impl WidgetApp {
                 }
 
                 g.reset_clip();
-
-                // 5. Inner caustic dispersion rim (1px inset)
-                let th = &self.theme;
-                let inner_card = RectI::new(card.x + 1, card.y + 1, card.width - 2, card.height - 2);
-                if let Some(inner_path) = GraphicsPath::round_rect(inner_card, (rad - 1).max(4)) {
-                    let inner_rim = LinearGradientBrush::new_i(
-                        PointI::new(inner_card.x, inner_card.bottom()),
-                        PointI::new(inner_card.right(), inner_card.y),
-                        SuiteTheme::with_alpha(th.rim_mid, 72),
-                        SuiteTheme::with_alpha(th.rim_top, 110),
-                    );
-                    let inner_pen = Pen::from_brush(&inner_rim, self.s(1.0) as f32);
-                    g.draw_path(&inner_pen, &inner_path);
-                }
-
-                // 6. Signature Liquid Glass outer specular refraction border (theme-synced)
-                let outer_rim = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    th.rim_top,
-                    th.rim_bot,
-                );
-                outer_rim.set_blend(
-                    &[
-                        th.rim_top,
-                        th.rim_mid,
-                        th.rim_mid,
-                        th.rim_bot,
-                    ],
-                    &[0.0, 0.35, 0.65, 1.0],
-                );
-                let border_pen = Pen::from_brush(&outer_rim, (1.35 * self.dpi).max(1.0));
-                g.draw_path(&border_pen, &card_path);
             }
         }
 
@@ -2079,7 +2173,6 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_TIMER => {
             let tid = wparam.0;
             with_app(|app| match tid {
-                TIMER_POLL => app.request_poll(),
                 TIMER_ANIM => {
                     if !app.cfg.is_hidden && !app.is_auto_hidden_by_app {
                         let fading = app.step_crossfade();
@@ -2094,6 +2187,9 @@ unsafe extern "system" fn widget_wnd_proc(
                         if app.snap.is_playing || fading {
                             app.render_widget();
                         }
+                        app.sync_anim_timer();
+                    } else {
+                        app.sync_anim_timer();
                     }
                 }
                 TIMER_VIS_DEBOUNCE => {
@@ -2125,7 +2221,7 @@ unsafe extern "system" fn widget_wnd_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let step = if delta > 0 { 4 } else { -4 };
             with_app(|app| {
-                let _ = app.smtc_tx.send(SmtcCmd::AdjustVolume(step));
+                let _ = app.vol_tx.send(step);
             });
             return LRESULT(0);
         }
@@ -2162,10 +2258,8 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_APP_SMTC_SNAP => {
             with_app(|app| {
-                let next = app.latest_snap.lock().ok().and_then(|mut g| g.take());
-                if let Some(snap) = next {
-                    app.apply_snapshot(snap);
-                }
+                let shared = MediaHub::global().latest();
+                app.apply_snapshot(shared.snap.clone(), shared.thumb_hash);
             });
             return LRESULT(0);
         }
@@ -2295,19 +2389,20 @@ unsafe extern "system" fn widget_wnd_proc(
                 match h {
                     1 => {
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 1);
-                        let _ = app.smtc_tx.send(SmtcCmd::Prev);
+                        MediaHub::global().send(MediaCmd::Prev);
                         return;
                     }
                     2 => {
                         app.snap.is_playing = !app.snap.is_playing;
+                        app.sync_anim_timer();
                         app.render_widget();
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 2);
-                        let _ = app.smtc_tx.send(SmtcCmd::TogglePlay);
+                        MediaHub::global().send(MediaCmd::TogglePlay);
                         return;
                     }
                     3 => {
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 3);
-                        let _ = app.smtc_tx.send(SmtcCmd::Next);
+                        MediaHub::global().send(MediaCmd::Next);
                         return;
                     }
                     4 => {
@@ -2319,7 +2414,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         return;
                     }
                     5 => {
-                        let _ = app.smtc_tx.send(SmtcCmd::CycleSession);
+                        MediaHub::global().send(MediaCmd::CycleSession);
                         return;
                     }
                     6 => {
@@ -2354,7 +2449,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         let target_sec = (frac * app.snap.duration_sec).clamp(0.0, app.snap.duration_sec);
                         app.snap.position_sec = target_sec;
                         app.snap.snapshot_instant = std::time::Instant::now();
-                        let _ = app.smtc_tx.send(SmtcCmd::Seek(target_sec));
+                        MediaHub::global().send(MediaCmd::Seek(target_sec));
                     }
                     app.render_widget();
                     return;
@@ -2655,62 +2750,23 @@ pub fn run() {
             let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
         }
 
-        let (smtc_tx, smtc_rx) = mpsc::channel::<SmtcCmd>();
-        let latest_snap: Arc<Mutex<Option<MediaSnapshot>>> = Arc::new(Mutex::new(None));
-        let snap_writer = Arc::clone(&latest_snap);
+        let (vol_tx, vol_rx) = mpsc::channel::<i32>();
         let hwnd_val = hwnd.0 as isize;
-
         std::thread::spawn(move || {
-            let mut bridge = SmtcBridge::new(false);
-            while let Ok(cmd) = smtc_rx.recv() {
-                // Coalesce burst Poll commands
-                let mut final_cmd = cmd;
-                while let Ok(next_cmd) = smtc_rx.try_recv() {
-                    if !matches!(next_cmd, SmtcCmd::Poll) {
-                        final_cmd = next_cmd;
-                        break;
-                    }
+            while let Ok(mut delta) = vol_rx.recv() {
+                while let Ok(d) = vol_rx.try_recv() {
+                    delta += d;
                 }
-                match final_cmd {
-                    SmtcCmd::Poll => {}
-                    SmtcCmd::Prev => {
-                        bridge.prev_track();
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                    }
-                    SmtcCmd::TogglePlay => {
-                        bridge.toggle_play_pause();
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                    }
-                    SmtcCmd::Next => {
-                        bridge.next_track();
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                    }
-                    SmtcCmd::Seek(sec) => {
-                        bridge.seek_to_seconds(sec);
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                    }
-                    SmtcCmd::CycleSession => {
-                        bridge.cycle_session();
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                    }
-                    SmtcCmd::AdjustVolume(delta) => {
-                        let (cur, _) = get_master_volume();
-                        let next = (cur + delta).clamp(0, 100);
-                        set_master_volume(next);
-                        LATEST_VOL_OSD.store(next, Ordering::Relaxed);
-                        let target = HWND(hwnd_val as *mut std::ffi::c_void);
-                        let _ = PostMessageW(target, WM_APP_VOL_OSD, WPARAM(0), LPARAM(0));
-                        continue;
-                    }
-                }
-                let snap = bridge.poll();
-                if let Ok(mut g) = snap_writer.lock() {
-                    *g = Some(snap);
-                }
+                let (cur, _) = get_master_volume();
+                let next = (cur + delta).clamp(0, 100);
+                set_master_volume(next);
+                LATEST_VOL_OSD.store(next, Ordering::Relaxed);
                 let target = HWND(hwnd_val as *mut std::ffi::c_void);
-                let _ = PostMessageW(target, WM_APP_SMTC_SNAP, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(target, WM_APP_VOL_OSD, WPARAM(0), LPARAM(0));
             }
         });
+
+        let media_sub = MediaHub::global().subscribe(hwnd, WM_APP_SMTC_SNAP);
 
         let tray = if !is_mutex_alive(MUTEX_LAUNCHER) {
             build_tray_icon()
@@ -2745,16 +2801,20 @@ pub fn run() {
             card_w: 346,
             card_h: 116,
             back_buffer: None,
+            shell_cache: StaticLayerCache::new(),
             backdrop: FrostedBackdrop::new(),
+            backdrop_rev: 0,
             was_visible_on_screen: false,
+            anim_timer_on: false,
             cover_bmp: None,
             prev_cover_bmp: None,
             cover_fade: 1.0,
             cover_accent: Color::rgb(245, 169, 66),
             target_accent: Color::rgb(245, 169, 66),
+            last_thumb_hash: 0,
             snap: MediaSnapshot::default_widget(),
-            smtc_tx,
-            latest_snap,
+            vol_tx,
+            _media_sub: Some(media_sub),
             hover_btn: 0,
             btn_prev: RectI::empty(),
             btn_play: RectI::empty(),
@@ -2792,9 +2852,6 @@ pub fn run() {
         APP.with(|cell| {
             *cell.borrow_mut() = Some(app);
         });
-
-        let _ = SetTimer(hwnd, TIMER_POLL, 900, None);
-        let _ = SetTimer(hwnd, TIMER_ANIM, 55, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

@@ -4,10 +4,13 @@
 //! + IShellLinkW shortcut resolution so programs stay as classic Meta cards while files
 //! and folders render rich scrollable content previews.
 
+use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use windows::core::{Interface, HSTRING, PCWSTR};
@@ -15,15 +18,17 @@ use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Foundation::{AsyncActionCompletedHandler, AsyncStatus, IAsyncAction, IAsyncOperation};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 use windows::Win32::System::Com::{
-    CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, ShellLink,
     SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::gdip::Bitmap;
 use crate::i18n::{tr, Lang};
@@ -47,6 +52,9 @@ pub enum PreviewTarget {
 }
 
 pub enum PreviewContent {
+    Loading {
+        label: String,
+    },
     Image {
         bmp: Bitmap,
         dims: String,
@@ -540,7 +548,7 @@ fn wait_winrt_action(action: IAsyncAction, timeout_ms: u64) -> bool {
     action.Status().ok() == Some(AsyncStatus::Completed) && action.GetResults().is_ok()
 }
 
-pub fn render_pdf_page(path: &Path, page_index: u32, max_dim: u32) -> Option<(Bitmap, u32)> {
+pub fn render_pdf_page_bytes(path: &Path, page_index: u32, max_dim: u32) -> Option<(Vec<u8>, u32)> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut path_str = abs.to_string_lossy().into_owned();
     if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
@@ -590,7 +598,11 @@ pub fn render_pdf_page(path: &Path, page_index: u32, max_dim: u32) -> Option<(Bi
         Some((bytes, count))
     });
 
-    let (bytes, page_count) = handle.join().ok()??;
+    handle.join().ok().flatten()
+}
+
+pub fn render_pdf_page(path: &Path, page_index: u32, max_dim: u32) -> Option<(Bitmap, u32)> {
+    let (bytes, page_count) = render_pdf_page_bytes(path, page_index, max_dim)?;
     let bmp = Bitmap::from_bytes(&bytes)?;
     Some((bmp, page_count))
 }
@@ -1011,8 +1023,12 @@ fn parse_docx_xml_text_and_rids(xml: &str) -> (Vec<String>, Vec<String>) {
     (lines, rids)
 }
 
+pub fn extract_zip_image_bytes(archive_path: &Path, entry_name: &str) -> Option<Vec<u8>> {
+    zip_extract_entry_from_file(archive_path, entry_name)
+}
+
 pub fn load_zip_image_bitmap(archive_path: &Path, entry_name: &str) -> Option<Bitmap> {
-    let bytes = zip_extract_entry_from_file(archive_path, entry_name)?;
+    let bytes = extract_zip_image_bytes(archive_path, entry_name)?;
     Bitmap::from_bytes(&bytes)
 }
 
@@ -1854,4 +1870,309 @@ fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+// ============================================================================
+// Asynchronous Quick Look Worker + Bounded LRU Page Cache + Next-Page Prefetch
+// ============================================================================
+
+/// Ownership-transfer wrapper for sending a freshly built `PreviewContent` from the
+/// background Quick Look worker thread to the Desktop 2.0 UI thread.
+pub struct SendPreview(pub PreviewContent);
+unsafe impl Send for SendPreview {}
+
+/// Ownership-transfer wrapper for sending a freshly decoded `Bitmap` to the UI thread.
+pub struct SendBitmap(pub Bitmap);
+unsafe impl Send for SendBitmap {}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PageCacheKey {
+    path: PathBuf,
+    key: String,
+}
+
+/// Bounded LRU cache storing encoded page/image bytes (PNG/JPEG) so flipping PDF pages
+/// or DOCX gallery images back and forth never re-runs WinRT PDF rendering or ZIP DEFLATE.
+pub struct PageLruCache {
+    cap: usize,
+    entries: VecDeque<(PageCacheKey, Vec<u8>)>,
+}
+
+impl PageLruCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: VecDeque::with_capacity(cap.max(1)),
+        }
+    }
+
+    pub fn get(&mut self, path: &Path, key: &str) -> Option<&[u8]> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(k, _)| k.path == path && k.key == key)?;
+        if pos + 1 != self.entries.len() {
+            if let Some(item) = self.entries.remove(pos) {
+                self.entries.push_back(item);
+            }
+        }
+        self.entries.back().map(|(_, v)| v.as_slice())
+    }
+
+    pub fn insert(&mut self, path: PathBuf, key: String, bytes: Vec<u8>) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(k, _)| k.path == path && k.key == key)
+        {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((PageCacheKey { path, key }, bytes));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+pub enum PreviewJob {
+    BuildPath {
+        req_id: u64,
+        path: PathBuf,
+        lang: Lang,
+    },
+    PdfPage {
+        req_id: u64,
+        pdf_path: PathBuf,
+        page_index: u32,
+        max_dim: u32,
+        prefetch: bool,
+    },
+    ZipImage {
+        req_id: u64,
+        archive_path: PathBuf,
+        entry_name: String,
+        img_index: usize,
+        prefetch: bool,
+    },
+}
+
+pub enum PreviewResult {
+    Built {
+        req_id: u64,
+        path: PathBuf,
+        subtitle: String,
+        content: SendPreview,
+    },
+    PdfPageReady {
+        req_id: u64,
+        page_index: u32,
+        bmp: SendBitmap,
+    },
+    ZipImageReady {
+        req_id: u64,
+        img_index: usize,
+        bmp: SendBitmap,
+    },
+}
+
+pub struct QuickLookWorker {
+    tx: mpsc::Sender<PreviewJob>,
+    latest_req: Arc<AtomicU64>,
+    results: Arc<Mutex<VecDeque<PreviewResult>>>,
+}
+
+impl QuickLookWorker {
+    pub fn spawn(notify_hwnd: HWND, notify_msg: u32) -> Self {
+        let (tx, rx) = mpsc::channel::<PreviewJob>();
+        let latest_req = Arc::new(AtomicU64::new(0));
+        let results: Arc<Mutex<VecDeque<PreviewResult>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+
+        let req_reader = Arc::clone(&latest_req);
+        let res_writer = Arc::clone(&results);
+        let hwnd_val = notify_hwnd.0 as isize;
+
+        std::thread::Builder::new()
+            .name("aether-quicklook".to_string())
+            .spawn(move || {
+                // MTA COM init: supports IShellItemImageFactory AND WinRT PdfDocument without STA deadlocks
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                let mut lru = PageLruCache::new(6);
+
+                let post_res = |res: PreviewResult| {
+                    if let Ok(mut q) = res_writer.lock() {
+                        q.push_back(res);
+                    }
+                    if hwnd_val != 0 && notify_msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_val as *mut c_void),
+                                notify_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                };
+
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        PreviewJob::BuildPath { req_id, path, lang } => {
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            let (subtitle, content) = build_preview_for_path(&path, lang);
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            post_res(PreviewResult::Built {
+                                req_id,
+                                path,
+                                subtitle,
+                                content: SendPreview(content),
+                            });
+                        }
+                        PreviewJob::PdfPage {
+                            req_id,
+                            pdf_path,
+                            page_index,
+                            max_dim,
+                            prefetch,
+                        } => {
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            let cache_key = format!("pdf:{}:{}", page_index, max_dim);
+                            let bytes_opt = if let Some(cached) = lru.get(&pdf_path, &cache_key) {
+                                Some(cached.to_vec())
+                            } else if let Some((fresh, _)) =
+                                render_pdf_page_bytes(&pdf_path, page_index, max_dim)
+                            {
+                                lru.insert(pdf_path.clone(), cache_key, fresh.clone());
+                                Some(fresh)
+                            } else {
+                                None
+                            };
+
+                            if prefetch || req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            if let Some(bytes) = bytes_opt {
+                                if let Some(bmp) = Bitmap::from_bytes(&bytes) {
+                                    post_res(PreviewResult::PdfPageReady {
+                                        req_id,
+                                        page_index,
+                                        bmp: SendBitmap(bmp),
+                                    });
+                                }
+                            }
+                        }
+                        PreviewJob::ZipImage {
+                            req_id,
+                            archive_path,
+                            entry_name,
+                            img_index,
+                            prefetch,
+                        } => {
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            let bytes_opt =
+                                if let Some(cached) = lru.get(&archive_path, &entry_name) {
+                                    Some(cached.to_vec())
+                                } else if let Some(fresh) =
+                                    extract_zip_image_bytes(&archive_path, &entry_name)
+                                {
+                                    lru.insert(
+                                        archive_path.clone(),
+                                        entry_name.clone(),
+                                        fresh.clone(),
+                                    );
+                                    Some(fresh)
+                                } else {
+                                    None
+                                };
+
+                            if prefetch || req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            if let Some(bytes) = bytes_opt {
+                                if let Some(bmp) = Bitmap::from_bytes(&bytes) {
+                                    post_res(PreviewResult::ZipImageReady {
+                                        req_id,
+                                        img_index,
+                                        bmp: SendBitmap(bmp),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn aether-quicklook");
+
+        Self {
+            tx,
+            latest_req,
+            results,
+        }
+    }
+
+    pub fn next_request_id(&self) -> u64 {
+        self.latest_req.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn cancel_pending(&self) {
+        self.latest_req.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn current_request_id(&self) -> u64 {
+        self.latest_req.load(Ordering::Relaxed)
+    }
+
+    pub fn submit(&self, job: PreviewJob) {
+        let _ = self.tx.send(job);
+    }
+
+    pub fn drain_results(&self) -> Vec<PreviewResult> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.results.lock() {
+            while let Some(item) = q.pop_front() {
+                out.push(item);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_lru_cache_evicts_least_recently_used() {
+        let mut cache = PageLruCache::new(3);
+        let p = PathBuf::from("doc.pdf");
+        cache.insert(p.clone(), "p0".into(), vec![0]);
+        cache.insert(p.clone(), "p1".into(), vec![1]);
+        cache.insert(p.clone(), "p2".into(), vec![2]);
+        assert_eq!(cache.len(), 3);
+
+        // Touch p0 so p1 becomes the LRU item
+        assert_eq!(cache.get(&p, "p0"), Some(&[0u8][..]));
+
+        cache.insert(p.clone(), "p3".into(), vec![3]);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get(&p, "p1").is_none());
+        assert_eq!(cache.get(&p, "p0"), Some(&[0u8][..]));
+        assert_eq!(cache.get(&p, "p2"), Some(&[2u8][..]));
+        assert_eq!(cache.get(&p, "p3"), Some(&[3u8][..]));
+    }
 }

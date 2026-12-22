@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
+use crate::core::render_cache::StaticLayerCache;
 use crate::ecosystem::{
     apply_ecosystem_palette_sync, connect_wifi_network, disconnect_wifi, list_bluetooth_devices,
     list_wifi_networks, toggle_bt_device_audio, BtDevice, WifiNetwork,
@@ -44,7 +46,7 @@ use crate::gdip::{
     STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
 };
 use crate::i18n::{day_full, month_full, month_short, tr, week_headers_mon0, Lang};
-use crate::smtc::{wait_winrt_op, MediaSnapshot, SmtcBridge};
+use crate::smtc::{wait_winrt_op, MediaSnapshot};
 use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
     set_suite_autostart_enabled, DashboardConfig, SuiteConfig, ACT_MODULE_QUIT,
@@ -88,8 +90,27 @@ const WM_APP_WEATHER: u32 = WM_APP + 32;
 const WM_APP_ADAPTIVE_THEME: u32 = WM_APP + 33;
 const WM_APP_WE_FS_EVENT: u32 = WM_APP + 34;
 const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 35;
+const WM_APP_MEDIA_HUB: u32 = WM_APP + 36;
 
 type DashTheme = SuiteTheme;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DashShellKey {
+    width: i32,
+    height: i32,
+    blur_enabled: bool,
+    blur_opacity: u8,
+    blur_x: i32,
+    blur_y: i32,
+    backdrop_rev: u64,
+    is_liquid_glass: bool,
+    bg_top: u32,
+    bg_bot: u32,
+    rim_top: u32,
+    rim_mid: u32,
+    rim_bot: u32,
+    cover_accent: u32,
+}
 
 struct LiveSample {
     cpu_pct: i32,
@@ -101,16 +122,12 @@ struct LiveSample {
     bright_pct: Option<i32>,
     radios: RadioSnapshot,
     audio_device: String,
-    media: MediaSnapshot,
     wifi_list: Option<Vec<WifiNetwork>>,
     bt_list: Option<Vec<BtDevice>>,
 }
 
 enum WorkerCmd {
     Sample { read_brightness: bool },
-    Prev,
-    TogglePlay,
-    Next,
     SetVol(i32),
     ToggleMute,
     SetBright(i32),
@@ -162,9 +179,14 @@ struct DashApp {
     anim_start: Instant,
 
     back_buffer: Option<Bitmap>,
+    shell_cache: StaticLayerCache<DashShellKey>,
+    backdrop_rev: u64,
     cover_bmp: Option<Bitmap>,
     cover_accent: Color,
+    last_thumb_hash: u64,
+    cover_dirty: bool,
     media: MediaSnapshot,
+    _media_sub: Option<MediaSubGuard>,
 
     cpu_pct: i32,
     ram_pct: i32,
@@ -1002,6 +1024,12 @@ impl DashApp {
         self.refresh_monitor_layout();
         if !self.is_open {
             self.backdrop.capture_monitor(self.mon_bounds);
+            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+        }
+        if self.cover_dirty {
+            let tb = self.media.thumb_bytes.clone();
+            self.update_cover(tb.as_deref());
+            self.cover_dirty = false;
         }
 
         let (v, m) = get_master_volume();
@@ -1104,61 +1132,80 @@ impl DashApp {
         if need_new {
             self.back_buffer = Bitmap::new(self.width, self.height);
         }
-        let Some(bmp) = self.back_buffer.take() else {
-            return;
+
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        let rad = self.s(24.0);
+        let th = self.current_theme();
+        let blur_x = if self.suite_cfg.acrylic_blur_enabled {
+            win_x + self.pad
+        } else {
+            0
+        };
+        let blur_y = if self.suite_cfg.acrylic_blur_enabled {
+            self.top_y + self.pad
+        } else {
+            0
+        };
+        let shell_key = DashShellKey {
+            width: self.width,
+            height: self.height,
+            blur_enabled: self.suite_cfg.acrylic_blur_enabled,
+            blur_opacity: self.suite_cfg.acrylic_blur_opacity,
+            blur_x,
+            blur_y,
+            backdrop_rev: self.backdrop_rev,
+            is_liquid_glass: th.is_liquid_glass,
+            bg_top: th.bg_top.0,
+            bg_bot: th.bg_bot.0,
+            rim_top: th.rim_top.0,
+            rim_mid: th.rim_mid.0,
+            rim_bot: th.rim_bot.0,
+            cover_accent: self.cover_accent.0,
         };
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
-            g.clear_transparent_and_setup();
+        let dpi = self.dpi;
+        let blur_on = self.suite_cfg.acrylic_blur_enabled;
+        let blur_op = self.suite_cfg.acrylic_blur_opacity;
+        let acc = self.cover_accent;
+        let backdrop_ref = &mut self.backdrop;
+        let th_s = th.clone();
+        let w = self.width;
+        let h = self.height;
 
-            let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
-            let rad = self.s(24.0);
-
+        let shell_bmp = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
             for i in (1..=4).rev() {
-                let sp = self.s(i as f32 * 2.8);
+                let sp = scale(i as f32 * 2.8, dpi);
                 let sr = RectI::new(
                     card.x - sp / 2,
-                    card.y + self.s(i as f32 * 1.4),
+                    card.y + scale(i as f32 * 1.4, dpi),
                     card.width + sp,
                     card.height + sp / 2,
                 );
                 if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
                     let sb = SolidBrush::new(Color::argb(20, 3, 6, 14));
-                    g.fill_path(&sb, &p);
+                    sg.fill_path(&sb, &p);
                 }
             }
 
-            let th = self.current_theme();
-
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+                sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
                 // Pixel-perfect rounded Frosted Glass backdrop blur
                 let mut drew_blur = false;
-                if self.suite_cfg.acrylic_blur_enabled {
-                    let screen_card = RectI::new(
-                        win_x + self.pad,
-                        self.top_y + self.pad,
-                        self.card_w,
-                        self.card_h,
-                    );
-                    drew_blur = self.backdrop.draw_aligned(
-                        &g,
-                        card,
-                        screen_card,
-                        self.suite_cfg.acrylic_blur_opacity,
-                    );
+                if blur_on {
+                    let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
+                    drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
                 }
 
                 let (bg_top, bg_bot) = if drew_blur {
-                    let at = ((th.bg_top.a() as f32 * 0.64).round() as u8).max(40);
-                    let ab = ((th.bg_bot.a() as f32 * 0.64).round() as u8).max(52);
+                    let at = ((th_s.bg_top.a() as f32 * 0.64).round() as u8).max(40);
+                    let ab = ((th_s.bg_bot.a() as f32 * 0.64).round() as u8).max(52);
                     (
-                        Color::argb(at, th.bg_top.r(), th.bg_top.g(), th.bg_top.b()),
-                        Color::argb(ab, th.bg_bot.r(), th.bg_bot.g(), th.bg_bot.b()),
+                        Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
+                        Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
                     )
                 } else {
-                    (th.bg_top, th.bg_bot)
+                    (th_s.bg_top, th_s.bg_bot)
                 };
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
@@ -1166,29 +1213,28 @@ impl DashApp {
                     bg_top,
                     bg_bot,
                 );
-                g.fill_rect_i(&scrim, card);
+                sg.fill_rect_i(&scrim, card);
 
                 // Album-art chromatic glow near middle
                 if let Some(gp) = GraphicsPath::ellipse(
-                    card.x - self.s(40.0),
-                    card.y + self.s(90.0),
-                    self.s(280.0),
-                    self.s(220.0),
+                    card.x - scale(40.0, dpi),
+                    card.y + scale(90.0, dpi),
+                    scale(280.0, dpi),
+                    scale(220.0, dpi),
                 ) {
-                    let acc = self.cover_accent;
-                    let ca = if th.is_liquid_glass { 46 } else { 36 };
+                    let ca = if th_s.is_liquid_glass { 46 } else { 36 };
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp,
                         Color::argb(ca, acc.r(), acc.g(), acc.b()),
                         Color::argb(0, acc.r(), acc.g(), acc.b()),
                     ) {
-                        g.fill_path(&pgb, &gp);
+                        sg.fill_path(&pgb, &gp);
                     }
                 }
 
                 // Liquid Glass dome specular gradient
-                let top_sheen_a: u8 = if th.is_liquid_glass { 64 } else { 26 };
-                let bot_sheen_a: u8 = if th.is_liquid_glass { 26 } else { 10 };
+                let top_sheen_a: u8 = if th_s.is_liquid_glass { 64 } else { 26 };
+                let bot_sheen_a: u8 = if th_s.is_liquid_glass { 26 } else { 10 };
                 let l_grad = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.x, card.bottom()),
@@ -1204,25 +1250,55 @@ impl DashApp {
                     ],
                     &[0.0, 0.22, 0.78, 1.0],
                 );
-                g.fill_rect_i(&l_grad, card);
+                sg.fill_rect_i(&l_grad, card);
 
-                if th.is_liquid_glass {
+                if th_s.is_liquid_glass {
                     let gloss = RectI::new(
-                        card.x + self.s(14.0),
-                        card.y + self.s(2.0),
-                        card.width - self.s(28.0),
-                        self.s(24.0),
+                        card.x + scale(14.0, dpi),
+                        card.y + scale(2.0, dpi),
+                        card.width - scale(28.0, dpi),
+                        scale(24.0, dpi),
                     );
-                    if let Some(gp) = GraphicsPath::round_rect(gloss, self.s(12.0)) {
+                    if let Some(gp) = GraphicsPath::round_rect(gloss, scale(12.0, dpi)) {
                         let gb = LinearGradientBrush::new_i(
                             PointI::new(gloss.x, gloss.y),
                             PointI::new(gloss.x, gloss.bottom()),
                             Color::argb(58, 255, 255, 255),
                             Color::argb(0, 255, 255, 255),
                         );
-                        g.fill_path(&gb, &gp);
+                        sg.fill_path(&gb, &gp);
                     }
                 }
+
+                sg.reset_clip();
+
+                let rim = LinearGradientBrush::new_i(
+                    PointI::new(card.x, card.y),
+                    PointI::new(card.right(), card.bottom()),
+                    th_s.rim_top,
+                    th_s.rim_bot,
+                );
+                rim.set_blend(
+                    &[th_s.rim_top, th_s.rim_mid, th_s.rim_mid, th_s.rim_bot],
+                    &[0.0, 0.35, 0.65, 1.0],
+                );
+                let p = Pen::from_brush(&rim, (1.35 * dpi).max(1.0));
+                sg.draw_path(&p, &card_path);
+            }
+        });
+
+        let Some(bmp) = self.back_buffer.take() else {
+            return;
+        };
+
+        if let Some(g) = Graphics::from_bitmap(&bmp) {
+            g.clear_transparent_and_setup();
+            if let Some(shell) = shell_bmp {
+                g.draw_image_rect(shell, RectI::new(0, 0, w, h));
+            }
+
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
                 // --- MODULES (Dynamic Block Builder Order & Visibility) ---
                 self.r_weather_pill = RectI::empty();
@@ -1311,19 +1387,6 @@ impl DashApp {
                 }
 
                 g.reset_clip();
-
-                let rim = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    th.rim_top,
-                    th.rim_bot,
-                );
-                rim.set_blend(
-                    &[th.rim_top, th.rim_mid, th.rim_mid, th.rim_bot],
-                    &[0.0, 0.35, 0.65, 1.0],
-                );
-                let p = Pen::from_brush(&rim, (1.35 * self.dpi).max(1.0));
-                g.draw_path(&p, &card_path);
             }
         }
 
@@ -2852,16 +2915,33 @@ unsafe extern "system" fn dash_wnd_proc(
                     if let Some(bl) = s.bt_list {
                         app.bt_devices = bl;
                     }
-                    let changed = s.media.track_key != app.media.track_key;
-                    let thumb = s.media.thumb_bytes.clone();
-                    app.media = s.media;
-                    if changed || (app.cover_bmp.is_none() && thumb.is_some()) {
-                        app.update_cover(thumb.as_deref());
-                    }
                     app.eq_phase += 0.85;
                     if app.is_open && !app.is_animating {
                         app.render_dashboard(app.open_x);
                     }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_MEDIA_HUB => {
+            with_app(|app| {
+                let shared = MediaHub::global().latest();
+                let changed = shared.snap.track_key != app.media.track_key
+                    || (shared.thumb_hash != 0 && shared.thumb_hash != app.last_thumb_hash);
+                app.media = shared.snap.clone();
+                if changed || (app.cover_bmp.is_none() && shared.snap.thumb_bytes.is_some()) {
+                    app.last_thumb_hash = shared.thumb_hash;
+                    if app.is_open {
+                        let thumb = app.media.thumb_bytes.clone();
+                        app.update_cover(thumb.as_deref());
+                        app.cover_dirty = false;
+                    } else {
+                        // Defer cover bitmap decoding until panel actually opens
+                        app.cover_dirty = true;
+                    }
+                }
+                if app.is_open && !app.is_animating {
+                    app.render_dashboard(app.open_x);
                 }
             });
             return LRESULT(0);
@@ -3030,17 +3110,17 @@ unsafe extern "system" fn dash_wnd_proc(
                 match h {
                     1 => {
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 1);
-                        let _ = app.worker_tx.send(WorkerCmd::Prev);
+                        MediaHub::global().send(MediaCmd::Prev);
                     }
                     2 => {
                         app.media.is_playing = !app.media.is_playing;
                         app.render_dashboard(app.open_x);
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 2);
-                        let _ = app.worker_tx.send(WorkerCmd::TogglePlay);
+                        MediaHub::global().send(MediaCmd::TogglePlay);
                     }
                     3 => {
                         broadcast_msg(MSG_ISLAND_MANUAL_TRACK, 3);
-                        let _ = app.worker_tx.send(WorkerCmd::Next);
+                        MediaHub::global().send(MediaCmd::Next);
                     }
                     4 => {
                         app.vol_muted = !app.vol_muted;
@@ -3413,7 +3493,6 @@ pub fn run() {
         let hwnd_val = hwnd.0 as isize;
 
         std::thread::spawn(move || {
-            let mut smtc = SmtcBridge::new(true);
             let mut sys = SystemTelemetry::new();
             sys.sample();
             let mut last_radios = get_radios_state();
@@ -3475,18 +3554,6 @@ pub fn run() {
                         std::thread::sleep(Duration::from_millis(350));
                         bt_list = Some(list_bluetooth_devices());
                     }
-                    WorkerCmd::Prev => {
-                        smtc.prev_track();
-                        std::thread::sleep(Duration::from_millis(180));
-                    }
-                    WorkerCmd::TogglePlay => {
-                        smtc.toggle_play_pause();
-                        std::thread::sleep(Duration::from_millis(180));
-                    }
-                    WorkerCmd::Next => {
-                        smtc.next_track();
-                        std::thread::sleep(Duration::from_millis(180));
-                    }
                     WorkerCmd::Sample { .. } => {
                         sample_tick = sample_tick.wrapping_add(1);
                         if sample_tick % 3 == 1 {
@@ -3511,7 +3578,6 @@ pub fn run() {
                 } else {
                     None
                 };
-                let media = smtc.poll();
 
                 if let Ok(mut g) = live_writer.lock() {
                     *g = Some(LiveSample {
@@ -3524,7 +3590,6 @@ pub fn run() {
                         bright_pct,
                         radios: last_radios,
                         audio_device: last_audio.clone(),
-                        media,
                         wifi_list,
                         bt_list,
                     });
@@ -3533,6 +3598,8 @@ pub fn run() {
                 let _ = PostMessageW(target, WM_APP_LIVE_DATA, WPARAM(0), LPARAM(0));
             }
         });
+
+        let media_sub = MediaHub::global().subscribe(hwnd, WM_APP_MEDIA_HUB);
 
         let we_dir = find_wallpaper_engine_dir();
         let we_cfg_path = we_dir.as_ref().map(|d| d.join("config.json"));
@@ -3573,9 +3640,14 @@ pub fn run() {
             anim_opening: false,
             anim_start: Instant::now(),
             back_buffer: None,
+            shell_cache: StaticLayerCache::new(),
+            backdrop_rev: 0,
             cover_bmp: None,
             cover_accent: Color::rgb(140, 195, 255),
+            last_thumb_hash: 0,
+            cover_dirty: false,
             media: MediaSnapshot::default_dashboard(),
+            _media_sub: Some(media_sub),
             cpu_pct: 0,
             ram_pct: 0,
             bat_pct: 100,
