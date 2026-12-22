@@ -7,6 +7,7 @@
 //! - `view`: Liquid Glass / Aether Eclipse GDI+ renderer for sidebar, header, and all 4 tabs.
 //! - `window`: Thin Win32 message loop, tray icon, global hotkey host, and effect executor.
 
+pub mod anim;
 pub mod model;
 pub mod viewmodel;
 mod view;

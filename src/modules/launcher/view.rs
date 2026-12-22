@@ -3,147 +3,211 @@
 
 use crate::ecosystem::APP_VERSION;
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
-    PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
-    COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
-    STRING_ALIGN_NEAR,
+    Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, PathGradientBrush,
+    Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT,
+    COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
 };
 use crate::i18n::{dash_block_title, tr};
-use crate::theme::{load_all_themes_with_adaptive, SuiteTheme};
-use crate::win_utils::{enumerate_monitors, format_hotkey};
+use crate::theme::SuiteTheme;
+use crate::win_utils::{format_hotkey, scale};
 
+use super::anim::lerp_color;
 use super::model::{DragSlider, HitId};
-use super::window::LauncherApp;
+use super::window::{LauncherApp, LauncherShellKey};
 
 impl LauncherApp {
+    pub(super) fn present_only(&self) {
+        if let Some(ref surf) = self.surface {
+            let win_alpha = self.anim.window_const_alpha().max(1);
+            let win_y_off = self.anim.window_y_offset(self.dpi);
+            surf.present(self.hwnd, self.left, self.top + win_y_off, win_alpha);
+        }
+    }
+
     pub(super) fn render(&mut self) {
         if !self.is_visible || self.hwnd.0.is_null() {
             return;
         }
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != self.width || b.height() != self.height,
+        let need_new = match &self.surface {
+            Some(s) => s.width() != self.width || s.height() != self.height,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(self.width, self.height);
+            self.surface = LayeredSurface::new(self.width, self.height);
         }
-        let Some(bmp) = self.back_buffer.take() else {
+
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        let rad = self.s(22.0);
+        let header_h = self.s(58.0);
+        let sidebar_w = self.s(208.0);
+        let th = self.theme.clone();
+        let blur_x = if self.suite_cfg.acrylic_blur_enabled {
+            self.left + self.pad
+        } else {
+            0
+        };
+        let blur_y = if self.suite_cfg.acrylic_blur_enabled {
+            self.top + self.pad
+        } else {
+            0
+        };
+        let shell_key = LauncherShellKey {
+            width: self.width,
+            height: self.height,
+            blur_enabled: self.suite_cfg.acrylic_blur_enabled,
+            blur_opacity: self.suite_cfg.acrylic_blur_opacity,
+            blur_x,
+            blur_y,
+            backdrop_rev: self.backdrop_rev,
+            bg_top: th.bg_top.0,
+            bg_bot: th.bg_bot.0,
+            accent1: th.accent1.0,
+            accent2: th.accent2.0,
+            rim_top: th.rim_top.0,
+            rim_mid: th.rim_mid.0,
+            rim_bot: th.rim_bot.0,
+        };
+
+        let dpi = self.dpi;
+        let blur_on = self.suite_cfg.acrylic_blur_enabled;
+        let blur_op = self.suite_cfg.acrylic_blur_opacity;
+        let backdrop_ref = &mut self.backdrop;
+        let th_s = th.clone();
+        let w = self.width;
+        let h = self.height;
+
+        // Rebuild static shell + extract raw PARGB slice ONLY when window chrome/theme/blur changed.
+        // Every animation frame blits this shell with a ~0.15ms raw `memcpy`!
+        if self.shell_pixels_key != Some(shell_key) || self.shell_pixels.is_none() {
+            if let Some(shell_bmp) = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
+                // Multi-layer soft ambient shadow
+                for i in (1..=5).rev() {
+                    let sp = scale(i as f32 * 2.8, dpi);
+                    let sr = RectI::new(
+                        card.x - sp / 2,
+                        card.y + scale(i as f32 * 1.4, dpi),
+                        card.width + sp,
+                        card.height + sp / 2,
+                    );
+                    if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                        let sb = SolidBrush::new(Color::argb(20, 3, 2, 10));
+                        sg.fill_path(&sb, &p);
+                    }
+                }
+
+                if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                    sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+                    let mut drew_blur = false;
+                    if blur_on {
+                        let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
+                        drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
+                    }
+
+                    let (a_top, a_bot) = if drew_blur { (165, 190) } else { (246, 250) };
+                    let bg = LinearGradientBrush::new_i(
+                        PointI::new(card.x, card.y),
+                        PointI::new(card.right(), card.bottom()),
+                        SuiteTheme::with_alpha(th_s.bg_top, a_top),
+                        SuiteTheme::with_alpha(th_s.bg_bot, a_bot),
+                    );
+                    sg.fill_rect_i(&bg, card);
+
+                    // Top-left & top-right theme ambient glow
+                    if let Some(gp1) = GraphicsPath::ellipse(
+                        card.x - scale(80.0, dpi),
+                        card.y - scale(90.0, dpi),
+                        scale(360.0, dpi),
+                        scale(240.0, dpi),
+                    ) {
+                        if let Some(pgb) = PathGradientBrush::from_path(
+                            &gp1,
+                            SuiteTheme::with_alpha(th_s.accent1, 56),
+                            Color::argb(0, th_s.accent1.r(), th_s.accent1.g(), th_s.accent1.b()),
+                        ) {
+                            sg.fill_path(&pgb, &gp1);
+                        }
+                    }
+                    if let Some(gp2) = GraphicsPath::ellipse(
+                        card.right() - scale(280.0, dpi),
+                        card.y - scale(60.0, dpi),
+                        scale(360.0, dpi),
+                        scale(260.0, dpi),
+                    ) {
+                        if let Some(pgb) = PathGradientBrush::from_path(
+                            &gp2,
+                            SuiteTheme::with_alpha(th_s.accent2, 46),
+                            Color::argb(0, th_s.accent2.r(), th_s.accent2.g(), th_s.accent2.b()),
+                        ) {
+                            sg.fill_path(&pgb, &gp2);
+                        }
+                    }
+
+                    // Left sidebar subtle dark tint
+                    let sb_rect =
+                        RectI::new(card.x, card.y + header_h, sidebar_w, card.height - header_h);
+                    let sb_bg = SolidBrush::new(Color::argb(95, 6, 5, 12));
+                    sg.fill_rect_i(&sb_bg, sb_rect);
+
+                    // Hairline dividers
+                    let div_pen = Pen::new(Color::argb(30, 210, 195, 255), 1.0);
+                    sg.draw_line(
+                        &div_pen,
+                        card.x as f32,
+                        (card.y + header_h) as f32,
+                        card.right() as f32,
+                        (card.y + header_h) as f32,
+                    );
+                    sg.draw_line(
+                        &div_pen,
+                        (card.x + sidebar_w) as f32,
+                        (card.y + header_h) as f32,
+                        (card.x + sidebar_w) as f32,
+                        card.bottom() as f32,
+                    );
+
+                    sg.reset_clip();
+
+                    // Outer specular glass border (theme-synced)
+                    let rim = LinearGradientBrush::new_i(
+                        PointI::new(card.x, card.y),
+                        PointI::new(card.right(), card.bottom()),
+                        th_s.rim_top,
+                        th_s.rim_bot,
+                    );
+                    rim.set_blend(
+                        &[th_s.rim_top, th_s.rim_mid, th_s.rim_mid, th_s.rim_bot],
+                        &[0.0, 0.35, 0.65, 1.0],
+                    );
+                    let border_pen = Pen::from_brush(&rim, (1.3 * dpi).max(1.0));
+                    sg.draw_path(&border_pen, &card_path);
+                }
+            }) {
+                self.shell_pixels = shell_bmp.copy_pargb_pixels();
+                self.shell_pixels_key = Some(shell_key);
+            }
+        }
+
+        let Some(mut surf) = self.surface.take() else {
             return;
         };
 
         self.hit_zones.clear();
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
-            g.clear_transparent_and_setup();
+        if let Some(ref px) = self.shell_pixels {
+            surf.copy_from_pargb(px);
+        } else {
+            surf.clear_transparent();
+        }
 
-            let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
-            let rad = self.s(22.0);
-
-            // Multi-layer soft ambient shadow
-            for i in (1..=5).rev() {
-                let sp = self.s(i as f32 * 2.8);
-                let sr = RectI::new(
-                    card.x - sp / 2,
-                    card.y + self.s(i as f32 * 1.4),
-                    card.width + sp,
-                    card.height + sp / 2,
-                );
-                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
-                    let sb = SolidBrush::new(Color::argb(20, 3, 2, 10));
-                    g.fill_path(&sb, &p);
-                }
-            }
+        if let Some(g) = surf.graphics() {
+            g.setup_ui_no_clear();
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
-                // Pixel-perfect rounded Frosted Glass backdrop blur
-                let mut drew_blur = false;
-                if self.suite_cfg.acrylic_blur_enabled {
-                    let screen_card = RectI::new(
-                        self.left + self.pad,
-                        self.top + self.pad,
-                        self.card_w,
-                        self.card_h,
-                    );
-                    drew_blur = self.backdrop.draw_aligned(
-                        &g,
-                        card,
-                        screen_card,
-                        self.suite_cfg.acrylic_blur_opacity,
-                    );
-                }
-
-                // Theme-synchronized glass shell (translucent frost tint when blur is active)
-                let th = self.theme.clone();
-                let (a_top, a_bot) = if drew_blur {
-                    (165, 190)
-                } else {
-                    (246, 250)
-                };
-                let bg = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    SuiteTheme::with_alpha(th.bg_top, a_top),
-                    SuiteTheme::with_alpha(th.bg_bot, a_bot),
-                );
-                g.fill_rect_i(&bg, card);
-
-                // Top-left & top-right theme ambient glow
-                if let Some(gp1) = GraphicsPath::ellipse(
-                    card.x - self.s(80.0),
-                    card.y - self.s(90.0),
-                    self.s(360.0),
-                    self.s(240.0),
-                ) {
-                    if let Some(pgb) = PathGradientBrush::from_path(
-                        &gp1,
-                        SuiteTheme::with_alpha(th.accent1, 56),
-                        Color::argb(0, th.accent1.r(), th.accent1.g(), th.accent1.b()),
-                    ) {
-                        g.fill_path(&pgb, &gp1);
-                    }
-                }
-                if let Some(gp2) = GraphicsPath::ellipse(
-                    card.right() - self.s(280.0),
-                    card.y - self.s(60.0),
-                    self.s(360.0),
-                    self.s(260.0),
-                ) {
-                    if let Some(pgb) = PathGradientBrush::from_path(
-                        &gp2,
-                        SuiteTheme::with_alpha(th.accent2, 46),
-                        Color::argb(0, th.accent2.r(), th.accent2.g(), th.accent2.b()),
-                    ) {
-                        g.fill_path(&pgb, &gp2);
-                    }
-                }
-
-                let header_h = self.s(58.0);
-                let sidebar_w = self.s(208.0);
-
-                // Left sidebar subtle dark tint
                 let sb_rect =
                     RectI::new(card.x, card.y + header_h, sidebar_w, card.height - header_h);
-                let sb_bg = SolidBrush::new(Color::argb(95, 6, 5, 12));
-                g.fill_rect_i(&sb_bg, sb_rect);
-
-                // Hairline dividers
-                let div_pen = Pen::new(Color::argb(30, 210, 195, 255), 1.0);
-                g.draw_line(
-                    &div_pen,
-                    card.x as f32,
-                    (card.y + header_h) as f32,
-                    card.right() as f32,
-                    (card.y + header_h) as f32,
-                );
-                g.draw_line(
-                    &div_pen,
-                    (card.x + sidebar_w) as f32,
-                    (card.y + header_h) as f32,
-                    (card.x + sidebar_w) as f32,
-                    card.bottom() as f32,
-                );
 
                 // 1. Header
                 self.recording_in_scroll = false;
@@ -152,7 +216,7 @@ impl LauncherApp {
                 // 2. Sidebar
                 self.draw_sidebar(&g, sb_rect);
 
-                // 3. Active Tab Content (scrollable clipped viewport)
+                // 3. Active Tab Content (smoothly scrolled & animated clipped viewport)
                 let content_r = RectI::new(
                     card.x + sidebar_w + self.s(22.0),
                     card.y + header_h + self.s(16.0),
@@ -162,11 +226,13 @@ impl LauncherApp {
                 self.content_viewport = content_r;
                 self.recording_in_scroll = true;
 
+                let scroll_px = self.anim.scroll_cur.round() as i32;
+                let enter_off = (self.anim.tab_enter_offset * self.dpi).round() as i32;
                 let saved_clip = g.save();
                 g.set_clip_rect(RectF::from_rect(content_r), COMBINE_MODE_INTERSECT);
                 let draw_r = RectI::new(
                     content_r.x,
-                    content_r.y - self.scroll_y,
+                    content_r.y - scroll_px + enter_off,
                     content_r.width - self.s(10.0),
                     content_r.height,
                 );
@@ -180,11 +246,12 @@ impl LauncherApp {
                 self.recording_in_scroll = false;
 
                 self.max_scroll = (content_h - content_r.height).max(0);
+                self.anim.clamp_scroll(self.max_scroll);
                 if self.scroll_y > self.max_scroll {
                     self.scroll_y = self.max_scroll;
                 }
 
-                // Sleek glass scrollbar when content overflows
+                // Sleek glass scrollbar driven by smooth scroll_cur
                 if self.max_scroll > 0 {
                     let sb_w = self.s(4.0).max(3);
                     let sb_x = content_r.right() - sb_w;
@@ -193,10 +260,14 @@ impl LauncherApp {
                         let tb = SolidBrush::new(Color::argb(30, 210, 198, 255));
                         g.fill_path(&tb, &tp);
                     }
-                    let vis_ratio = (content_r.height as f64 / content_h.max(1) as f64).clamp(0.15, 1.0);
-                    let thumb_h = ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(26.0));
-                    let scroll_frac = self.scroll_y as f64 / self.max_scroll.max(1) as f64;
-                    let thumb_y = content_r.y + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
+                    let vis_ratio =
+                        (content_r.height as f64 / content_h.max(1) as f64).clamp(0.15, 1.0);
+                    let thumb_h =
+                        ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(26.0));
+                    let scroll_frac =
+                        (self.anim.scroll_cur as f64 / self.max_scroll.max(1) as f64).clamp(0.0, 1.0);
+                    let thumb_y = content_r.y
+                        + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
                     let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
                     if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
                         let hb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 165));
@@ -204,57 +275,51 @@ impl LauncherApp {
                     }
                 }
 
-                // Toast feedback banner at bottom of content area
-                if !self.toast.is_empty() {
+                // Smoothly sliding & fading toast feedback banner
+                let toast_t = self.anim.toast_t.clamp(0.0, 1.0);
+                if !self.toast.is_empty() && toast_t > 0.01 {
                     let f_toast = Font::new("Segoe UI Semibold", 8.6);
                     let sf_c =
                         StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+                    let slide_y = ((1.0 - toast_t) * self.s(16.0) as f32).round() as i32;
                     let tr = RectI::new(
                         content_r.x + self.s(24.0),
-                        card.bottom() - self.s(44.0),
+                        card.bottom() - self.s(44.0) + slide_y,
                         content_r.width - self.s(48.0),
                         self.s(30.0),
                     );
+                    let bg_a = (235.0 * toast_t).round() as u8;
+                    let rim_a = (190.0 * toast_t).round() as u8;
+                    let txt_a = (255.0 * toast_t).round() as u8;
                     if let Some(tp) = GraphicsPath::round_rect(tr, self.s(15.0)) {
                         let bg_col = if self.toast_is_err {
-                            Color::argb(235, 68, 18, 28)
+                            Color::argb(bg_a, 68, 18, 28)
                         } else {
-                            Color::argb(235, 22, 34, 30)
+                            Color::argb(bg_a, 22, 34, 30)
                         };
                         let rim_col = if self.toast_is_err {
-                            Color::argb(190, 248, 113, 113)
+                            Color::argb(rim_a, 248, 113, 113)
                         } else {
-                            Color::argb(190, 110, 231, 183)
+                            Color::argb(rim_a, 110, 231, 183)
                         };
                         let tb = SolidBrush::new(bg_col);
                         let tpen = Pen::new(rim_col, 1.2);
                         g.fill_path(&tb, &tp);
                         g.draw_path(&tpen, &tp);
                     }
-                    let txt_b = SolidBrush::new(Color::WHITE);
+                    let txt_b = SolidBrush::new(Color::argb(txt_a, 255, 255, 255));
                     g.draw_string(&self.toast, &f_toast, &txt_b, RectF::from_rect(tr), &sf_c);
                 }
 
                 g.reset_clip();
-
-                // Outer specular glass border (theme-synced)
-                let rim = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    th.rim_top,
-                    th.rim_bot,
-                );
-                rim.set_blend(
-                    &[th.rim_top, th.rim_mid, th.rim_mid, th.rim_bot],
-                    &[0.0, 0.35, 0.65, 1.0],
-                );
-                let border_pen = Pen::from_brush(&rim, (1.3 * self.dpi).max(1.0));
-                g.draw_path(&border_pen, &card_path);
             }
         }
 
-        set_layered_bitmap(self.hwnd, &bmp, self.left, self.top);
-        self.back_buffer = Some(bmp);
+        let win_alpha = self.anim.window_const_alpha().max(1);
+        let win_y_off = self.anim.window_y_offset(self.dpi);
+        surf.present(self.hwnd, self.left, self.top + win_y_off, win_alpha);
+        self.surface = Some(surf);
+        self.sync_anim_timer();
     }
 
     fn draw_header(&mut self, g: &Graphics, r: RectI) {
@@ -296,9 +361,7 @@ impl LauncherApp {
         );
 
         let f_title = Font::new("Segoe UI Semibold", 11.5);
-        let f_badge = Font::new("Segoe UI Semibold", 7.6);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
         let tb = SolidBrush::new(Color::rgb(248, 245, 255));
         g.draw_string(
@@ -308,68 +371,11 @@ impl LauncherApp {
             RectF::new(
                 (orb.right() + self.s(11.0)) as f32,
                 r.y as f32,
-                self.s(120.0) as f32,
+                self.s(160.0) as f32,
                 r.height as f32,
             ),
             &sf_l,
         );
-
-        // Native Rust pill badge
-        let badge_r = RectI::new(
-            orb.right() + self.s(124.0),
-            r.y + (r.height - self.s(21.0)) / 2,
-            self.s(98.0),
-            self.s(21.0),
-        );
-        if let Some(bp) = GraphicsPath::round_rect(badge_r, self.s(10.0)) {
-            let bb = SolidBrush::new(SuiteTheme::with_alpha(self.theme.accent1, 40));
-            let bpen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 110), 1.0);
-            let bt = SolidBrush::new(Color::rgb(248, 194, 104));
-            g.fill_path(&bb, &bp);
-            g.draw_path(&bpen, &bp);
-            g.draw_string(
-                &format!("RUST v{}", APP_VERSION),
-                &f_badge,
-                &bt,
-                RectF::from_rect(badge_r),
-                &sf_c,
-            );
-        }
-
-        // Running count pill
-        let active_cnt = self.mod_alive.iter().filter(|&&x| x).count();
-        let lang = self.lang();
-        let st_r = RectI::new(
-            badge_r.right() + self.s(10.0),
-            badge_r.y,
-            self.s(138.0),
-            badge_r.height,
-        );
-        if let Some(sp) = GraphicsPath::round_rect(st_r, self.s(10.0)) {
-            let on = active_cnt > 0;
-            let sb = SolidBrush::new(if on {
-                Color::argb(30, 52, 211, 153)
-            } else {
-                Color::argb(26, 200, 195, 225)
-            });
-            let st_txt = SolidBrush::new(if on {
-                Color::rgb(110, 231, 183)
-            } else {
-                Color::rgb(168, 162, 192)
-            });
-            g.fill_path(&sb, &sp);
-            g.draw_string(
-                &format!(
-                    "● {}: {} / 5",
-                    tr(lang, "Активно", "Active"),
-                    active_cnt
-                ),
-                &f_badge,
-                &st_txt,
-                RectF::from_rect(st_r),
-                &sf_c,
-            );
-        }
 
         // Window buttons (Minimize to tray & Close to tray)
         let btn_sz = self.s(30.0);
@@ -438,49 +444,53 @@ impl LauncherApp {
         let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
         let pad_x = self.s(12.0);
-        let mut y = r.y + self.s(16.0);
+        let start_y = r.y + self.s(16.0);
         let item_h = self.s(40.0);
+        let item_gap = self.s(6.0);
+        let step_y = item_h + item_gap;
 
+        // Smoothly gliding active tab pill & accent indicator bar
+        let glide_y = start_y + (self.anim.tab_pos * step_y as f32).round() as i32;
+        let active_tr = RectI::new(r.x + pad_x, glide_y, r.width - pad_x * 2, item_h);
+        if let Some(p) = GraphicsPath::round_rect(active_tr, self.s(10.0)) {
+            let bg = LinearGradientBrush::new_i(
+                PointI::new(active_tr.x, active_tr.y),
+                PointI::new(active_tr.right(), active_tr.bottom()),
+                SuiteTheme::with_alpha(self.theme.accent1, 58),
+                SuiteTheme::with_alpha(self.theme.accent2, 36),
+            );
+            let pen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 128), 1.0);
+            g.fill_path(&bg, &p);
+            g.draw_path(&pen, &p);
+        }
+        let bar = SolidBrush::new(self.theme.accent1);
+        g.fill_rect_i(
+            &bar,
+            RectI::new(
+                active_tr.x,
+                active_tr.y + self.s(10.0),
+                self.s(3.0),
+                active_tr.height - self.s(20.0),
+            ),
+        );
+
+        let mut y = start_y;
         for (i, &(glyph, label)) in tabs.iter().enumerate() {
             let tr = RectI::new(r.x + pad_x, y, r.width - pad_x * 2, item_h);
             self.push_hit(HitId::NavTab(i), tr);
             let active = self.active_tab == i;
             let hov = self.hover_hit == Some(HitId::NavTab(i));
+            let prox = (1.0 - (self.anim.tab_pos - i as f32).abs()).clamp(0.0, 1.0);
 
-            if active {
-                if let Some(p) = GraphicsPath::round_rect(tr, self.s(10.0)) {
-                    let bg = LinearGradientBrush::new_i(
-                        PointI::new(tr.x, tr.y),
-                        PointI::new(tr.right(), tr.bottom()),
-                        SuiteTheme::with_alpha(self.theme.accent1, 58),
-                        SuiteTheme::with_alpha(self.theme.accent2, 36),
-                    );
-                    let pen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 128), 1.0);
-                    g.fill_path(&bg, &p);
-                    g.draw_path(&pen, &p);
-                }
-                let bar = SolidBrush::new(self.theme.accent1);
-                g.fill_rect_i(
-                    &bar,
-                    RectI::new(tr.x, tr.y + self.s(10.0), self.s(3.0), tr.height - self.s(20.0)),
-                );
-            } else if hov {
+            if !active && hov {
                 if let Some(p) = GraphicsPath::round_rect(tr, self.s(10.0)) {
                     let hb = SolidBrush::new(Color::argb(22, 255, 255, 255));
                     g.fill_path(&hb, &p);
                 }
             }
 
-            let gc = SolidBrush::new(if active {
-                self.theme.accent2
-            } else {
-                self.theme.text_sub
-            });
-            let tc = SolidBrush::new(if active {
-                self.theme.text_main
-            } else {
-                self.theme.text_sub
-            });
+            let gc = SolidBrush::new(lerp_color(self.theme.text_sub, self.theme.accent2, prox));
+            let tc = SolidBrush::new(lerp_color(self.theme.text_sub, self.theme.text_main, prox));
 
             g.draw_string(
                 glyph,
@@ -507,7 +517,7 @@ impl LauncherApp {
                 &sf_l,
             );
 
-            y += item_h + self.s(6.0);
+            y += step_y;
         }
 
         // Bottom Master Suite Controls
@@ -831,7 +841,7 @@ impl LauncherApp {
             ),
             &sf_l,
         );
-        let mons = enumerate_monitors();
+        let mons = &self.cached_monitors;
         let mon_label = if self.suite_cfg.target_monitor < 0 {
             "Активний (за курсором)".to_string()
         } else if let Some(m) = mons.get(self.suite_cfg.target_monitor as usize) {
@@ -1413,9 +1423,7 @@ impl LauncherApp {
             "Обери живу тему панелі керування (Alt + S) або застосуй фірмовий стиль для VS Code.",
         );
 
-        let live_themes = load_all_themes_with_adaptive();
-        let auto_swatch1 = live_themes[0].swatch_color;
-        let auto_swatch2 = SuiteTheme::with_alpha(live_themes[0].accent2, 255);
+        let (auto_swatch1, auto_swatch2) = self.cached_auto_swatches;
 
         let themes: [(&str, &str, Color); 6] = [
             (
@@ -1918,25 +1926,23 @@ impl LauncherApp {
 
     fn draw_switch(&mut self, g: &Graphics, r: RectI, id: HitId, on: bool) {
         self.push_hit(id, r);
+        let t = self.anim.toggle_progress(id, on);
+        let off_track = SuiteTheme::with_alpha(self.theme.sub_rim, 62);
+        let track_col = lerp_color(off_track, self.theme.accent1, t);
         if let Some(p) = GraphicsPath::round_rect(r, r.height / 2) {
-            let b = SolidBrush::new(if on {
-                self.theme.accent1
-            } else {
-                SuiteTheme::with_alpha(self.theme.sub_rim, 62)
-            });
+            let b = SolidBrush::new(track_col);
             g.fill_path(&b, &p);
         }
         let kd = r.height - self.s(4.0);
-        let kx = if on {
-            r.right() - kd - self.s(2.0)
-        } else {
-            r.x + self.s(2.0)
-        };
-        let kb = SolidBrush::new(if on {
-            SuiteTheme::with_alpha(self.theme.bg_bot, 255)
-        } else {
-            self.theme.text_main
-        });
+        let x_off = (r.x + self.s(2.0)) as f32;
+        let x_on = (r.right() - kd - self.s(2.0)) as f32;
+        let kx = (x_off + (x_on - x_off) * t).round() as i32;
+        let knob_col = lerp_color(
+            self.theme.text_main,
+            SuiteTheme::with_alpha(self.theme.bg_bot, 255),
+            t,
+        );
+        let kb = SolidBrush::new(knob_col);
         g.fill_ellipse_i(&kb, RectI::new(kx, r.y + self.s(2.0), kd, kd));
     }
 
@@ -1972,25 +1978,23 @@ impl LauncherApp {
             sw_w,
             sw_h,
         );
+        let t = self.anim.toggle_progress(id, on);
+        let off_track = SuiteTheme::with_alpha(self.theme.sub_rim, 62);
+        let track_col = lerp_color(off_track, self.theme.accent1, t);
         if let Some(p) = GraphicsPath::round_rect(sw_r, sw_h / 2) {
-            let b = SolidBrush::new(if on {
-                self.theme.accent1
-            } else {
-                SuiteTheme::with_alpha(self.theme.sub_rim, 62)
-            });
+            let b = SolidBrush::new(track_col);
             g.fill_path(&b, &p);
         }
         let kd = sw_h - self.s(4.0);
-        let kx = if on {
-            sw_r.right() - kd - self.s(2.0)
-        } else {
-            sw_r.x + self.s(2.0)
-        };
-        let kb = SolidBrush::new(if on {
-            SuiteTheme::with_alpha(self.theme.bg_bot, 255)
-        } else {
-            self.theme.text_main
-        });
+        let x_off = (sw_r.x + self.s(2.0)) as f32;
+        let x_on = (sw_r.right() - kd - self.s(2.0)) as f32;
+        let kx = (x_off + (x_on - x_off) * t).round() as i32;
+        let knob_col = lerp_color(
+            self.theme.text_main,
+            SuiteTheme::with_alpha(self.theme.bg_bot, 255),
+            t,
+        );
+        let kb = SolidBrush::new(knob_col);
         g.fill_ellipse_i(&kb, RectI::new(kx, sw_r.y + self.s(2.0), kd, kd));
     }
 

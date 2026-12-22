@@ -5,7 +5,7 @@ use crate::gdip::RectI;
 use crate::i18n::Lang;
 use crate::suite_ipc::{DashboardConfig, SuiteConfig, VeilConfig, WidgetConfig};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum HitId {
     WinMinimize,
     WinCloseToTray,

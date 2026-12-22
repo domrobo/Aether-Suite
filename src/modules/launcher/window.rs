@@ -30,11 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
+use crate::core::render_cache::StaticLayerCache;
 use crate::ecosystem::{
     check_github_release, download_and_apply_update, ReleaseInfo, APP_VERSION,
 };
 use crate::gdip::{
-    Bitmap, Color, Graphics, LinearGradientBrush, Pen, PointF, PointI, RectI, SolidBrush,
+    Bitmap, Color, Graphics, LayeredSurface, LinearGradientBrush, Pen, PointF, PointI, RectI,
+    SolidBrush,
 };
 use crate::i18n::{tr, Lang};
 use crate::suite_ipc::{
@@ -46,15 +48,25 @@ use crate::suite_ipc::{
     MSG_LAUNCHER_SHOW, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC,
     MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
 };
-use crate::theme::{broadcast_theme_sync, load_active_theme, SuiteTheme};
+use crate::theme::{
+    broadcast_theme_sync, load_active_theme, load_all_themes_with_adaptive, SuiteTheme,
+};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur_clipped, cursor_pos, enumerate_monitors,
     format_hotkey, get_system_dpi_scale, get_window_dpi_scale, pick_open_profile_path,
     pick_save_profile_path, primary_screen_bounds, primary_working_area, register_window_message,
     scale, set_dpi_aware, shell_open_uri, to_wide, toggle_classic_desktop_icons, FrostedBackdrop,
+    MonitorInfo,
 };
 
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+use super::anim::LauncherAnim;
 use super::model::{DragSlider, HitId, HitZone, LauncherState};
 use super::viewmodel::{HotkeyValidation, LauncherCmd, LauncherEffect, LauncherViewModel};
 
@@ -63,8 +75,27 @@ const HOTKEY_TEST_ID: i32 = 9998;
 
 const TIMER_STATUS_POLL: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
+const TIMER_ANIM: usize = 3;
 const WM_APP_TRAY: u32 = WM_APP + 40;
 const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LauncherShellKey {
+    pub width: i32,
+    pub height: i32,
+    pub blur_enabled: bool,
+    pub blur_opacity: u8,
+    pub blur_x: i32,
+    pub blur_y: i32,
+    pub backdrop_rev: u64,
+    pub bg_top: u32,
+    pub bg_bot: u32,
+    pub accent1: u32,
+    pub accent2: u32,
+    pub rim_top: u32,
+    pub rim_mid: u32,
+    pub rim_bot: u32,
+}
 
 static SHOW_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static QUIT_ALL_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
@@ -100,8 +131,16 @@ pub(super) struct LauncherApp {
     pub(super) drag_orig_pos: PointI,
     pub(super) tracking_mouse: bool,
 
-    pub(super) back_buffer: Option<Bitmap>,
+    pub(super) surface: Option<LayeredSurface>,
+    pub(super) shell_cache: StaticLayerCache<LauncherShellKey>,
+    pub(super) shell_pixels: Option<Vec<u32>>,
+    pub(super) shell_pixels_key: Option<LauncherShellKey>,
+    pub(super) cached_monitors: Vec<MonitorInfo>,
+    pub(super) cached_auto_swatches: (Color, Color),
     pub(super) backdrop: FrostedBackdrop,
+    pub(super) backdrop_rev: u64,
+    pub(super) anim: LauncherAnim,
+    pub(super) anim_timer_on: bool,
     pub(super) _tray: Option<TrayIcon>,
 
     suite_store: JsonFileStore<SuiteConfig>,
@@ -228,15 +267,45 @@ impl LauncherApp {
         let _ = self.refresh_live_states();
     }
 
+    pub(super) fn refresh_cached_meta(&mut self) {
+        self.cached_monitors = enumerate_monitors();
+        let live = load_all_themes_with_adaptive();
+        self.cached_auto_swatches = (
+            live[0].swatch_color,
+            SuiteTheme::with_alpha(live[0].accent2, 255),
+        );
+    }
+
+    pub(super) fn sync_anim_timer(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let need = self.is_visible && self.anim.is_active();
+        unsafe {
+            if need && !self.anim_timer_on {
+                let _ = timeBeginPeriod(1);
+                self.anim.last_tick = std::time::Instant::now();
+                let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
+                self.anim_timer_on = true;
+            } else if !need && self.anim_timer_on {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                let _ = timeEndPeriod(1);
+                self.anim_timer_on = false;
+            }
+        }
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>, is_err: bool) {
         self.vm.state.toast = msg.into();
         self.vm.state.toast_is_err = is_err;
+        self.anim.set_toast_visible(true);
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TOAST_CLEAR);
             let _ = SetTimer(self.hwnd, TIMER_TOAST_CLEAR, 2600, None);
         }
         if self.is_visible {
             self.render();
+            self.sync_anim_timer();
         }
     }
 
@@ -294,6 +363,11 @@ impl LauncherApp {
                 }
                 LauncherEffect::ReloadActiveTheme => {
                     self.theme = load_active_theme();
+                    let live = load_all_themes_with_adaptive();
+                    self.cached_auto_swatches = (
+                        live[0].swatch_color,
+                        SuiteTheme::with_alpha(live[0].accent2, 255),
+                    );
                 }
                 LauncherEffect::ApplyHotkeyRegistration => {
                     self.apply_hotkey_registration();
@@ -332,6 +406,7 @@ impl LauncherApp {
             self.show_toast(msg, is_err);
         } else if need_render && self.is_visible {
             self.render();
+            self.sync_anim_timer();
         }
     }
 
@@ -417,17 +492,30 @@ impl LauncherApp {
 
     fn show_window(&mut self) {
         self.reload_sub_configs();
+        self.refresh_cached_meta();
         if !self.is_visible {
-            self.backdrop.capture_monitor(primary_screen_bounds());
+            if self.vm.state.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(primary_screen_bounds());
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            }
+            self.anim.tab_pos = self.vm.state.active_tab as f32;
+            self.anim.tab_target = self.vm.state.active_tab as f32;
+            self.anim.scroll_cur = self.vm.state.scroll_y as f32;
+            self.anim.scroll_target = self.vm.state.scroll_y as f32;
+            self.anim.begin_open();
+        } else if self.anim.hiding_pending {
+            self.anim.hiding_pending = false;
+            self.anim.win_alpha_target = 1.0;
         }
         self.is_visible = true;
         self.render();
+        self.sync_anim_timer();
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOP,
                 self.left,
-                self.top,
+                self.top + self.anim.window_y_offset(self.dpi),
                 self.width,
                 self.height,
                 SWP_SHOWWINDOW,
@@ -439,21 +527,33 @@ impl LauncherApp {
     }
 
     fn hide_to_tray(&mut self) {
-        if !self.is_visible {
+        if !self.is_visible || self.anim.hiding_pending {
             return;
         }
+        self.hover_hit = None;
+        self.drag_slider = DragSlider::None;
+        self.dragging_win = false;
+        self.anim.begin_close();
+        self.sync_anim_timer();
+    }
+
+    fn finish_hide_now(&mut self) {
         self.is_visible = false;
         self.hover_hit = None;
         self.drag_slider = DragSlider::None;
         self.dragging_win = false;
+        self.anim.hiding_pending = false;
+        self.anim.win_alpha = 0.0;
+        self.anim.win_alpha_target = 0.0;
+        self.sync_anim_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.back_buffer = None;
+        self.surface = None;
     }
 
     fn toggle_window(&mut self) {
-        if self.is_visible {
+        if self.is_visible && !self.anim.hiding_pending {
             self.hide_to_tray();
         } else {
             self.show_window();
@@ -508,7 +608,11 @@ impl LauncherApp {
                 self.hide_to_tray();
             }
             HitId::NavTab(idx) => {
+                if self.vm.state.active_tab != idx {
+                    self.anim.on_tab_changed(idx);
+                }
                 self.dispatch_vm(LauncherCmd::SelectTab(idx));
+                self.sync_anim_timer();
             }
             HitId::StartAllModules => {
                 self.vm.state.suite_cfg.enable_desktop2 = true;
@@ -881,17 +985,35 @@ unsafe extern "system" fn launcher_wnd_proc(
             let tid = wparam.0;
             with_app(|app| match tid {
                 TIMER_STATUS_POLL => {
-                    if app.is_visible && app.refresh_live_states() {
+                    if app.is_visible && !app.anim.hiding_pending && app.refresh_live_states() {
                         app.render();
                     }
                 }
                 TIMER_TOAST_CLEAR => {
                     let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
                     if !app.vm.state.toast.is_empty() {
-                        app.vm.state.toast.clear();
-                        if app.is_visible {
-                            app.render();
+                        app.anim.set_toast_visible(false);
+                        app.sync_anim_timer();
+                    }
+                }
+                TIMER_ANIM => {
+                    let (changed, finished_close) = app.anim.step_now();
+                    if finished_close {
+                        app.finish_hide_now();
+                    } else {
+                        if app.anim.toast_target <= 0.0 && app.anim.toast_t <= 0.01 {
+                            app.vm.state.toast.clear();
                         }
+                        app.vm.state.scroll_y = app.anim.scroll_cur.round() as i32;
+                        if changed && app.is_visible {
+                            // Fast-path: pure window fade-out only updates DWM constant alpha & Y offset (0.05ms, zero redraw!)
+                            if app.anim.hiding_pending && app.surface.is_some() {
+                                app.present_only();
+                            } else {
+                                app.render();
+                            }
+                        }
+                        app.sync_anim_timer();
                     }
                 }
                 _ => {}
@@ -1117,15 +1239,14 @@ unsafe extern "system" fn launcher_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| {
-                if !app.is_visible {
+                if !app.is_visible || app.anim.hiding_pending {
                     return;
                 }
-                let step = if delta > 0 {
-                    -app.s(46.0)
-                } else {
-                    app.s(46.0)
-                };
-                app.dispatch_vm(LauncherCmd::ScrollBy(step));
+                // Proportional smooth impulse (supports high-res touchpads + mouse wheels)
+                let notches = (delta as f32) / 120.0;
+                let impulse = -notches * (app.s(76.0) as f32);
+                app.anim.add_scroll_impulse(impulse, app.vm.state.max_scroll);
+                app.sync_anim_timer();
             });
             return LRESULT(0);
         }
@@ -1176,7 +1297,10 @@ unsafe extern "system" fn launcher_wnd_proc(
                 app.card_h = app.s(554.0);
                 app.width = app.card_w + app.pad * 2;
                 app.height = app.card_h + app.pad * 2;
-                app.back_buffer = None;
+                app.surface = None;
+                app.shell_pixels = None;
+                app.shell_pixels_key = None;
+                app.refresh_cached_meta();
                 app.apply_blur_now();
                 if app.is_visible {
                     app.render();
@@ -1185,6 +1309,13 @@ unsafe extern "system" fn launcher_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            with_app(|app| {
+                if app.anim_timer_on {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                    let _ = timeEndPeriod(1);
+                    app.anim_timer_on = false;
+                }
+            });
             let _ = UnregisterHotKey(hwnd, HOTKEY_LAUNCHER_ID);
             PostQuitMessage(0);
             return LRESULT(0);
@@ -1208,6 +1339,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                     dash_cfg.normalize_blocks();
                     app.vm.state.dash_cfg = dash_cfg;
                     app.theme = load_active_theme();
+                    app.refresh_cached_meta();
                     if app.is_visible {
                         app.render();
                     }
@@ -1380,8 +1512,22 @@ pub fn run_launcher(start_minimized: bool) {
             drag_start_cursor: PointI::default(),
             drag_orig_pos: PointI::default(),
             tracking_mouse: false,
-            back_buffer: None,
+            surface: None,
+            shell_cache: StaticLayerCache::new(),
+            shell_pixels: None,
+            shell_pixels_key: None,
+            cached_monitors: enumerate_monitors(),
+            cached_auto_swatches: {
+                let live = load_all_themes_with_adaptive();
+                (
+                    live[0].swatch_color,
+                    SuiteTheme::with_alpha(live[0].accent2, 255),
+                )
+            },
             backdrop: FrostedBackdrop::new(),
+            backdrop_rev: 0,
+            anim: LauncherAnim::new(),
+            anim_timer_on: false,
             _tray: tray,
             suite_store,
             veil_store,
