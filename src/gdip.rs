@@ -634,28 +634,20 @@ impl Bitmap {
                 let _ = GdipDisposeImage(src as *mut GpImage);
                 return None;
             }
-            // Clone into standalone pixel buffer so IStream can be dropped immediately
-            let mut cloned: *mut GpBitmap = null_mut();
-            let status = GdipCloneBitmapAreaI(
-                0,
-                0,
-                w as i32,
-                h as i32,
-                PIXEL_FORMAT_32BPP_ARGB,
-                src,
-                &mut cloned,
-            );
+            // Render onto a fresh 32bpp ARGB bitmap so indexed GIFs, 24bpp BMP/JPG, and PNGs
+            // all decode with valid alpha channels into a standalone buffer independent of IStream.
+            if let Some(dst) = Self::new_argb(w as i32, h as i32) {
+                if let Some(g) = Graphics::from_bitmap(&dst) {
+                    let _ = GdipGraphicsClear(g.ptr, 0);
+                    let _ = GdipDrawImageRectI(g.ptr, src as *mut GpImage, 0, 0, w as i32, h as i32);
+                }
+                let _ = GdipDisposeImage(src as *mut GpImage);
+                drop(stream);
+                return Some(dst);
+            }
             let _ = GdipDisposeImage(src as *mut GpImage);
             drop(stream);
-            if status == 0 && !cloned.is_null() {
-                Some(Self {
-                    ptr: cloned,
-                    width: w as i32,
-                    height: h as i32,
-                })
-            } else {
-                None
-            }
+            None
         }
     }
 

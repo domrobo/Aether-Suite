@@ -47,7 +47,9 @@ use crate::suite_ipc::{
     MSG_DESKTOP2_RELOAD, MSG_LAUNCHER_SHOW, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL,
     MSG_THEME_SYNC, MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
 };
-use crate::theme::{broadcast_theme_sync, load_active_theme, SuiteTheme};
+use crate::theme::{
+    broadcast_theme_sync, load_active_theme, load_all_themes_with_adaptive, SuiteTheme,
+};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur_clipped, cursor_pos, enumerate_monitors,
@@ -571,7 +573,7 @@ impl LauncherApp {
                 ) {
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp1,
-                        SuiteTheme::with_alpha(th.accent1, 34),
+                        SuiteTheme::with_alpha(th.accent1, 56),
                         Color::argb(0, th.accent1.r(), th.accent1.g(), th.accent1.b()),
                     ) {
                         g.fill_path(&pgb, &gp1);
@@ -585,7 +587,7 @@ impl LauncherApp {
                 ) {
                     if let Some(pgb) = PathGradientBrush::from_path(
                         &gp2,
-                        SuiteTheme::with_alpha(th.accent2, 26),
+                        SuiteTheme::with_alpha(th.accent2, 46),
                         Color::argb(0, th.accent2.r(), th.accent2.g(), th.accent2.b()),
                     ) {
                         g.fill_path(&pgb, &gp2);
@@ -1886,11 +1888,15 @@ impl LauncherApp {
             "Обери живу тему панелі керування (Alt + S) або застосуй фірмовий стиль для VS Code.",
         );
 
+        let live_themes = load_all_themes_with_adaptive();
+        let auto_swatch1 = live_themes[0].swatch_color;
+        let auto_swatch2 = SuiteTheme::with_alpha(live_themes[0].accent2, 255);
+
         let themes: [(&str, &str, Color); 6] = [
             (
                 "Авто (шпалери)",
                 "Адаптивна з Wallpaper Engine",
-                Color::rgb(128, 224, 186),
+                auto_swatch1,
             ),
             (
                 "Liquid Glass",
@@ -1943,23 +1949,41 @@ impl LauncherApp {
             let hov = self.hover_hit == Some(HitId::DashSelectTheme(i));
 
             if let Some(p) = GraphicsPath::round_rect(tr, self.s(12.0)) {
-                let bg = SolidBrush::new(if active {
-                    Color::argb(46, swatch.r(), swatch.g(), swatch.b())
-                } else if hov {
-                    Color::argb(30, 255, 255, 255)
+                if active && i == 0 {
+                    let bg = LinearGradientBrush::new_i(
+                        PointI::new(tr.x, tr.y),
+                        PointI::new(tr.right(), tr.bottom()),
+                        SuiteTheme::with_alpha(auto_swatch1, 56),
+                        SuiteTheme::with_alpha(auto_swatch2, 42),
+                    );
+                    let pen_g = LinearGradientBrush::new_i(
+                        PointI::new(tr.x, tr.y),
+                        PointI::new(tr.right(), tr.bottom()),
+                        auto_swatch1,
+                        auto_swatch2,
+                    );
+                    let pen = Pen::from_brush(&pen_g, 1.6);
+                    g.fill_path(&bg, &p);
+                    g.draw_path(&pen, &p);
                 } else {
-                    Color::argb(18, 210, 198, 255)
-                });
-                let pen = Pen::new(
-                    if active {
-                        swatch
+                    let bg = SolidBrush::new(if active {
+                        Color::argb(46, swatch.r(), swatch.g(), swatch.b())
+                    } else if hov {
+                        Color::argb(30, 255, 255, 255)
                     } else {
-                        Color::argb(48, 210, 198, 255)
-                    },
-                    if active { 1.6 } else { 1.0 },
-                );
-                g.fill_path(&bg, &p);
-                g.draw_path(&pen, &p);
+                        Color::argb(18, 210, 198, 255)
+                    });
+                    let pen = Pen::new(
+                        if active {
+                            swatch
+                        } else {
+                            Color::argb(48, 210, 198, 255)
+                        },
+                        if active { 1.6 } else { 1.0 },
+                    );
+                    g.fill_path(&bg, &p);
+                    g.draw_path(&pen, &p);
+                }
             }
 
             let orb_d = self.s(22.0);
@@ -1969,9 +1993,19 @@ impl LauncherApp {
                 orb_d,
                 orb_d,
             );
-            let ob = SolidBrush::new(swatch);
+            if i == 0 {
+                let ob = LinearGradientBrush::new_i(
+                    PointI::new(orb_r.x, orb_r.y),
+                    PointI::new(orb_r.right(), orb_r.bottom()),
+                    auto_swatch1,
+                    auto_swatch2,
+                );
+                g.fill_ellipse_i(&ob, orb_r);
+            } else {
+                let ob = SolidBrush::new(swatch);
+                g.fill_ellipse_i(&ob, orb_r);
+            }
             let open = Pen::new(Color::argb(180, 255, 255, 255), 1.2);
-            g.fill_ellipse_i(&ob, orb_r);
             g.draw_ellipse_i(&open, orb_r);
 
             let tb = SolidBrush::new(Color::WHITE);

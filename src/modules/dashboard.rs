@@ -482,6 +482,62 @@ fn extract_largest_image_from_pkg(pkg_path: &Path) -> Option<Bitmap> {
     Bitmap::from_bytes(&b[off..off + best_len])
 }
 
+fn read_project_preview_file(dir: &Path) -> Option<PathBuf> {
+    let proj = dir.join("project.json");
+    if let Ok(raw) = std::fs::read_to_string(&proj) {
+        if let Some(p_idx) = find_ascii_ci(&raw, "\"preview\"", 0) {
+            let after = &raw[p_idx + 9..];
+            if let Some(colon) = after.find(':') {
+                let after_colon = &after[colon + 1..];
+                if let Some(q1) = after_colon.find('"') {
+                    let rest = &after_colon[q1 + 1..];
+                    if let Some(q2) = rest.find('"') {
+                        let rel = rest[..q2].trim().replace('/', "\\");
+                        if !rel.is_empty() {
+                            let cand = dir.join(rel);
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["preview.jpg", "preview.png", "preview.jpeg", "preview.gif"] {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Loads the final composited preview image for adaptive theme color extraction.
+/// Wallpaper Engine's `preview.jpg`/`preview.gif` captures all shader/gradient/layer effects,
+/// whereas raw `scene.pkg` textures may be single transparent foreground cutouts.
+fn load_wallpaper_preview_bitmap(active_file: &str) -> Option<Bitmap> {
+    let active_path = Path::new(active_file);
+    let lower = active_file.to_lowercase();
+    if active_path.is_file()
+        && (lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png"))
+    {
+        if let Some(bmp) = Bitmap::from_file(active_path) {
+            return Some(bmp);
+        }
+    }
+    if let Some(d) = active_path.parent() {
+        if d.is_dir() {
+            if let Some(prev) = read_project_preview_file(d) {
+                if let Some(bmp) = Bitmap::from_file(&prev) {
+                    return Some(bmp);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_best_wallpaper_bitmap(active_file: &str) -> Option<Bitmap> {
     let active_path = Path::new(active_file);
     let dir = active_path.parent();
@@ -849,7 +905,9 @@ impl DashApp {
                     false
                 };
 
-                if let Some(bmp) = load_best_wallpaper_bitmap(&active_file) {
+                let theme_bmp = load_wallpaper_preview_bitmap(&active_file)
+                    .or_else(|| load_best_wallpaper_bitmap(&active_file));
+                if let Some(bmp) = theme_bmp {
                     let adaptive = build_adaptive_theme_from_bitmap(&bmp);
                     let accent = adaptive.accent1;
                     save_adaptive_theme(&adaptive);
@@ -862,7 +920,8 @@ impl DashApp {
                     }
                     broadcast_theme_sync();
                     if changed {
-                        save_and_apply_lock_screen_bitmap(&bmp);
+                        let lock_bmp = load_best_wallpaper_bitmap(&active_file).unwrap_or(bmp);
+                        save_and_apply_lock_screen_bitmap(&lock_bmp);
                     }
                     if sync_win || sync_term || sync_vsc {
                         apply_ecosystem_palette_sync(accent, sync_win, sync_term, sync_vsc);
@@ -2456,8 +2515,20 @@ impl DashApp {
             let active = self.cfg.theme_index == i;
             let hov = self.hover_id == (20 + i as i32);
 
-            let cb = SolidBrush::new(self.themes[i].swatch_color);
-            g.fill_ellipse_i(&cb, dr);
+            if i == 0 {
+                let c1 = SuiteTheme::with_alpha(self.themes[0].accent1, 255);
+                let c2 = SuiteTheme::with_alpha(self.themes[0].accent2, 255);
+                let cb = LinearGradientBrush::new_i(
+                    PointI::new(dr.x, dr.y),
+                    PointI::new(dr.right(), dr.bottom()),
+                    c1,
+                    c2,
+                );
+                g.fill_ellipse_i(&cb, dr);
+            } else {
+                let cb = SolidBrush::new(self.themes[i].swatch_color);
+                g.fill_ellipse_i(&cb, dr);
+            }
 
             if active {
                 let ap = Pen::new(Color::WHITE, (1.8 * self.dpi).max(1.2));
