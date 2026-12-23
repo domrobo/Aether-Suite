@@ -263,24 +263,26 @@ impl IslandApp {
                 let mut drew_blur = false;
                 if self.suite_cfg.acrylic_blur_enabled {
                     let scr = RectI::new(left + pad, top + pad, cw, ch);
-                    drew_blur = self.backdrop.draw_aligned(
+                    let frost_alpha = 0.22 + (self.suite_cfg.acrylic_blur_opacity as f32 / 220.0) * 0.34;
+                    drew_blur = self.backdrop.draw_aligned_alpha(
                         &g,
                         card,
                         scr,
                         self.suite_cfg.acrylic_blur_opacity,
+                        frost_alpha,
                     );
                 }
 
                 let th = &self.theme;
                 let bg_top = if drew_blur {
-                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().min(182))
+                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().min(138))
                 } else {
-                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().max(218))
+                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().clamp(155, 196))
                 };
                 let bg_bot = if drew_blur {
-                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().min(202))
+                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().min(156))
                 } else {
-                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().max(232))
+                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().clamp(172, 210))
                 };
                 let bg = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),

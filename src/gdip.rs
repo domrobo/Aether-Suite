@@ -1169,6 +1169,41 @@ impl Graphics {
         }
     }
 
+    pub fn draw_image_crop_alpha(&self, bmp: &Bitmap, dst: RectI, src: RectI, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 {
+            return;
+        }
+        if a >= 0.999 {
+            self.draw_image_crop(bmp, dst, src);
+            return;
+        }
+        unsafe {
+            let mut attr: *mut GpImageAttributes = null_mut();
+            if GdipCreateImageAttributes(&mut attr) == 0 && !attr.is_null() {
+                let cm = ColorMatrix::identity_with_alpha(a);
+                let _ = GdipSetImageAttributesColorMatrix(attr, 0, 1, &cm, null(), 0);
+                let _ = GdipDrawImageRectRectI(
+                    self.ptr,
+                    bmp.as_image_ptr(),
+                    dst.x,
+                    dst.y,
+                    dst.width,
+                    dst.height,
+                    src.x,
+                    src.y,
+                    src.width,
+                    src.height,
+                    UNIT_PIXEL,
+                    attr,
+                    null(),
+                    null(),
+                );
+                let _ = GdipDisposeImageAttributes(attr);
+            }
+        }
+    }
+
     pub fn draw_image_with_alpha(&self, bmp: &Bitmap, dst: RectI, alpha: f32) {
         unsafe {
             let mut attr: *mut GpImageAttributes = null_mut();

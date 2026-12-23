@@ -259,7 +259,8 @@ impl WidgetApp {
                 }
             }
 
-            let raw_tint_a = ((base_a as f64 * 0.68) as i32).clamp(22, 155);
+            // Map CardAlpha (30..=230) smoothly from ultra-clear glass (0.0) to dense frosted glass (1.0)
+            let density = ((base_a - 30) as f32 / 200.0).clamp(0.0, 1.0);
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
@@ -267,36 +268,41 @@ impl WidgetApp {
                 let mut drew_blur = false;
                 if blur_on {
                     let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                    drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
+                    let blur_factor = 0.45 + 0.55 * (blur_op as f32 / 220.0);
+                    let frost_alpha = (0.06 + density * 0.54) * blur_factor;
+                    drew_blur = backdrop_ref.draw_aligned_alpha(
+                        sg,
+                        card,
+                        screen_card,
+                        blur_op,
+                        frost_alpha,
+                    );
                 }
 
-                let tint_a = if drew_blur {
-                    ((raw_tint_a as f64 * 0.56).round() as i32).clamp(22, 108)
-                } else {
-                    raw_tint_a
-                };
-                let sheen_top_a = ((base_a as f64 * 0.58) as i32 + 24).clamp(42, 120);
-                let sheen_bot_a = ((base_a as f64 * 0.28) as i32 + 8).clamp(18, 65);
+                let top_max = if th_snap.is_liquid_glass { 132.0 } else { 164.0 };
+                let bot_max = if th_snap.is_liquid_glass { 150.0 } else { 182.0 };
+                let blur_scale = if drew_blur { 0.72 } else { 1.0 };
+                let scrim_top_a = ((22.0 + density * top_max) * blur_scale)
+                    .round()
+                    .clamp(16.0, 210.0) as u8;
+                let scrim_bot_a = ((30.0 + density * bot_max) * blur_scale)
+                    .round()
+                    .clamp(22.0, 224.0) as u8;
+
+                let sheen_top_a = (16.0 + density * 54.0).round().clamp(14.0, 74.0) as i32;
+                let sheen_bot_a = (6.0 + density * 22.0).round().clamp(5.0, 32.0) as i32;
 
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
                     PointI::new(card.right(), card.bottom()),
                     Color::argb(
-                        if th_snap.is_liquid_glass {
-                            tint_a as u8
-                        } else {
-                            (tint_a + 75).min(238) as u8
-                        },
+                        scrim_top_a,
                         th_snap.bg_top.r(),
                         th_snap.bg_top.g(),
                         th_snap.bg_top.b(),
                     ),
                     Color::argb(
-                        if th_snap.is_liquid_glass {
-                            (tint_a + 24).min(220) as u8
-                        } else {
-                            (tint_a + 92).min(246) as u8
-                        },
+                        scrim_bot_a,
                         th_snap.bg_bot.r(),
                         th_snap.bg_bot.g(),
                         th_snap.bg_bot.b(),
@@ -304,7 +310,7 @@ impl WidgetApp {
                 );
                 sg.fill_rect_i(&scrim, card);
 
-                let glow_a = ((base_a as f64 * 0.34) as i32 + 12).clamp(20, 72) as u8;
+                let glow_a = (12.0 + density * 44.0).round().clamp(10.0, 60.0) as u8;
                 if let Some(gp) = GraphicsPath::ellipse(
                     card.x - scale(35.0, dpi),
                     card.y - scale(35.0, dpi),

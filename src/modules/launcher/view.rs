@@ -66,15 +66,15 @@ impl LauncherPalette {
         let base_dark = mix(th.bg_bot, Color::rgb(15, 15, 18), 0.22, 255);
         let base_mid = mix(th.bg_top, Color::rgb(22, 23, 28), 0.22, 255);
 
-        let sb_alpha = if frosted { 216 } else { 252 };
-        let ct_alpha = if frosted { 196 } else { 252 };
+        let sb_alpha = if frosted { 150 } else { 206 };
+        let ct_alpha = if frosted { 130 } else { 190 };
 
         let sidebar_bg = lift(base_dark, 2, sb_alpha);
         let content_bg = lift(base_mid, 7, ct_alpha);
-        let card_bg = lift(base_mid, 16, if frosted { 212 } else { 250 });
-        let control_bg = lift(base_mid, 26, 250);
-        let control_hover = lift(base_mid, 38, 252);
-        let input_bg = lift(base_dark, -2, 246);
+        let card_bg = lift(base_mid, 16, if frosted { 96 } else { 126 });
+        let control_bg = lift(base_mid, 26, if frosted { 142 } else { 176 });
+        let control_hover = lift(base_mid, 38, if frosted { 176 } else { 208 });
+        let input_bg = lift(base_dark, -2, if frosted { 152 } else { 184 });
 
         let accent = SuiteTheme::with_alpha(th.accent1, 255);
         let accent_soft = SuiteTheme::with_alpha(accent, 34);
@@ -221,13 +221,19 @@ impl LauncherApp {
                 if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                     sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
-                    let mut drew_blur = false;
                     if blur_on {
                         let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                        drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
+                        let frost_alpha = 0.22 + (blur_op as f32 / 220.0) * 0.34;
+                        let _ = backdrop_ref.draw_aligned_alpha(
+                            sg,
+                            card,
+                            screen_card,
+                            blur_op,
+                            frost_alpha,
+                        );
                     }
 
-                    let pal = LauncherPalette::from_theme(&th_s, drew_blur);
+                    let pal = LauncherPalette::from_theme(&th_s, blur_on);
 
                     // Right content surface (matte elevated canvas)
                     let content_bg = SolidBrush::new(pal.content_bg);

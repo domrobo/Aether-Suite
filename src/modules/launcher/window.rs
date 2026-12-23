@@ -341,7 +341,7 @@ impl LauncherApp {
         }
     }
 
-    fn apply_blur_now(&self) {
+    fn apply_blur_now(&mut self) {
         let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
         apply_window_blur_clipped(
             self.hwnd,
@@ -350,6 +350,28 @@ impl LauncherApp {
             self.vm.state.suite_cfg.acrylic_blur_opacity,
             Some((card, self.s(14.0))),
         );
+        if !self.vm.state.suite_cfg.acrylic_blur_enabled {
+            self.backdrop.clear();
+        } else if !self.is_shown_on_screen() && !self.backdrop.has_capture() {
+            let mon = self.current_monitor_bounds();
+            self.backdrop.capture_monitor(mon);
+            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+        }
+    }
+
+    fn current_monitor_bounds(&self) -> RectI {
+        let cx = self.left + self.width / 2;
+        let cy = self.top + self.height / 2;
+        for m in &self.cached_monitors {
+            if cx >= m.bounds.x
+                && cx < m.bounds.right()
+                && cy >= m.bounds.y
+                && cy < m.bounds.bottom()
+            {
+                return m.bounds;
+            }
+        }
+        primary_screen_bounds()
     }
 
     fn dispatch_vm(&mut self, cmd: LauncherCmd) {
@@ -534,8 +556,11 @@ impl LauncherApp {
         let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
         if !self.is_visible || was_iconic {
             if self.vm.state.suite_cfg.acrylic_blur_enabled {
-                self.backdrop.capture_monitor(primary_screen_bounds());
+                let mon = self.current_monitor_bounds();
+                self.backdrop.capture_monitor(mon);
                 self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            } else {
+                self.backdrop.clear();
             }
             self.anim.tab_pos = self.vm.state.active_tab as f32;
             self.anim.tab_target = self.vm.state.active_tab as f32;

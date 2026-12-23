@@ -579,7 +579,21 @@ impl FrostedBackdrop {
         screen_rect: RectI,
         strength: u8,
     ) -> bool {
-        if !self.has_capture()
+        self.draw_aligned_alpha(g, dst_in_win, screen_rect, strength, 1.0)
+    }
+
+    /// Same as `draw_aligned`, but composites the frosted backdrop with translucent `alpha` (`0.0..=1.0`)
+    /// so `WS_EX_LAYERED` windows keep genuine live see-through transparency over desktop/video/apps.
+    pub fn draw_aligned_alpha(
+        &mut self,
+        g: &Graphics,
+        dst_in_win: RectI,
+        screen_rect: RectI,
+        strength: u8,
+        alpha: f32,
+    ) -> bool {
+        if alpha <= 0.005
+            || !self.has_capture()
             || self.mon_bounds.width <= 0
             || self.mon_bounds.height <= 0
             || dst_in_win.width <= 0
@@ -621,10 +635,11 @@ impl FrostedBackdrop {
         let sw = (sx2.clamp(sx + 1, w) - sx).max(1);
         let sh = (sy2.clamp(sy + 1, h) - sy).max(1);
 
-        g.draw_image_crop(
+        g.draw_image_crop_alpha(
             bmp,
             RectI::new(dx, dy, dw.max(1), dh.max(1)),
             RectI::new(sx, sy, sw, sh),
+            alpha,
         );
         true
     }

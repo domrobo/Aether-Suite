@@ -77,13 +77,41 @@ impl AppState {
             ),
         };
 
+        let curtain_density = (self.cfg.backdrop_alpha.clamp(2, 245) as f32 / 245.0).clamp(0.0, 1.0);
         let backdrop_ref = &mut self.backdrop;
         let bg_surf = self.bg_cache.get_or_rebuild(bg_key, w, h, |bg_g| {
+            let mut drew_blur = false;
             if blur_on {
                 let screen_rect = RectI::new(mon_wx, mon_wy, w, h);
-                let _ = backdrop_ref.draw_aligned(bg_g, RectI::new(0, 0, w, h), screen_rect, blur_op);
+                let frost_alpha = (curtain_density * (0.28 + 0.54 * (blur_op as f32 / 220.0)))
+                    .clamp(0.02, 0.82);
+                drew_blur = backdrop_ref.draw_aligned_alpha(
+                    bg_g,
+                    RectI::new(0, 0, w, h),
+                    screen_rect,
+                    blur_op,
+                    frost_alpha,
+                );
             }
-            let bg = LinearGradientBrush::new_i(PointI::new(0, 0), PointI::new(0, h), c_top, c_bot);
+            let (ct, cb) = if drew_blur {
+                (
+                    Color::argb(
+                        ((c_top.a() as f32) * 0.74).round().clamp(2.0, 230.0) as u8,
+                        c_top.r(),
+                        c_top.g(),
+                        c_top.b(),
+                    ),
+                    Color::argb(
+                        ((c_bot.a() as f32) * 0.78).round().clamp(2.0, 240.0) as u8,
+                        c_bot.r(),
+                        c_bot.g(),
+                        c_bot.b(),
+                    ),
+                )
+            } else {
+                (c_top, c_bot)
+            };
+            let bg = LinearGradientBrush::new_i(PointI::new(0, 0), PointI::new(0, h), ct, cb);
             bg_g.fill_rect_i(&bg, RectI::new(0, 0, w, h));
         });
 

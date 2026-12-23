@@ -133,18 +133,30 @@ impl DashApp {
                 let mut drew_blur = false;
                 if blur_on {
                     let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                    drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
+                    let frost_alpha = 0.22 + (blur_op as f32 / 220.0) * 0.34;
+                    drew_blur = backdrop_ref.draw_aligned_alpha(
+                        sg,
+                        card,
+                        screen_card,
+                        blur_op,
+                        frost_alpha,
+                    );
                 }
 
                 let (bg_top, bg_bot) = if drew_blur {
-                    let at = ((th_s.bg_top.a() as f32 * 0.64).round() as u8).max(40);
-                    let ab = ((th_s.bg_bot.a() as f32 * 0.64).round() as u8).max(52);
+                    let at = ((th_s.bg_top.a() as f32 * 0.50).round() as u8).clamp(58, 132);
+                    let ab = ((th_s.bg_bot.a() as f32 * 0.56).round() as u8).clamp(70, 148);
                     (
                         Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
                         Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
                     )
                 } else {
-                    (th_s.bg_top, th_s.bg_bot)
+                    let at = ((th_s.bg_top.a() as f32 * 0.78).round() as u8).clamp(112, 188);
+                    let ab = ((th_s.bg_bot.a() as f32 * 0.82).round() as u8).clamp(128, 204);
+                    (
+                        Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
+                        Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
+                    )
                 };
                 let scrim = LinearGradientBrush::new_i(
                     PointI::new(card.x, card.y),
