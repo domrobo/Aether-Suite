@@ -23,6 +23,7 @@ fn draw_round_box(g: &Graphics, pen: &Pen, r: RectI, rad: i32) {
     g.draw_line(pen, l, b, l, t);
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineIcon {
     /// Sidebar: Launcher & Modules (4-square grid)

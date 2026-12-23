@@ -4,8 +4,8 @@
 
 use crate::ecosystem::APP_VERSION;
 use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointI, RectF,
-    RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
+    Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointF, PointI,
+    RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
     STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
 use crate::i18n::{dash_block_title, tr};
@@ -17,7 +17,7 @@ use super::anim::lerp_color;
 use super::model::{DragSlider, HitId};
 use super::window::{LauncherApp, LauncherShellKey};
 
-/// Graphite neutral surface palette with restrained accent and 8% hairlines (unslop tokens).
+/// Theme-synchronized matte surface palette with clean hairlines and unslop elevation steps.
 #[derive(Clone, Copy)]
 struct LauncherPalette {
     sidebar_bg: Color,
@@ -49,46 +49,58 @@ struct LauncherPalette {
 
 impl LauncherPalette {
     fn from_theme(th: &SuiteTheme, frosted: bool) -> Self {
+        let lift = |c: Color, delta: i32, alpha: u8| -> Color {
+            Color::argb(
+                alpha,
+                (c.r() as i32 + delta).clamp(0, 255) as u8,
+                (c.g() as i32 + delta).clamp(0, 255) as u8,
+                (c.b() as i32 + delta).clamp(0, 255) as u8,
+            )
+        };
         let mix = |a: Color, b: Color, t: f32, alpha: u8| -> Color {
             let c = lerp_color(a, b, t);
             Color::argb(alpha, c.r(), c.g(), c.b())
         };
 
-        // Calm graphite neutral ramp with at most a 5% whisper of the active theme
-        let sb_alpha = if frosted { 224 } else { 255 };
-        let ct_alpha = if frosted { 208 } else { 255 };
+        // Anchor matte surfaces to calm charcoal lightness while preserving full theme recoloring
+        let base_dark = mix(th.bg_bot, Color::rgb(15, 15, 18), 0.22, 255);
+        let base_mid = mix(th.bg_top, Color::rgb(22, 23, 28), 0.22, 255);
 
-        let sidebar_bg = mix(Color::rgb(15, 15, 16), th.bg_bot, 0.05, sb_alpha);
-        let content_bg = mix(Color::rgb(20, 20, 21), th.bg_top, 0.05, ct_alpha);
-        let card_bg = mix(
-            Color::rgb(25, 25, 27),
-            th.bg_top,
-            0.04,
-            if frosted { 224 } else { 255 },
-        );
-        let control_bg = Color::rgb(35, 35, 37);
-        let control_hover = Color::rgb(44, 44, 47);
-        let input_bg = Color::rgb(17, 17, 19);
+        let sb_alpha = if frosted { 216 } else { 252 };
+        let ct_alpha = if frosted { 196 } else { 252 };
+
+        let sidebar_bg = lift(base_dark, 2, sb_alpha);
+        let content_bg = lift(base_mid, 7, ct_alpha);
+        let card_bg = lift(base_mid, 16, if frosted { 212 } else { 250 });
+        let control_bg = lift(base_mid, 26, 250);
+        let control_hover = lift(base_mid, 38, 252);
+        let input_bg = lift(base_dark, -2, 246);
 
         let accent = SuiteTheme::with_alpha(th.accent1, 255);
-        let accent_soft = SuiteTheme::with_alpha(accent, 24);
+        let accent_soft = SuiteTheme::with_alpha(accent, 34);
 
-        // Off-white primary button on dark graphite (deliberate, high contrast, zero glow)
-        let primary_btn_bg = Color::rgb(237, 237, 237);
-        let primary_btn_hover = Color::rgb(255, 255, 255);
-        let primary_btn_fg = Color::rgb(15, 15, 16);
+        // Theme-accent primary button with automatic WCAG contrast foreground
+        let primary_btn_bg = accent;
+        let primary_btn_hover = lift(accent, 18, 255);
+        let luma =
+            0.299 * (accent.r() as f32) + 0.587 * (accent.g() as f32) + 0.114 * (accent.b() as f32);
+        let primary_btn_fg = if luma > 152.0 {
+            Color::rgb(15, 15, 18)
+        } else {
+            Color::WHITE
+        };
 
-        let text_primary = Color::rgb(237, 237, 237);
-        let text_secondary = Color::rgb(161, 161, 166);
-        let text_muted = Color::rgb(133, 133, 139);
+        let text_primary = mix(Color::rgb(240, 242, 246), th.text_main, 0.25, 255);
+        let text_secondary = mix(Color::rgb(161, 161, 170), th.text_sub, 0.30, 255);
+        let text_muted = mix(Color::rgb(124, 128, 140), th.text_sub, 0.22, 255);
 
-        // Quiet 8-10% hairlines derived from primary text
-        let divider = Color::argb(18, 237, 237, 237);
-        let card_border = Color::argb(20, 237, 237, 237);
-        let control_border = Color::argb(26, 237, 237, 237);
-        let outer_border = Color::argb(32, 237, 237, 237);
+        // Quiet theme-tinted hairlines
+        let divider = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.28, 20);
+        let card_border = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.35, 24);
+        let control_border = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.30, 32);
+        let outer_border = mix(Color::rgb(255, 255, 255), th.rim_top, 0.38, 48);
 
-        let switch_off = Color::rgb(64, 64, 68);
+        let switch_off = mix(Color::rgb(72, 76, 88), th.bg_top, 0.22, 255);
 
         Self {
             sidebar_bg,
@@ -111,11 +123,11 @@ impl LauncherPalette {
             text_muted,
             switch_off,
             online_dot: Color::rgb(76, 195, 138),
-            offline_dot: Color::rgb(96, 96, 102),
-            danger_bg: Color::argb(20, 229, 72, 77),
-            danger_hover: Color::argb(42, 229, 72, 77),
-            danger_border: Color::argb(56, 229, 72, 77),
-            danger_fg: Color::rgb(229, 72, 77),
+            offline_dot: Color::rgb(104, 108, 118),
+            danger_bg: Color::argb(22, 229, 72, 77),
+            danger_hover: Color::argb(46, 229, 72, 77),
+            danger_border: Color::argb(62, 229, 72, 77),
+            danger_fg: Color::rgb(245, 118, 122),
         }
     }
 }
@@ -542,21 +554,36 @@ impl LauncherApp {
         let pal = self.palette();
         let lang = self.lang();
 
-        // Brand block at top of sidebar — flat architectural mark, no sparkle tile
-        let badge_sz = self.s(24.0);
+        // Brand block at top of sidebar — original Aether diamond star badge synced to theme accent
+        let badge_sz = self.s(26.0);
         let badge = RectI::new(
             r.x + self.s(16.0),
             r.y + (topbar_h - badge_sz) / 2,
             badge_sz,
             badge_sz,
         );
-        if let Some(bp) = GraphicsPath::round_rect(badge, self.s(6.0)) {
-            let bb = SolidBrush::new(pal.control_bg);
-            let bpen = Pen::new(pal.control_border, 1.0);
+        if let Some(bp) = GraphicsPath::round_rect(badge, self.s(7.0)) {
+            let bb = SolidBrush::new(pal.accent);
             g.fill_path(&bb, &bp);
-            g.draw_path(&bpen, &bp);
         }
-        draw_line_icon(g, LineIcon::BrandMark, badge, pal.text_primary, self.dpi);
+        let cx = (badge.x + badge.width / 2) as f32;
+        let cy = (badge.y + badge.height / 2) as f32;
+        let rs = self.s(7.0) as f32;
+        let ri = self.s(2.4) as f32;
+        let star_b = SolidBrush::new(pal.primary_btn_fg);
+        g.fill_polygon(
+            &star_b,
+            &[
+                PointF::new(cx, cy - rs),
+                PointF::new(cx + ri, cy - ri),
+                PointF::new(cx + rs, cy),
+                PointF::new(cx + ri, cy + ri),
+                PointF::new(cx, cy + rs),
+                PointF::new(cx - ri, cy + ri),
+                PointF::new(cx - rs, cy),
+                PointF::new(cx - ri, cy - ri),
+            ],
+        );
 
         let f_brand = Font::new("Segoe UI Semibold", 9.6);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
@@ -608,14 +635,12 @@ impl LauncherApp {
         let item_gap = self.s(4.0);
         let step_y = item_h + item_gap;
 
-        // Smoothly gliding neutral surface step + quiet accent bar
+        // Smoothly gliding theme-tinted selection pill + rounded left accent bar
         let glide_y = start_y + (self.anim.tab_pos * step_y as f32).round() as i32;
         let active_tr = RectI::new(r.x + pad_x, glide_y, r.width - pad_x * 2, item_h);
         if let Some(p) = GraphicsPath::round_rect(active_tr, self.s(8.0)) {
-            let bg = SolidBrush::new(pal.control_bg);
-            let rim = Pen::new(pal.card_border, 1.0);
+            let bg = SolidBrush::new(pal.accent_soft);
             g.fill_path(&bg, &p);
-            g.draw_path(&rim, &p);
         }
         let bar_r = RectI::new(
             active_tr.x + self.s(2.0),
@@ -648,7 +673,7 @@ impl LauncherApp {
 
             let ico_col = lerp_color(
                 lerp_color(pal.text_muted, pal.text_secondary, hov_t),
-                pal.text_primary,
+                pal.accent,
                 prox,
             );
             let ico_r = RectI::new(
