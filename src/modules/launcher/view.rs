@@ -61,9 +61,9 @@ impl LauncherPalette {
             Color::argb(alpha, c.r(), c.g(), c.b())
         };
 
-        // Anchor matte surfaces to Discord/Antigravity charcoal lightness while preserving theme hue
-        let base_dark = mix(th.bg_bot, Color::rgb(18, 19, 24), 0.34, 255);
-        let base_mid = mix(th.bg_top, Color::rgb(26, 28, 35), 0.34, 255);
+        // Anchor matte surfaces to Discord/Antigravity charcoal lightness while keeping vivid theme hue
+        let base_dark = mix(th.bg_bot, Color::rgb(18, 19, 24), 0.22, 255);
+        let base_mid = mix(th.bg_top, Color::rgb(26, 28, 35), 0.22, 255);
 
         let sb_alpha = if frosted { 216 } else { 252 };
         let ct_alpha = if frosted { 196 } else { 252 };
@@ -135,6 +135,9 @@ impl LauncherApp {
     }
 
     pub(super) fn present_only(&self) {
+        if !self.is_shown_on_screen() {
+            return;
+        }
         if let Some(ref surf) = self.surface {
             let win_alpha = self.anim.window_const_alpha().max(1);
             let win_y_off = self.anim.window_y_offset(self.dpi);
@@ -143,7 +146,7 @@ impl LauncherApp {
     }
 
     pub(super) fn render(&mut self) {
-        if !self.is_visible || self.hwnd.0.is_null() {
+        if !self.is_shown_on_screen() {
             return;
         }
         let need_new = match &self.surface {

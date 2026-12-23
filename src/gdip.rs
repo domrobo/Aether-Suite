@@ -244,6 +244,7 @@ const IMAGE_LOCK_MODE_WRITE: u32 = 0x0002;
 
 const CLSID_PNG_ENCODER: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
 const CLSID_JPEG_ENCODER: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
+const FRAME_DIMENSION_TIME: GUID = GUID::from_u128(0x6aedbd6d_3fb5_418a_83a6_7f45229dc872);
 
 #[link(name = "gdiplus")]
 extern "system" {
@@ -276,6 +277,16 @@ extern "system" {
     fn GdipDisposeImage(image: *mut GpImage) -> GpStatus;
     fn GdipGetImageWidth(image: *mut GpImage, width: *mut u32) -> GpStatus;
     fn GdipGetImageHeight(image: *mut GpImage, height: *mut u32) -> GpStatus;
+    fn GdipImageGetFrameCount(
+        image: *mut GpImage,
+        dimension_id: *const GUID,
+        count: *mut u32,
+    ) -> GpStatus;
+    fn GdipImageSelectActiveFrame(
+        image: *mut GpImage,
+        dimension_id: *const GUID,
+        frame_index: u32,
+    ) -> GpStatus;
     fn GdipBitmapGetPixel(bitmap: *mut GpBitmap, x: i32, y: i32, color: *mut ARGB) -> GpStatus;
     fn GdipBitmapLockBits(
         bitmap: *mut GpBitmap,
@@ -638,6 +649,22 @@ impl Bitmap {
             if w == 0 || h == 0 {
                 let _ = GdipDisposeImage(src as *mut GpImage);
                 return None;
+            }
+            // For animated GIFs (e.g. Wallpaper Engine `preview.gif`), frame 0 is often a solid
+            // black fade-in intro; pick the midpoint frame so we decode the actual active scene.
+            let mut frame_count: u32 = 0;
+            if GdipImageGetFrameCount(
+                src as *mut GpImage,
+                &FRAME_DIMENSION_TIME,
+                &mut frame_count,
+            ) == 0
+                && frame_count > 1
+            {
+                let _ = GdipImageSelectActiveFrame(
+                    src as *mut GpImage,
+                    &FRAME_DIMENSION_TIME,
+                    frame_count / 2,
+                );
             }
             // Render onto a fresh 32bpp ARGB bitmap so indexed GIFs, 24bpp BMP/JPG, and PNGs
             // all decode with valid alpha channels into a standalone buffer independent of IStream.

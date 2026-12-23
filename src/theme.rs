@@ -255,7 +255,32 @@ fn hsl_color(a: u8, h: f64, s: f64, l: f64) -> Color {
     Color::argb(a, r, g, b)
 }
 
-pub fn build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> SuiteTheme {
+pub fn crystal_glass_adaptive_theme() -> SuiteTheme {
+    SuiteTheme {
+        name: "Авто (шпалери)",
+        swatch_color: Color::rgb(206, 228, 250),
+        is_liquid_glass: true,
+        bg_top: Color::argb(188, 22, 28, 40),
+        bg_bot: Color::argb(214, 13, 17, 26),
+        sub_top: Color::argb(40, 232, 244, 255),
+        sub_bot: Color::argb(16, 178, 206, 238),
+        rim_top: Color::argb(226, 240, 248, 255),
+        rim_mid: Color::argb(66, 196, 224, 252),
+        rim_bot: Color::argb(180, 218, 236, 255),
+        sub_rim: Color::argb(92, 226, 240, 255),
+        accent1: Color::argb(226, 194, 224, 252),
+        accent2: Color::argb(248, 238, 248, 255),
+        cpu_col: Color::rgb(156, 218, 255),
+        ram_col: Color::rgb(204, 184, 255),
+        bat_col: Color::rgb(142, 242, 188),
+        text_main: Color::WHITE,
+        text_sub: Color::argb(210, 218, 232, 248),
+    }
+}
+
+/// Returns `Some(theme)` when the sampled pixels contain real chromatic hues,
+/// or `None` when the image is blank/black/monochrome so callers can try secondary sources.
+pub fn try_build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> Option<SuiteTheme> {
     const BINS: usize = 36; // 10° hue buckets
     let mut bin_w = [0.0f64; BINS];
     let mut bin_sin = [0.0f64; BINS];
@@ -297,28 +322,8 @@ pub fn build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> SuiteTheme
     let count = samples.len().max(1) as f64;
     let avg_luma = luma_sum / count;
 
-    // Monochrome / B&W wallpaper fallback -> clean crystal Liquid Glass
     if total_w < 0.002 * count {
-        return SuiteTheme {
-            name: "Авто (шпалери)",
-            swatch_color: Color::rgb(206, 228, 250),
-            is_liquid_glass: true,
-            bg_top: Color::argb(188, 22, 28, 40),
-            bg_bot: Color::argb(214, 13, 17, 26),
-            sub_top: Color::argb(40, 232, 244, 255),
-            sub_bot: Color::argb(16, 178, 206, 238),
-            rim_top: Color::argb(226, 240, 248, 255),
-            rim_mid: Color::argb(66, 196, 224, 252),
-            rim_bot: Color::argb(180, 218, 236, 255),
-            sub_rim: Color::argb(92, 226, 240, 255),
-            accent1: Color::argb(226, 194, 224, 252),
-            accent2: Color::argb(248, 238, 248, 255),
-            cpu_col: Color::rgb(156, 218, 255),
-            ram_col: Color::rgb(204, 184, 255),
-            bat_col: Color::rgb(142, 242, 188),
-            text_main: Color::WHITE,
-            text_sub: Color::argb(210, 218, 232, 248),
-        };
+        return None;
     }
 
     // Circularly smooth histogram so neighboring hues form cohesive clusters
@@ -423,7 +428,7 @@ pub fn build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> SuiteTheme
     let accent1_rgb = Color::rgb(ar1, ag1, ab1);
     let accent2_rgb = Color::rgb(ar2, ag2, ab2);
 
-    SuiteTheme {
+    Some(SuiteTheme {
         name: "Авто (шпалери)",
         swatch_color: accent1_rgb,
         is_liquid_glass: true,
@@ -442,10 +447,14 @@ pub fn build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> SuiteTheme
         bat_col: Color::rgb(142, 242, 188),
         text_main: Color::WHITE,
         text_sub: hsl_color(214, h1, (acc1_s * 0.50).clamp(0.24, 0.52), 0.87),
-    }
+    })
 }
 
-pub fn build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> SuiteTheme {
+pub fn build_adaptive_theme_from_samples(samples: &[(u8, u8, u8)]) -> SuiteTheme {
+    try_build_adaptive_theme_from_samples(samples).unwrap_or_else(crystal_glass_adaptive_theme)
+}
+
+pub fn try_build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> Option<SuiteTheme> {
     let step_x = (bmp.width() / 48).max(1);
     let step_y = (bmp.height() / 28).max(1);
     let mut samples = Vec::with_capacity(48 * 28);
@@ -466,10 +475,14 @@ pub fn build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> SuiteTheme {
     }
 
     if samples.len() >= 16 {
-        build_adaptive_theme_from_samples(&samples)
+        try_build_adaptive_theme_from_samples(&samples)
     } else {
-        build_adaptive_theme_from_samples(&all_samples)
+        try_build_adaptive_theme_from_samples(&all_samples)
     }
+}
+
+pub fn build_adaptive_theme_from_bitmap(bmp: &Bitmap) -> SuiteTheme {
+    try_build_adaptive_theme_from_bitmap(bmp).unwrap_or_else(crystal_glass_adaptive_theme)
 }
 
 pub fn save_adaptive_theme(t: &SuiteTheme) {

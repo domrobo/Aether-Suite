@@ -19,15 +19,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, KillTimer,
-    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
-    HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -277,11 +278,20 @@ impl LauncherApp {
         );
     }
 
+    /// Returns `true` only when the Launcher window is actually visible on screen (not hidden to tray
+    /// and not minimized to the taskbar). Prevents `UpdateLayeredWindow` from pulling a minimized
+    /// window back onto the desktop during background broadcasts such as `MSG_THEME_SYNC`.
+    pub(super) fn is_shown_on_screen(&self) -> bool {
+        self.is_visible
+            && !self.hwnd.0.is_null()
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+    }
+
     pub(super) fn sync_anim_timer(&mut self) {
         if self.hwnd.0.is_null() {
             return;
         }
-        let need = self.is_visible && self.anim.is_active();
+        let need = self.is_shown_on_screen() && self.anim.is_active();
         unsafe {
             if need && !self.anim_timer_on {
                 let _ = timeBeginPeriod(1);
@@ -1352,6 +1362,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.hover_hit = None;
                     app.drag_slider = DragSlider::None;
                     app.dragging_win = false;
+                    app.sync_anim_timer();
                 } else if kind == SIZE_RESTORED && app.is_visible {
                     app.anim.hiding_pending = false;
                     app.anim.win_alpha = 1.0;
@@ -1393,7 +1404,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.vm.state.dash_cfg = dash_cfg;
                     app.theme = load_active_theme();
                     app.refresh_cached_meta();
-                    if app.is_visible {
+                    if app.is_shown_on_screen() {
                         app.render();
                     }
                 });

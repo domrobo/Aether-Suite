@@ -17,7 +17,8 @@ use crate::ecosystem::apply_ecosystem_palette_sync;
 use crate::gdip::{Bitmap, Graphics, RectI, SMOOTHING_HIGH_QUALITY};
 use crate::smtc::wait_winrt_op;
 use crate::theme::{
-    broadcast_theme_sync, build_adaptive_theme_from_bitmap, save_adaptive_theme, SuiteTheme,
+    broadcast_theme_sync, crystal_glass_adaptive_theme, save_adaptive_theme,
+    try_build_adaptive_theme_from_bitmap, try_build_adaptive_theme_from_samples, SuiteTheme,
 };
 use crate::win_utils::{my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string, unix_millis_stamp};
 
@@ -230,6 +231,30 @@ pub fn read_project_preview_file(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Parses Wallpaper Engine's `project.json -> schemecolor.value` (`"r g b"` normalized floats).
+pub fn parse_project_scheme_color(raw: &str) -> Option<(u8, u8, u8)> {
+    let sc_idx = find_ascii_ci(raw, "\"schemecolor\"", 0)?;
+    let val_idx = find_ascii_ci(raw, "\"value\"", sc_idx)?;
+    let after = &raw[val_idx + 7..];
+    let colon = after.find(':')?;
+    let after_colon = &after[colon + 1..];
+    let q1 = after_colon.find('"')?;
+    let rest = &after_colon[q1 + 1..];
+    let q2 = rest.find('"')?;
+    let mut parts = rest[..q2].split_whitespace();
+    let r: f64 = parts.next()?.parse().ok()?;
+    let g: f64 = parts.next()?.parse().ok()?;
+    let b: f64 = parts.next()?.parse().ok()?;
+    let to_u8 = |v: f64| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    Some((to_u8(r), to_u8(g), to_u8(b)))
+}
+
+pub fn read_project_scheme_color(active_file: &str) -> Option<(u8, u8, u8)> {
+    let dir = Path::new(active_file).parent()?;
+    let raw = std::fs::read_to_string(dir.join("project.json")).ok()?;
+    parse_project_scheme_color(&raw)
 }
 
 /// Loads the final composited preview image for adaptive theme color extraction.
@@ -455,10 +480,29 @@ impl WallpaperSyncService {
                     false
                 };
 
-                let theme_bmp = load_wallpaper_preview_bitmap(&active_file)
-                    .or_else(|| load_best_wallpaper_bitmap(&active_file));
-                if let Some(bmp) = theme_bmp {
-                    let adaptive = build_adaptive_theme_from_bitmap(&bmp);
+                let preview_bmp = load_wallpaper_preview_bitmap(&active_file);
+                let mut best_bmp: Option<Bitmap> = None;
+
+                let adaptive_opt = preview_bmp
+                    .as_ref()
+                    .and_then(try_build_adaptive_theme_from_bitmap)
+                    .or_else(|| {
+                        best_bmp = load_best_wallpaper_bitmap(&active_file);
+                        best_bmp.as_ref().and_then(try_build_adaptive_theme_from_bitmap)
+                    })
+                    .or_else(|| {
+                        let (r, g, b) = read_project_scheme_color(&active_file)?;
+                        try_build_adaptive_theme_from_samples(&[(r, g, b); 32])
+                    })
+                    .or_else(|| {
+                        if preview_bmp.is_some() || best_bmp.is_some() {
+                            Some(crystal_glass_adaptive_theme())
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(adaptive) = adaptive_opt {
                     let accent = adaptive.accent1;
                     save_adaptive_theme(&adaptive);
                     if let Ok(mut slot) = adaptive_slot.lock() {
@@ -470,8 +514,12 @@ impl WallpaperSyncService {
                     }
                     broadcast_theme_sync();
                     if changed {
-                        let lock_bmp = load_best_wallpaper_bitmap(&active_file).unwrap_or(bmp);
-                        save_and_apply_lock_screen_bitmap(&lock_bmp);
+                        let lock_bmp = best_bmp
+                            .or_else(|| load_best_wallpaper_bitmap(&active_file))
+                            .or(preview_bmp);
+                        if let Some(lb) = lock_bmp {
+                            save_and_apply_lock_screen_bitmap(&lb);
+                        }
                     }
                     if sync_win || sync_term || sync_vsc {
                         apply_ecosystem_palette_sync(accent, sync_win, sync_term, sync_vsc);
@@ -505,5 +553,20 @@ mod tests {
             parse_active_wallpaper_from_json(json, 2).as_deref(),
             Some(r"D:\Steam\workshop\123\project.json")
         );
+    }
+
+    #[test]
+    fn parses_project_json_scheme_color() {
+        let proj = r#"{
+            "general": {
+                "properties": {
+                    "schemecolor": {
+                        "type": "color",
+                        "value": "0.80784 0.58824 0.69804"
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(parse_project_scheme_color(proj), Some((206, 150, 178)));
     }
 }
