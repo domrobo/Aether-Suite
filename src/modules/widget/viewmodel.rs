@@ -17,7 +17,10 @@ pub enum WidgetCmd {
         has_cover_bmp: bool,
     },
     AnimTick,
-    ToggleVisibility,
+    ToggleVisibility {
+        area_clear: bool,
+    },
+    ShowPeek,
     ToggleCompact,
     ToggleAlwaysOnTop,
     ToggleLyrics,
@@ -87,7 +90,10 @@ impl WidgetViewModel {
     }
 
     pub fn is_visible(&self) -> bool {
-        !self.state.cfg.is_hidden && !self.state.is_auto_hidden_by_app
+        !self.state.cfg.is_hidden
+            && (!self.state.is_auto_hidden_by_app
+                || self.state.cfg.always_on_top
+                || self.state.peek_on_top)
     }
 
     pub fn has_pending_ui_anim(&self) -> bool {
@@ -289,13 +295,37 @@ impl WidgetViewModel {
                 }
                 self.sync_anim_timer_effect(&mut effects);
             }
-            WidgetCmd::ToggleVisibility => {
-                self.state.cfg.is_hidden = !self.state.cfg.is_hidden;
+            WidgetCmd::ToggleVisibility { area_clear } => {
+                if self.state.cfg.is_hidden || self.state.is_auto_hidden_by_app {
+                    self.state.cfg.is_hidden = false;
+                    self.state.is_auto_hidden_by_app = false;
+                    if !self.state.cfg.always_on_top && !area_clear {
+                        self.state.peek_on_top = true;
+                    }
+                } else if self.state.peek_on_top {
+                    self.state.peek_on_top = false;
+                    if area_clear {
+                        self.state.cfg.is_hidden = true;
+                    }
+                } else {
+                    self.state.cfg.is_hidden = true;
+                }
                 effects.push(WidgetEffect::SaveConfig);
                 effects.push(WidgetEffect::UpdateVisibility);
                 if !self.state.cfg.is_hidden {
                     effects.push(WidgetEffect::SendMedia(MediaCmd::Refresh));
                 }
+                self.sync_anim_timer_effect(&mut effects);
+            }
+            WidgetCmd::ShowPeek => {
+                self.state.cfg.is_hidden = false;
+                self.state.is_auto_hidden_by_app = false;
+                if !self.state.cfg.always_on_top {
+                    self.state.peek_on_top = true;
+                }
+                effects.push(WidgetEffect::SaveConfig);
+                effects.push(WidgetEffect::UpdateVisibility);
+                effects.push(WidgetEffect::SendMedia(MediaCmd::Refresh));
                 self.sync_anim_timer_effect(&mut effects);
             }
             WidgetCmd::ToggleCompact => {
@@ -308,6 +338,7 @@ impl WidgetViewModel {
             }
             WidgetCmd::ToggleAlwaysOnTop => {
                 self.state.cfg.always_on_top = !self.state.cfg.always_on_top;
+                self.state.peek_on_top = false;
                 effects.push(WidgetEffect::SaveConfig);
                 effects.push(WidgetEffect::UpdateVisibility);
             }
@@ -381,6 +412,9 @@ impl WidgetViewModel {
             }
             WidgetCmd::ReloadConfig(mut cfg) => {
                 cfg.card_alpha = cfg.card_alpha.clamp(30, 230);
+                if cfg.is_hidden {
+                    self.state.peek_on_top = false;
+                }
                 self.state.cfg = cfg;
                 self.recalc_dimensions();
                 self.recalc_position();
@@ -400,6 +434,7 @@ impl WidgetViewModel {
             WidgetCmd::ResetPosition => {
                 self.state.cfg.has_custom_pos = false;
                 self.state.cfg.is_hidden = false;
+                self.state.peek_on_top = false;
                 self.recalc_position();
                 effects.push(WidgetEffect::SaveConfig);
                 effects.push(WidgetEffect::UpdateVisibility);
@@ -570,5 +605,36 @@ mod tests {
         let fx_theme = vm.dispatch(WidgetCmd::ReloadTheme(eclipse.clone()));
         assert_eq!(vm.state.theme.accent1, eclipse.accent1);
         assert_eq!(fx_theme, vec![WidgetEffect::Render]);
+    }
+
+    #[test]
+    fn alt_m_toggles_peek_over_covered_desktop_and_hides_cleanly() {
+        let mut vm = make_vm();
+        vm.state.cfg.always_on_top = false;
+        vm.state.cfg.is_hidden = false;
+        vm.state.is_auto_hidden_by_app = true;
+
+        // 1st Alt+M while covered by another window -> immediately peek on top
+        let fx_show = vm.dispatch(WidgetCmd::ToggleVisibility { area_clear: false });
+        assert!(!vm.state.cfg.is_hidden);
+        assert!(vm.state.peek_on_top);
+        assert!(vm.is_visible());
+        assert!(fx_show.contains(&WidgetEffect::UpdateVisibility));
+
+        // 2nd Alt+M while still covered -> dismiss peek, preserve is_hidden=false for desktop
+        let _ = vm.dispatch(WidgetCmd::ToggleVisibility { area_clear: false });
+        assert!(!vm.state.peek_on_top);
+        assert!(!vm.state.cfg.is_hidden);
+
+        // If peeking and user switched to clear desktop, Alt+M hides the widget completely
+        vm.state.peek_on_top = true;
+        let _ = vm.dispatch(WidgetCmd::ToggleVisibility { area_clear: true });
+        assert!(!vm.state.peek_on_top);
+        assert!(vm.state.cfg.is_hidden);
+
+        // Next Alt+M brings it right back
+        let _ = vm.dispatch(WidgetCmd::ToggleVisibility { area_clear: true });
+        assert!(!vm.state.cfg.is_hidden);
+        assert!(vm.is_visible());
     }
 }

@@ -22,6 +22,7 @@ fn main() {
                         "dashboard" => aether_widgets::modules::dashboard::run(),
                         "island" => aether_widgets::modules::island::run(),
                         "pocket" => aether_widgets::modules::pocket::run(),
+                        "spotlight" => aether_widgets::modules::spotlight::run(),
                         _ => {}
                     }
                     return;

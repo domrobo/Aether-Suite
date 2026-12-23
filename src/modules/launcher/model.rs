@@ -104,7 +104,7 @@ pub struct LauncherState {
     pub widget_cfg: WidgetConfig,
     pub dash_cfg: DashboardConfig,
 
-    pub mod_alive: [bool; 5],
+    pub mod_alive: [bool; 6],
     pub autostart_on: bool,
     pub update_checking: bool,
     pub update_status: String,
@@ -135,7 +135,7 @@ impl LauncherState {
             veil_cfg,
             widget_cfg,
             dash_cfg,
-            mod_alive: [false; 5],
+            mod_alive: [false; 6],
             autostart_on,
             update_checking: false,
             update_status: String::new(),

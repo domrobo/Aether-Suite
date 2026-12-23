@@ -11,19 +11,21 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -38,9 +40,10 @@ use crate::modules::widget::view::{build_tray_icon, extract_accent_color};
 use crate::modules::widget::viewmodel::{WidgetCmd, WidgetEffect, WidgetViewModel};
 use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
-    set_suite_autostart_enabled, SuiteConfig, WidgetConfig, ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS,
-    MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC,
-    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER, MUTEX_WIDGET,
+    set_suite_autostart_enabled, HotkeyBinding, SuiteConfig, WidgetConfig, ACT_MODULE_QUIT,
+    ACT_WIDGET_RESET_POS, ACT_WIDGET_SHOW_PEEK, MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD,
+    MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE,
+    MUTEX_LAUNCHER, MUTEX_WIDGET,
 };
 use crate::sys_controls::{get_master_volume, set_master_volume};
 use crate::theme::load_active_theme;
@@ -52,6 +55,7 @@ use crate::win_utils::{
 };
 
 const HOTKEY_ID: i32 = 9055;
+const MOD_NOREPEAT: u32 = 0x4000;
 const WA_INACTIVE: usize = 0;
 
 const TIMER_ANIM: usize = 2;
@@ -63,6 +67,7 @@ const WM_APP_SMTC_SNAP: u32 = WM_APP + 21;
 const WM_APP_WINEVENT: u32 = WM_APP + 22;
 const WM_APP_VOL_OSD: u32 = WM_APP + 23;
 const WM_APP_LYRICS: u32 = WM_APP + 24;
+const WM_APP_HOTKEY_FALLBACK: u32 = WM_APP + 25;
 
 pub(super) struct WidgetMenuState {
     pub hwnd: HWND,
@@ -110,6 +115,7 @@ pub(super) struct WidgetApp {
     pub menu: Option<WidgetMenuState>,
     pub _tray: Option<TrayIcon>,
     pub hooks: Vec<HWINEVENTHOOK>,
+    pub kb_fallback_hook: HHOOK,
 }
 
 static WIDGET_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
@@ -122,6 +128,55 @@ static THEME_SYNC_MSG_ATOMIC: AtomicU32 = AtomicU32::new(0);
 static IS_DRAGGING_ATOMIC: AtomicBool = AtomicBool::new(false);
 static USE_HAND_ATOMIC: AtomicBool = AtomicBool::new(false);
 static LATEST_VOL_OSD: AtomicI32 = AtomicI32::new(-1);
+static FALLBACK_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static FALLBACK_HK_VK: AtomicU32 = AtomicU32::new(0);
+static FALLBACK_HK_DOWN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn kb_hotkey_fallback_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let want_vk = FALLBACK_HK_VK.load(Ordering::Relaxed);
+        if want_vk != 0 {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let msg = wparam.0 as u32;
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (kb.flags.0 & 0x10) == 0 {
+                if kb.vkCode == want_vk {
+                    let want_mods = FALLBACK_HK_MODS.load(Ordering::Relaxed) & 0x0F;
+                    let alt = (kb.flags.0 & 0x20) != 0
+                        || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                        || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
+                    let cur_mods = (alt as u32)
+                        | ((ctrl as u32) << 1)
+                        | ((shift as u32) << 2)
+                        | ((win as u32) << 3);
+                    if cur_mods == want_mods {
+                        if !FALLBACK_HK_DOWN.swap(true, Ordering::Relaxed) {
+                            let w = WIDGET_HWND_ATOMIC.load(Ordering::Relaxed);
+                            if w != 0 {
+                                let _ = PostMessageW(
+                                    HWND(w as *mut std::ffi::c_void),
+                                    WM_APP_HOTKEY_FALLBACK,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && kb.vkCode == want_vk {
+                FALLBACK_HK_DOWN.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 
 thread_local! {
     static APP: RefCell<Option<WidgetApp>> = const { RefCell::new(None) };
@@ -261,20 +316,71 @@ impl WidgetApp {
         );
     }
 
-    fn apply_suite_settings(&mut self) {
-        let sc = SuiteConfig::load();
+    fn remove_kb_fallback_hook(&mut self) {
+        FALLBACK_HK_MODS.store(0, Ordering::Relaxed);
+        FALLBACK_HK_VK.store(0, Ordering::Relaxed);
+        FALLBACK_HK_DOWN.store(false, Ordering::Relaxed);
+        if !self.kb_fallback_hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.kb_fallback_hook);
+            }
+            self.kb_fallback_hook = HHOOK::default();
+        }
+    }
+
+    fn register_widget_hotkey(&mut self, hk: HotkeyBinding) {
+        self.remove_kb_fallback_hook();
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            let hk = sc.hotkey_widget;
-            if hk.vk != 0 {
-                let _ = RegisterHotKey(
-                    self.hwnd,
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(hk.mods),
-                    hk.vk,
-                );
+            if hk.vk == 0 {
+                return;
+            }
+            if RegisterHotKey(
+                self.hwnd,
+                HOTKEY_ID,
+                HOT_KEY_MODIFIERS(hk.mods | MOD_NOREPEAT),
+                hk.vk,
+            )
+            .is_err()
+            {
+                // Another application (e.g. NVIDIA/AMD overlay or chat client) owns RegisterHotKey
+                // for this combination — install a lightweight WH_KEYBOARD_LL fallback hook so
+                // Alt+M still responds reliably.
+                FALLBACK_HK_MODS.store(hk.mods, Ordering::Relaxed);
+                FALLBACK_HK_VK.store(hk.vk, Ordering::Relaxed);
+                FALLBACK_HK_DOWN.store(false, Ordering::Relaxed);
+                let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+                if let Ok(h) = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(kb_hotkey_fallback_hook),
+                    hinst,
+                    0,
+                ) {
+                    self.kb_fallback_hook = h;
+                }
             }
         }
+    }
+
+    fn is_area_clear_now(&self) -> bool {
+        let st = &self.vm.state;
+        let card_screen = RectI::new(
+            st.left + st.shadow_pad,
+            st.top + st.shadow_pad,
+            st.card_w,
+            st.card_h,
+        );
+        is_widget_area_clear(self.hwnd, card_screen)
+    }
+
+    fn toggle_visibility_now(&mut self) {
+        let area_clear = self.is_area_clear_now();
+        self.dispatch_cmd(WidgetCmd::ToggleVisibility { area_clear });
+    }
+
+    fn apply_suite_settings(&mut self) {
+        let sc = SuiteConfig::load();
+        self.register_widget_hotkey(sc.hotkey_widget);
         let mon = resolve_target_monitor(sc.target_monitor);
         self.vm.state.mon_bounds = mon.bounds;
         self.vm.state.work_area = mon.work_area;
@@ -292,6 +398,7 @@ impl WidgetApp {
         }
         unsafe {
             if self.vm.state.cfg.is_hidden {
+                self.vm.state.peek_on_top = false;
                 self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.surface = None;
@@ -300,7 +407,7 @@ impl WidgetApp {
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(false));
                 return;
             }
-            if self.vm.state.cfg.always_on_top {
+            if self.vm.state.cfg.always_on_top || self.vm.state.peek_on_top {
                 let becoming_visible = !self.was_visible_on_screen;
                 if self.vm.state.suite_cfg.acrylic_blur_enabled {
                     if becoming_visible || !self.backdrop.has_capture() {
@@ -629,7 +736,7 @@ impl WidgetApp {
                 set_suite_autostart_enabled(!cur);
             }
             WidgetMenuAct::OpenLauncher => open_launcher_window(),
-            WidgetMenuAct::HideToTray => self.dispatch_cmd(WidgetCmd::ToggleVisibility),
+            WidgetMenuAct::HideToTray => self.toggle_visibility_now(),
             WidgetMenuAct::ExitWidget => unsafe {
                 PostQuitMessage(0);
             },
@@ -675,9 +782,13 @@ unsafe extern "system" fn widget_wnd_proc(
     match msg {
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
-                with_app(|app| app.dispatch_cmd(WidgetCmd::ToggleVisibility));
+                with_app(|app| app.toggle_visibility_now());
                 return LRESULT(0);
             }
+        }
+        WM_APP_HOTKEY_FALLBACK => {
+            with_app(|app| app.toggle_visibility_now());
+            return LRESULT(0);
         }
         WM_TIMER => {
             let tid = wparam.0;
@@ -751,7 +862,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                with_app(|app| app.dispatch_cmd(WidgetCmd::ToggleVisibility));
+                with_app(|app| app.toggle_visibility_now());
             } else if ev == WM_RBUTTONUP {
                 let lang = with_app(|app| app.vm.state.suite_cfg.lang())
                     .unwrap_or_else(|| SuiteConfig::load().lang());
@@ -785,7 +896,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 ];
                 if let Some(cmd) = show_tray_popup_menu(hwnd, &entries) {
                     with_app(|app| match cmd {
-                        1 => app.dispatch_cmd(WidgetCmd::ToggleVisibility),
+                        1 => app.toggle_visibility_now(),
                         2 => {
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             app.dispatch_cmd(WidgetCmd::ResetPosition);
@@ -902,7 +1013,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         return;
                     }
                     4 => {
-                        app.dispatch_cmd(WidgetCmd::ToggleVisibility);
+                        app.toggle_visibility_now();
                         return;
                     }
                     7 => {
@@ -966,13 +1077,14 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            with_app(|app| app.remove_kb_fallback_hook());
             PostQuitMessage(0);
             return LRESULT(0);
         }
         _ => {
             let tm = TOGGLE_MSG_ATOMIC.load(Ordering::Relaxed);
             if tm != 0 && msg == tm {
-                with_app(|app| app.dispatch_cmd(WidgetCmd::ToggleVisibility));
+                with_app(|app| app.toggle_visibility_now());
                 return LRESULT(0);
             }
             let rm = RELOAD_MSG_ATOMIC.load(Ordering::Relaxed);
@@ -1004,6 +1116,9 @@ unsafe extern "system" fn widget_wnd_proc(
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             app.dispatch_cmd(WidgetCmd::ResetPosition);
                         });
+                    }
+                    ACT_WIDGET_SHOW_PEEK => {
+                        with_app(|app| app.dispatch_cmd(WidgetCmd::ShowPeek));
                     }
                     ACT_MODULE_QUIT => PostQuitMessage(0),
                     _ => {}
@@ -1230,10 +1345,7 @@ pub fn run() {
         WIDGET_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Relaxed);
         TOGGLE_MSG_ATOMIC.store(toggle_msg, Ordering::Relaxed);
 
-        let hk = suite_cfg.hotkey_widget;
-        if hk.vk != 0 {
-            let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
-        }
+        let initial_hk = suite_cfg.hotkey_widget;
 
         let (vol_tx, vol_rx) = mpsc::channel::<i32>();
         let hwnd_val = hwnd.0 as isize;
@@ -1302,8 +1414,10 @@ pub fn run() {
             menu: None,
             _tray: tray,
             hooks,
+            kb_fallback_hook: HHOOK::default(),
         };
 
+        app.register_widget_hotkey(initial_hk);
         app.apply_blur_now();
         app.update_desktop_visibility_now();
         if app.vm.is_visible() {
@@ -1323,6 +1437,7 @@ pub fn run() {
         WIDGET_HWND_ATOMIC.store(0, Ordering::Relaxed);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         with_app(|app| {
+            app.remove_kb_fallback_hook();
             app.close_menu();
             for h in app.hooks.drain(..) {
                 if !h.is_invalid() {

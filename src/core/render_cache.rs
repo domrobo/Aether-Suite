@@ -156,6 +156,42 @@ impl<K: PartialEq> PixelLayerCache<K> {
         self.key = Some(key);
         self.surface.as_ref()
     }
+
+    /// Rebuilds the cached `LayeredSurface` using the unified `Canvas` API
+    /// (Direct2D + DirectWrite with automatic GDI+ fallback) only when `key` or size changed.
+    pub fn get_or_rebuild_canvas<F>(
+        &mut self,
+        key: K,
+        width: i32,
+        height: i32,
+        draw_fn: F,
+    ) -> Option<&LayeredSurface>
+    where
+        F: FnMut(&mut dyn crate::render::Canvas),
+    {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let size_ok = self
+            .surface
+            .as_ref()
+            .map(|s| s.width() == width && s.height() == height)
+            .unwrap_or(false);
+        if size_ok && self.key.as_ref() == Some(&key) {
+            self.hits += 1;
+            return self.surface.as_ref();
+        }
+
+        self.misses += 1;
+        if !size_ok {
+            self.surface = LayeredSurface::new(width, height);
+        }
+        let surf = self.surface.as_mut()?;
+        surf.clear_transparent();
+        let _ = crate::render::draw_on_surface(surf, true, draw_fn);
+        self.key = Some(key);
+        self.surface.as_ref()
+    }
 }
 
 /// Fast 64-bit FNV-1a hash helper for cache keys and thumbnail deduplication.

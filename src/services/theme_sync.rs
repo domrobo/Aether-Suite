@@ -17,10 +17,12 @@ use serde_json::{json, Map, Value};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendNotifyMessageW, HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, WM_SETTINGCHANGE,
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_NOTIMEOUTIFNOTHUNG,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_SETTINGCHANGE,
 };
 
 use crate::gdip::Color;
@@ -577,10 +579,44 @@ fn reg_write_hkcu_dword(subkey: &str, name: &str, val: u32) {
     }
 }
 
+fn reg_read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let sk = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let vn = to_wide(name);
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut val: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(vn.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut len),
+        )
+        .is_ok()
+            && reg_type == REG_DWORD
+            && len == 4;
+        let _ = RegCloseKey(hkey);
+        if ok {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn sync_windows_dwm(p: &SyncPalette) {
     let (r, g, b) = p.accent;
     let abgr: u32 = 0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
     let argb: u32 = 0xC400_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+    if reg_read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor") == Some(abgr) {
+        return;
+    }
     reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor", abgr);
     reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "ColorizationColor", argb);
     reg_write_hkcu_dword(
@@ -594,18 +630,25 @@ pub fn sync_windows_dwm(p: &SyncPalette) {
         abgr,
     );
     unsafe {
-        let _ = SendNotifyMessageW(
+        let flags = SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG;
+        let _ = SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_DWMCOLORIZATIONCOLORCHANGED,
             WPARAM(argb as usize),
             LPARAM(1),
+            flags,
+            300,
+            None,
         );
         let imm = to_wide("ImmersiveColorSet");
-        let _ = SendNotifyMessageW(
+        let _ = SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(imm.as_ptr() as isize),
+            flags,
+            300,
+            None,
         );
     }
 }

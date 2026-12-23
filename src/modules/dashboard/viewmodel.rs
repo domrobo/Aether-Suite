@@ -23,6 +23,9 @@ pub enum DashCmd {
     ToggleBtDrawer,
     ActivateDrawerItem(usize),
     OpenDrawerSettings,
+    ToggleDevBar,
+    OpenDevPort(usize),
+    KillDevPort(usize),
     SetVolume(i32),
     ToggleMute,
     SetBrightness(i32),
@@ -50,6 +53,7 @@ pub enum DashEffect {
     FetchWeather,
     UpdateCoverBitmap,
     OpenUri(&'static str),
+    OpenUrl(String),
     ResizeAndRedraw,
     Render,
 }
@@ -222,6 +226,29 @@ impl DashboardViewModel {
                 }
                 DrawerState::Closed => {}
             },
+            DashCmd::ToggleDevBar => {
+                self.state.dev_expanded = !self.state.dev_expanded;
+                if self.state.dev_expanded {
+                    effects.push(DashEffect::SendWorker(WorkerCmd::ScanDevEnv));
+                }
+                effects.push(DashEffect::ResizeAndRedraw);
+            }
+            DashCmd::OpenDevPort(idx) => {
+                if let Some(entry) = self.state.dev_env.ports.get(idx) {
+                    effects.push(DashEffect::OpenUrl(format!(
+                        "http://localhost:{}",
+                        entry.port
+                    )));
+                }
+            }
+            DashCmd::KillDevPort(idx) => {
+                if let Some(entry) = self.state.dev_env.ports.get(idx) {
+                    let pid = entry.pid;
+                    self.state.dev_env.ports.remove(idx);
+                    effects.push(DashEffect::SendWorker(WorkerCmd::KillDevPid(pid)));
+                    effects.push(DashEffect::ResizeAndRedraw);
+                }
+            }
             DashCmd::SetVolume(pct) => {
                 let p = pct.clamp(0, 100);
                 self.state.vol_pct = p;
@@ -287,9 +314,20 @@ impl DashboardViewModel {
                 if let Some(bl) = s.bt_list {
                     self.state.bt_devices = bl;
                 }
+                let mut dev_height_changed = false;
+                if let Some(de) = s.dev_env {
+                    let prev_rows = self.state.dev_env.ports.len().clamp(1, 4);
+                    let next_rows = de.ports.len().clamp(1, 4);
+                    dev_height_changed = self.state.dev_expanded && prev_rows != next_rows;
+                    self.state.dev_env = de;
+                }
                 self.state.eq_phase += 0.85;
                 if can_draw {
-                    effects.push(DashEffect::Render);
+                    if dev_height_changed {
+                        effects.push(DashEffect::ResizeAndRedraw);
+                    } else {
+                        effects.push(DashEffect::Render);
+                    }
                 }
             }
             DashCmd::ApplyWeather(opt_rep) => {

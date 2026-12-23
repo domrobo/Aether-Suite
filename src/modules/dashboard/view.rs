@@ -1,32 +1,27 @@
-//! Card shell compositor (`StaticLayerCache`) and `DashboardSection` layout dispatcher.
+//! Card shell compositor (`PixelLayerCache`) and `DashboardSection` layout dispatcher.
+//! Powered by the backend-agnostic `Canvas` API (Direct2D + DirectWrite with automatic GDI+ fallback).
 
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-use crate::gdip::{
-    Bitmap, Color, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, PathGradientBrush,
-    Pen, PointI, RectI, SolidBrush, COMBINE_MODE_REPLACE,
-};
+use crate::gdip::{Bitmap, Color, LayeredSurface, PointF, RectF, RectI};
 use crate::modules::dashboard::model::DashShellKey;
 use crate::modules::dashboard::sections::{
     draw_forecast_card, draw_header_and_weather, SectionRenderCtx,
 };
 use crate::modules::dashboard::window::DashApp;
+use crate::render::{draw_on_bitmap, draw_on_surface, Brush, CanvasExt};
 use crate::win_utils::scale;
 
 pub fn make_tray_icon() -> Option<HICON> {
     let bmp = Bitmap::new_argb(32, 32)?;
-    let g = Graphics::from_bitmap(&bmp)?;
-    g.clear_transparent_and_setup();
-    let bg = SolidBrush::new(Color::rgb(20, 26, 42));
-    g.fill_ellipse_i(&bg, RectI::new(1, 1, 30, 30));
-    let ring = Pen::new(Color::rgb(130, 195, 255), 2.4);
-    g.draw_ellipse_i(&ring, RectI::new(3, 3, 26, 26));
-    let bar = SolidBrush::new(Color::WHITE);
-    g.fill_rect_i(&bar, RectI::new(9, 11, 14, 3));
-    g.fill_rect_i(&bar, RectI::new(9, 18, 14, 3));
-    let k1 = SolidBrush::new(Color::rgb(130, 195, 255));
-    g.fill_ellipse_i(&k1, RectI::new(17, 9, 6, 6));
-    g.fill_ellipse_i(&k1, RectI::new(10, 16, 6, 6));
+    draw_on_bitmap(&bmp, true, |c| {
+        c.fill_ellipse_solid(RectI::new(1, 1, 30, 30), Color::rgb(20, 26, 42));
+        c.stroke_ellipse_solid(RectI::new(3, 3, 26, 26), Color::rgb(130, 195, 255), 2.4);
+        c.fill_rect_solid(RectI::new(9, 11, 14, 3), Color::WHITE);
+        c.fill_rect_solid(RectI::new(9, 18, 14, 3), Color::WHITE);
+        c.fill_ellipse_solid(RectI::new(17, 9, 6, 6), Color::rgb(130, 195, 255));
+        c.fill_ellipse_solid(RectI::new(10, 16, 6, 6), Color::rgb(130, 195, 255));
+    });
     bmp.to_hicon()
 }
 
@@ -112,7 +107,7 @@ impl DashApp {
         let backdrop_ref = &mut self.backdrop;
         let th_s = th.clone();
 
-        let shell_surf = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
+        let shell_surf = self.shell_cache.get_or_rebuild_canvas(shell_key, w, h, |c| {
             for i in (1..=4).rev() {
                 let sp = scale(i as f32 * 2.8, dpi);
                 let sr = RectI::new(
@@ -121,119 +116,111 @@ impl DashApp {
                     card.width + sp,
                     card.height + sp / 2,
                 );
-                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
-                    let sb = SolidBrush::new(Color::argb(20, 3, 6, 14));
-                    sg.fill_path(&sb, &p);
-                }
+                c.fill_round_rect_solid(sr, rad + sp / 2, Color::argb(20, 3, 6, 14));
             }
 
-            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+            c.push_clip_round_rect(RectF::from_rect(card), rad as f32);
 
-                let mut drew_blur = false;
-                if blur_on {
-                    let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                    let frost_alpha = 0.22 + (blur_op as f32 / 220.0) * 0.34;
-                    drew_blur = backdrop_ref.draw_aligned_alpha(
-                        sg,
-                        card,
-                        screen_card,
-                        blur_op,
-                        frost_alpha,
-                    );
-                }
-
-                let (bg_top, bg_bot) = if drew_blur {
-                    let at = ((th_s.bg_top.a() as f32 * 0.50).round() as u8).clamp(58, 132);
-                    let ab = ((th_s.bg_bot.a() as f32 * 0.56).round() as u8).clamp(70, 148);
-                    (
-                        Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
-                        Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
-                    )
-                } else {
-                    let at = ((th_s.bg_top.a() as f32 * 0.78).round() as u8).clamp(112, 188);
-                    let ab = ((th_s.bg_bot.a() as f32 * 0.82).round() as u8).clamp(128, 204);
-                    (
-                        Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
-                        Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
-                    )
-                };
-                let scrim = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    bg_top,
-                    bg_bot,
+            let mut drew_blur = false;
+            if blur_on {
+                let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
+                let frost_alpha = 0.22 + (blur_op as f32 / 220.0) * 0.34;
+                drew_blur = backdrop_ref.draw_aligned_alpha_canvas(
+                    c,
+                    card,
+                    screen_card,
+                    blur_op,
+                    frost_alpha,
                 );
-                sg.fill_rect_i(&scrim, card);
-
-                if let Some(gp) = GraphicsPath::ellipse(
-                    card.x - scale(40.0, dpi),
-                    card.y + scale(90.0, dpi),
-                    scale(280.0, dpi),
-                    scale(220.0, dpi),
-                ) {
-                    let ca = if th_s.is_liquid_glass { 46 } else { 36 };
-                    if let Some(pgb) = PathGradientBrush::from_path(
-                        &gp,
-                        Color::argb(ca, acc.r(), acc.g(), acc.b()),
-                        Color::argb(0, acc.r(), acc.g(), acc.b()),
-                    ) {
-                        sg.fill_path(&pgb, &gp);
-                    }
-                }
-
-                let top_sheen_a: u8 = if th_s.is_liquid_glass { 64 } else { 26 };
-                let bot_sheen_a: u8 = if th_s.is_liquid_glass { 26 } else { 10 };
-                let l_grad = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.x, card.bottom()),
-                    Color::argb(top_sheen_a, 255, 255, 255),
-                    Color::argb(bot_sheen_a, 210, 235, 255),
-                );
-                l_grad.set_blend(
-                    &[
-                        Color::argb(top_sheen_a, 255, 255, 255),
-                        Color::argb(top_sheen_a / 4, 240, 248, 255),
-                        Color::argb(bot_sheen_a / 3, 220, 238, 255),
-                        Color::argb(bot_sheen_a, 215, 236, 255),
-                    ],
-                    &[0.0, 0.22, 0.78, 1.0],
-                );
-                sg.fill_rect_i(&l_grad, card);
-
-                if th_s.is_liquid_glass {
-                    let gloss = RectI::new(
-                        card.x + scale(14.0, dpi),
-                        card.y + scale(2.0, dpi),
-                        card.width - scale(28.0, dpi),
-                        scale(24.0, dpi),
-                    );
-                    if let Some(gp) = GraphicsPath::round_rect(gloss, scale(12.0, dpi)) {
-                        let gb = LinearGradientBrush::new_i(
-                            PointI::new(gloss.x, gloss.y),
-                            PointI::new(gloss.x, gloss.bottom()),
-                            Color::argb(58, 255, 255, 255),
-                            Color::argb(0, 255, 255, 255),
-                        );
-                        sg.fill_path(&gb, &gp);
-                    }
-                }
-
-                sg.reset_clip();
-
-                let rim = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    th_s.rim_top,
-                    th_s.rim_bot,
-                );
-                rim.set_blend(
-                    &[th_s.rim_top, th_s.rim_mid, th_s.rim_mid, th_s.rim_bot],
-                    &[0.0, 0.35, 0.65, 1.0],
-                );
-                let p = Pen::from_brush(&rim, (1.35 * dpi).max(1.0));
-                sg.draw_path(&p, &card_path);
             }
+
+            let (bg_top, bg_bot) = if drew_blur {
+                let at = ((th_s.bg_top.a() as f32 * 0.50).round() as u8).clamp(58, 132);
+                let ab = ((th_s.bg_bot.a() as f32 * 0.56).round() as u8).clamp(70, 148);
+                (
+                    Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
+                    Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
+                )
+            } else {
+                let at = ((th_s.bg_top.a() as f32 * 0.78).round() as u8).clamp(112, 188);
+                let ab = ((th_s.bg_bot.a() as f32 * 0.82).round() as u8).clamp(128, 204);
+                (
+                    Color::argb(at, th_s.bg_top.r(), th_s.bg_top.g(), th_s.bg_top.b()),
+                    Color::argb(ab, th_s.bg_bot.r(), th_s.bg_bot.g(), th_s.bg_bot.b()),
+                )
+            };
+            c.fill_linear_rect_i(
+                card,
+                PointF::new(card.x as f32, card.y as f32),
+                PointF::new(card.right() as f32, card.bottom() as f32),
+                bg_top,
+                bg_bot,
+            );
+
+            let ca = if th_s.is_liquid_glass { 46 } else { 36 };
+            c.fill_radial_ellipse(
+                RectF::new(
+                    (card.x - scale(40.0, dpi)) as f32,
+                    (card.y + scale(90.0, dpi)) as f32,
+                    scale(280.0, dpi) as f32,
+                    scale(220.0, dpi) as f32,
+                ),
+                Color::argb(ca, acc.r(), acc.g(), acc.b()),
+                Color::argb(0, acc.r(), acc.g(), acc.b()),
+            );
+
+            let top_sheen_a: u8 = if th_s.is_liquid_glass { 64 } else { 26 };
+            let bot_sheen_a: u8 = if th_s.is_liquid_glass { 26 } else { 10 };
+            let sheen_stops = [
+                (0.0, Color::argb(top_sheen_a, 255, 255, 255)),
+                (0.22, Color::argb(top_sheen_a / 4, 240, 248, 255)),
+                (0.78, Color::argb(bot_sheen_a / 3, 220, 238, 255)),
+                (1.0, Color::argb(bot_sheen_a, 215, 236, 255)),
+            ];
+            c.fill_rect(
+                RectF::from_rect(card),
+                &Brush::Linear {
+                    p0: PointF::new(card.x as f32, card.y as f32),
+                    p1: PointF::new(card.x as f32, card.bottom() as f32),
+                    stops: &sheen_stops,
+                },
+            );
+
+            if th_s.is_liquid_glass {
+                let gloss = RectI::new(
+                    card.x + scale(14.0, dpi),
+                    card.y + scale(2.0, dpi),
+                    card.width - scale(28.0, dpi),
+                    scale(24.0, dpi),
+                );
+                c.fill_linear_round_rect_i(
+                    gloss,
+                    scale(12.0, dpi),
+                    PointF::new(gloss.x as f32, gloss.y as f32),
+                    PointF::new(gloss.x as f32, gloss.bottom() as f32),
+                    Color::argb(58, 255, 255, 255),
+                    Color::argb(0, 255, 255, 255),
+                );
+            }
+
+            c.pop_clip();
+
+            let rim_stops = [
+                (0.0, th_s.rim_top),
+                (0.35, th_s.rim_mid),
+                (0.65, th_s.rim_mid),
+                (1.0, th_s.rim_bot),
+            ];
+            c.stroke_round_rect_i(
+                card,
+                rad,
+                &Brush::Linear {
+                    p0: PointF::new(card.x as f32, card.y as f32),
+                    p1: PointF::new(card.right() as f32, card.bottom() as f32),
+                    stops: &rim_stops,
+                },
+                (1.35 * dpi).max(1.0),
+            );
         });
 
         let Some(mut surf) = self.surface.take() else {
@@ -246,49 +233,51 @@ impl DashApp {
             surf.clear_transparent();
         }
 
-        if let Some(g) = surf.graphics() {
-            g.setup_ui_no_clear();
+        let s16 = self.s(16.0);
+        let s32 = self.s(32.0);
+        let s54 = self.s(54.0);
+        let s74 = self.s(74.0);
+        let s82 = self.s(82.0);
 
-            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+        draw_on_surface(&surf, false, |c| {
+            c.push_clip_round_rect(RectF::from_rect(card), rad as f32);
 
-                self.hits.clear();
+            self.hits.clear();
 
-                let mx = card.x + self.s(16.0);
-                let mw = card.width - self.s(32.0);
-                let mut y = card.y + self.s(16.0);
+            let mx = card.x + s16;
+            let mw = card.width - s32;
+            let mut y = card.y + s16;
 
-                draw_header_and_weather(&g, &th, &self.vm, &mut self.hits, mx, y, mw);
-                y += self.s(54.0);
+            draw_header_and_weather(c, &th, &self.vm, &mut self.hits, mx, y, mw);
+            y += s54;
 
-                if self.vm.state.cfg.show_weather_pill
-                    && self.vm.state.forecast_expanded
-                    && !self.vm.state.weather.forecast.is_empty()
-                {
-                    draw_forecast_card(&g, &th, &self.vm, RectI::new(mx, y, mw, self.s(74.0)));
-                    y += self.s(82.0);
-                }
-
-                // Dynamic OCP DashboardSection loop
-                let ctx = SectionRenderCtx {
-                    vm: &self.vm,
-                    th: &th,
-                    cover_bmp: self.cover_bmp.as_ref(),
-                };
-                for blk in &self.vm.state.cfg.blocks {
-                    if !blk.enabled {
-                        continue;
-                    }
-                    if let Some(sec) = self.sections.iter().find(|s| s.id() == blk.id.as_str()) {
-                        let sh = sec.measure_height(&self.vm, dpi);
-                        sec.render(&g, RectI::new(mx, y, mw, sh), &ctx, &mut self.hits);
-                        y += sh;
-                    }
-                }
-
-                g.reset_clip();
+            if self.vm.state.cfg.show_weather_pill
+                && self.vm.state.forecast_expanded
+                && !self.vm.state.weather.forecast.is_empty()
+            {
+                draw_forecast_card(c, &th, &self.vm, RectI::new(mx, y, mw, s74));
+                y += s82;
             }
-        }
+
+            // Dynamic OCP DashboardSection loop
+            let ctx = SectionRenderCtx {
+                vm: &self.vm,
+                th: &th,
+                cover_bmp: self.cover_bmp.as_ref(),
+            };
+            for blk in &self.vm.state.cfg.blocks {
+                if !blk.enabled {
+                    continue;
+                }
+                if let Some(sec) = self.sections.iter().find(|s| s.id() == blk.id.as_str()) {
+                    let sh = sec.measure_height(&self.vm, dpi);
+                    sec.render(c, RectI::new(mx, y, mw, sh), &ctx, &mut self.hits);
+                    y += sh;
+                }
+            }
+
+            c.pop_clip();
+        });
 
         surf.present(self.hwnd, present_x, top_y, const_alpha);
         self.surface = Some(surf);

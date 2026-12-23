@@ -1,19 +1,23 @@
 //! Open/Closed `DashboardSection` trait & registry for Control Center blocks.
+//! Every section renders onto the backend-agnostic `Canvas` trait (Direct2D + DirectWrite with GDI+ fallback).
 
 pub mod actions_themes;
 pub mod calendar;
+pub mod dev_bar;
 pub mod header_weather;
 pub mod media;
 pub mod sliders;
 pub mod telemetry;
 pub mod toggles_drawers;
 
-use crate::gdip::{Bitmap, Color, Graphics, GraphicsPath, LinearGradientBrush, Pen, PointI, RectI};
+use crate::gdip::{Bitmap, Color, PointF, RectI};
 use crate::modules::dashboard::model::{DashHitMap, DashTheme};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::render::{Canvas, CanvasExt};
 
 pub use self::actions_themes::{QuickActionsSection, ThemesSection};
 pub use self::calendar::CalendarSection;
+pub use self::dev_bar::DevQuickBarSection;
 pub use self::header_weather::{draw_forecast_card, draw_header_and_weather};
 pub use self::media::MediaSection;
 pub use self::sliders::SlidersSection;
@@ -36,7 +40,7 @@ pub trait DashboardSection: Send + Sync {
     /// and populates its interactive hit regions in `hits`.
     fn render(
         &self,
-        g: &Graphics,
+        c: &mut dyn Canvas,
         rect: RectI,
         ctx: &SectionRenderCtx<'_>,
         hits: &mut DashHitMap,
@@ -50,27 +54,28 @@ pub fn default_sections() -> Vec<Box<dyn DashboardSection>> {
         Box::new(TelemetrySection),
         Box::new(SlidersSection),
         Box::new(TogglesDrawersSection),
+        Box::new(DevQuickBarSection),
         Box::new(QuickActionsSection),
         Box::new(ThemesSection),
     ]
 }
 
-pub fn draw_sub_glass(g: &Graphics, th: &DashTheme, r: RectI, rad: i32) {
-    if let Some(p) = GraphicsPath::round_rect(r, rad) {
-        let b = LinearGradientBrush::new_i(
-            PointI::new(r.x, r.y),
-            PointI::new(r.x, r.bottom()),
-            th.sub_top,
-            th.sub_bot,
-        );
-        g.fill_path(&b, &p);
-        let rim = LinearGradientBrush::new_i(
-            PointI::new(r.x, r.y),
-            PointI::new(r.right(), r.bottom()),
-            th.sub_rim,
-            Color::argb(28, th.sub_rim.r(), th.sub_rim.g(), th.sub_rim.b()),
-        );
-        let pen = Pen::from_brush(&rim, 1.0);
-        g.draw_path(&pen, &p);
-    }
+pub fn draw_sub_glass(c: &mut dyn Canvas, th: &DashTheme, r: RectI, rad: i32) {
+    c.fill_linear_round_rect_i(
+        r,
+        rad,
+        PointF::new(r.x as f32, r.y as f32),
+        PointF::new(r.x as f32, r.bottom() as f32),
+        th.sub_top,
+        th.sub_bot,
+    );
+    c.stroke_linear_round_rect_i(
+        r,
+        rad,
+        PointF::new(r.x as f32, r.y as f32),
+        PointF::new(r.right() as f32, r.bottom() as f32),
+        th.sub_rim,
+        Color::argb(28, th.sub_rim.r(), th.sub_rim.g(), th.sub_rim.b()),
+        1.0,
+    );
 }

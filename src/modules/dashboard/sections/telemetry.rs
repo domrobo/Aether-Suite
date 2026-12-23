@@ -1,12 +1,11 @@
 //! CPU / RAM / Battery circular ring telemetry `DashboardSection`.
 
-use crate::gdip::{
-    Color, Font, Graphics, Pen, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER,
-};
+use crate::gdip::{Color, RectF, RectI};
 use crate::i18n::tr;
 use crate::modules::dashboard::model::{DashHitMap, DashTheme};
 use crate::modules::dashboard::sections::{draw_sub_glass, DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::render::{Canvas, CanvasExt, TextStyle};
 use crate::win_utils::scale;
 
 pub struct TelemetrySection;
@@ -22,7 +21,7 @@ impl DashboardSection for TelemetrySection {
 
     fn render(
         &self,
-        g: &Graphics,
+        c: &mut dyn Canvas,
         rect: RectI,
         ctx: &SectionRenderCtx<'_>,
         _hits: &mut DashHitMap,
@@ -34,7 +33,7 @@ impl DashboardSection for TelemetrySection {
         let gap = s(10.0);
         let cw = (r.width - gap * 2) / 3;
         draw_single_gauge(
-            g,
+            c,
             ctx.th,
             RectI::new(r.x, r.y, cw, r.height),
             "CPU",
@@ -43,7 +42,7 @@ impl DashboardSection for TelemetrySection {
             dpi,
         );
         draw_single_gauge(
-            g,
+            c,
             ctx.th,
             RectI::new(r.x + cw + gap, r.y, cw, r.height),
             "RAM",
@@ -52,7 +51,7 @@ impl DashboardSection for TelemetrySection {
             dpi,
         );
         draw_single_gauge(
-            g,
+            c,
             ctx.th,
             RectI::new(r.x + (cw + gap) * 2, r.y, r.width - (cw + gap) * 2, r.height),
             if st.bat_charging {
@@ -68,7 +67,7 @@ impl DashboardSection for TelemetrySection {
 }
 
 fn draw_single_gauge(
-    g: &Graphics,
+    c: &mut dyn Canvas,
     th: &DashTheme,
     r: RectI,
     label: &str,
@@ -77,42 +76,38 @@ fn draw_single_gauge(
     dpi: f32,
 ) {
     let s = |v: f32| scale(v, dpi);
-    draw_sub_glass(g, th, r, s(14.0));
+    draw_sub_glass(c, th, r, s(14.0));
     let ring_sz = s(46.0);
     let ring_r = RectI::new(r.x + (r.width - ring_sz) / 2, r.y + s(10.0), ring_sz, ring_sz);
 
     let stroke_w = (4.2 * dpi).max(2.0);
-    let bg_pen = Pen::new(Color::argb(40, 255, 255, 255), stroke_w);
-    g.draw_arc(&bg_pen, ring_r, 0.0, 360.0);
+    c.stroke_ellipse_solid(ring_r, Color::argb(40, 255, 255, 255), stroke_w);
 
     let clamped = pct.clamp(0.0, 100.0);
     let sweep = ((clamped / 100.0) * 360.0).max(4.0);
-    let fg_pen = Pen::new(arc_col, stroke_w);
-    fg_pen.set_round_caps();
-    g.draw_arc(&fg_pen, ring_r, -90.0, sweep);
+    if sweep >= 359.5 {
+        c.stroke_ellipse_solid(ring_r, arc_col, stroke_w);
+    } else {
+        c.draw_arc(RectF::from_rect(ring_r), -90.0, sweep, arc_col, stroke_w, true);
+    }
 
-    let f_val = Font::new("Consolas", 8.6);
-    let f_lbl = Font::new("Segoe UI", 7.8);
-    let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-    let vb = SolidBrush::new(Color::WHITE);
-    g.draw_string(
+    let st_val = TextStyle::centered("Consolas", 8.6);
+    let st_lbl = TextStyle::centered("Segoe UI", 7.8);
+    c.draw_text(
         &format!("{}%", clamped.round() as i32),
-        &f_val,
-        &vb,
+        &st_val,
+        Color::WHITE,
         RectF::from_rect(ring_r),
-        &sf_c,
     );
-    let lb = SolidBrush::new(Color::argb(195, 220, 236, 255));
-    g.draw_string(
+    c.draw_text(
         label,
-        &f_lbl,
-        &lb,
+        &st_lbl,
+        Color::argb(195, 220, 236, 255),
         RectF::new(
             r.x as f32,
             (ring_r.bottom() + s(6.0)) as f32,
             r.width as f32,
             s(16.0) as f32,
         ),
-        &sf_c,
     );
 }

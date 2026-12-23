@@ -1,13 +1,11 @@
 //! CoreAudio volume and WMI/DDC-CI brightness sliders `DashboardSection`.
 
-use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, Pen, RectF, RectI, SolidBrush, StringFormat,
-    STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
-};
+use crate::gdip::{Color, RectF, RectI};
 use crate::modules::dashboard::model::{DashHitMap, DashTheme};
 use crate::modules::dashboard::sections::{draw_sub_glass, DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
-use crate::ui_icons::{draw_line_icon, LineIcon};
+use crate::render::{Canvas, CanvasExt, TextAlign, TextStyle};
+use crate::ui_icons::{draw_line_icon_canvas, LineIcon};
 use crate::win_utils::scale;
 
 pub struct SlidersSection;
@@ -23,7 +21,7 @@ impl DashboardSection for SlidersSection {
 
     fn render(
         &self,
-        g: &Graphics,
+        c: &mut dyn Canvas,
         rect: RectI,
         ctx: &SectionRenderCtx<'_>,
         hits: &mut DashHitMap,
@@ -32,7 +30,7 @@ impl DashboardSection for SlidersSection {
         let dpi = st.dpi;
         let s = |v: f32| scale(v, dpi);
         let r = RectI::new(rect.x, rect.y, rect.width, s(88.0));
-        draw_sub_glass(g, ctx.th, r, s(16.0));
+        draw_sub_glass(c, ctx.th, r, s(16.0));
         let pad_x = s(14.0);
         let row_h = r.height / 2;
 
@@ -45,7 +43,7 @@ impl DashboardSection for SlidersSection {
             s(8.0),
         );
         draw_slider_row(
-            g,
+            c,
             ctx.th,
             vr,
             if st.vol_muted {
@@ -72,7 +70,7 @@ impl DashboardSection for SlidersSection {
             s(8.0),
         );
         draw_slider_row(
-            g,
+            c,
             ctx.th,
             br,
             LineIcon::Sun,
@@ -86,7 +84,7 @@ impl DashboardSection for SlidersSection {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_slider_row(
-    g: &Graphics,
+    c: &mut dyn Canvas,
     th: &DashTheme,
     row_r: RectI,
     icon: LineIcon,
@@ -96,12 +94,13 @@ fn draw_slider_row(
     dpi: f32,
 ) {
     let s = |v: f32| scale(v, dpi);
-    let f_p = Font::new("Consolas", 8.2);
-    let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+    let st_p = TextStyle::new("Consolas", 8.2, TextAlign::Far, TextAlign::Center, true, false);
 
     if icon_hov {
-        let hb = SolidBrush::new(Color::argb(32, 255, 255, 255));
-        g.fill_ellipse_i(&hb, RectI::new(row_r.x, row_r.y + s(2.0), s(24.0), s(24.0)));
+        c.fill_ellipse_solid(
+            RectI::new(row_r.x, row_r.y + s(2.0), s(24.0), s(24.0)),
+            Color::argb(32, 255, 255, 255),
+        );
     }
     let ico_sz = s(16.0);
     let ico_r = RectI::new(
@@ -110,45 +109,39 @@ fn draw_slider_row(
         ico_sz,
         ico_sz,
     );
-    draw_line_icon(
-        g,
+    draw_line_icon_canvas(
+        c,
         icon,
         ico_r,
-        if icon_hov { Color::WHITE } else { Color::rgb(230, 234, 242) },
+        if icon_hov {
+            Color::WHITE
+        } else {
+            Color::rgb(230, 234, 242)
+        },
         dpi,
     );
 
-    if let Some(tp) = GraphicsPath::round_rect(track, track.height / 2) {
-        let tb = SolidBrush::new(Color::argb(40, 255, 255, 255));
-        g.fill_path(&tb, &tp);
-    }
+    c.fill_round_rect_solid(track, track.height / 2, Color::argb(40, 255, 255, 255));
 
     let fw = ((track.width as f64 * (pct as f64 / 100.0)).round() as i32).max(track.height);
     let fr = RectI::new(track.x, track.y, fw, track.height);
-    if let Some(fp) = GraphicsPath::round_rect(fr, track.height / 2) {
-        let fb = SolidBrush::new(th.accent1);
-        g.fill_path(&fb, &fp);
-    }
+    c.fill_round_rect_solid(fr, track.height / 2, th.accent1);
 
     let td = s(14.0);
     let tx = track.x + (((track.width - td) as f64 * (pct as f64 / 100.0)).round() as i32);
-    let tr = RectI::new(tx, track.y + (track.height - td) / 2, td, td);
-    let th_b = SolidBrush::new(Color::rgb(237, 237, 237));
-    let tp_pen = Pen::new(Color::argb(90, 255, 255, 255), 1.0);
-    g.fill_ellipse_i(&th_b, tr);
-    g.draw_ellipse_i(&tp_pen, tr);
+    let tr_r = RectI::new(tx, track.y + (track.height - td) / 2, td, td);
+    c.fill_ellipse_solid(tr_r, Color::rgb(237, 237, 237));
+    c.stroke_ellipse_solid(tr_r, Color::argb(90, 255, 255, 255), 1.0);
 
-    let pb = SolidBrush::new(Color::argb(225, 235, 248, 255));
-    g.draw_string(
+    c.draw_text(
         &format!("{}%", pct),
-        &f_p,
-        &pb,
+        &st_p,
+        Color::argb(225, 235, 248, 255),
         RectF::new(
             (track.right() + s(4.0)) as f32,
             row_r.y as f32,
             s(36.0) as f32,
             row_r.height as f32,
         ),
-        &sf_r,
     );
 }

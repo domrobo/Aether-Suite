@@ -1,17 +1,15 @@
 //! Clock header, weather pill, and expandable 3-day Open-Meteo forecast card.
 
-use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, RectF, RectI, SolidBrush, StringFormat,
-    STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
-};
+use crate::gdip::{Color, RectF, RectI};
 use crate::i18n::{day_full, month_short, tr};
 use crate::modules::dashboard::model::{DashHitMap, DashTheme};
 use crate::modules::dashboard::sections::draw_sub_glass;
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::render::{Canvas, CanvasExt, TextAlign, TextStyle};
 use crate::win_utils::{scale, LocalClock};
 
 pub fn draw_header_and_weather(
-    g: &Graphics,
+    c: &mut dyn Canvas,
     th: &DashTheme,
     vm: &DashboardViewModel,
     hits: &mut DashHitMap,
@@ -22,20 +20,16 @@ pub fn draw_header_and_weather(
     let st = &vm.state;
     let s = |v: f32| scale(v, st.dpi);
     let clock = LocalClock::now();
-    let f_time = Font::new("Segoe UI Light", 21.0);
-    let f_date = Font::new("Segoe UI", 8.5);
-    let f_weath = Font::new("Segoe UI Semibold", 8.0);
-    let wb = SolidBrush::new(Color::WHITE);
-    let sub_b = SolidBrush::new(Color::argb(205, 224, 238, 255));
-    let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-    let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+    let st_time = TextStyle::new("Segoe UI Light", 21.0, TextAlign::Near, TextAlign::Center, true, false);
+    let st_date = TextStyle::new("Segoe UI", 8.5, TextAlign::Near, TextAlign::Center, true, false);
+    let st_weath = TextStyle::new("Segoe UI Semibold", 8.0, TextAlign::Near, TextAlign::Center, true, true);
+    let st_em = TextStyle::centered("Segoe UI Symbol", 10.5);
 
-    g.draw_string(
+    c.draw_text(
         &clock.hh_mm(),
-        &f_time,
-        &wb,
+        &st_time,
+        Color::WHITE,
         RectF::new(x as f32, (y - s(4.0)) as f32, s(130.0) as f32, s(34.0) as f32),
-        &sf_l,
     );
     let lang = st.lang();
     let date_str = format!(
@@ -44,17 +38,16 @@ pub fn draw_header_and_weather(
         clock.day,
         month_short(lang, clock.month as usize)
     );
-    g.draw_string(
+    c.draw_text(
         &date_str,
-        &f_date,
-        &sub_b,
+        &st_date,
+        Color::argb(205, 224, 238, 255),
         RectF::new(
             (x + s(2.0)) as f32,
             (y + s(30.0)) as f32,
             s(165.0) as f32,
             s(18.0) as f32,
         ),
-        &sf_l,
     );
 
     if !st.cfg.show_weather_pill {
@@ -62,16 +55,12 @@ pub fn draw_header_and_weather(
     }
     let wp = RectI::new(x + w - s(166.0), y + s(6.0), s(166.0), s(30.0));
     hits.r_weather_pill = wp;
-    draw_sub_glass(g, th, wp, s(15.0));
+    draw_sub_glass(c, th, wp, s(15.0));
     if st.hover_id == 30 {
-        if let Some(hp) = GraphicsPath::round_rect(wp, s(15.0)) {
-            let hb = SolidBrush::new(Color::argb(32, 255, 255, 255));
-            g.fill_path(&hb, &hp);
-        }
+        c.fill_round_rect_solid(wp, s(15.0), Color::argb(32, 255, 255, 255));
     }
     let ico_r = RectI::new(wp.x + s(8.0), wp.y + s(5.0), s(20.0), s(20.0));
-    let fe = Font::new("Segoe UI Symbol", 10.5);
-    g.draw_string(&st.weather.emoji, &fe, &wb, RectF::from_rect(ico_r), &sf_c);
+    c.draw_text(&st.weather.emoji, &st_em, Color::WHITE, RectF::from_rect(ico_r));
     let chevron = if st.weather.forecast.is_empty() {
         ""
     } else if st.forecast_expanded {
@@ -79,31 +68,27 @@ pub fn draw_header_and_weather(
     } else {
         " ▾"
     };
-    g.draw_string(
+    c.draw_text(
         &format!("{}{}", st.weather.summary, chevron),
-        &f_weath,
-        &wb,
+        &st_weath,
+        Color::WHITE,
         RectF::new(
             (ico_r.right() + s(3.0)) as f32,
             wp.y as f32,
             (wp.right() - ico_r.right() - s(10.0)) as f32,
             wp.height as f32,
         ),
-        &sf_l,
     );
 }
 
-pub fn draw_forecast_card(g: &Graphics, th: &DashTheme, vm: &DashboardViewModel, r: RectI) {
+pub fn draw_forecast_card(c: &mut dyn Canvas, th: &DashTheme, vm: &DashboardViewModel, r: RectI) {
     let st = &vm.state;
     let s = |v: f32| scale(v, st.dpi);
-    draw_sub_glass(g, th, r, s(14.0));
-    let f_hdr = Font::new("Segoe UI Semibold", 7.4);
-    let f_day = Font::new("Segoe UI Semibold", 7.6);
-    let f_val = Font::new("Segoe UI", 7.2);
-    let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
-    let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
-    let wb = SolidBrush::new(Color::WHITE);
-    let sub = SolidBrush::new(th.text_sub);
+    draw_sub_glass(c, th, r, s(14.0));
+    let st_hdr = TextStyle::single_line("Segoe UI Semibold", 7.4, TextAlign::Near);
+    let st_day = TextStyle::single_line("Segoe UI Semibold", 7.6, TextAlign::Center);
+    let st_val = TextStyle::single_line("Segoe UI", 7.2, TextAlign::Center);
+    let st_em = TextStyle::centered("Segoe UI Symbol", 10.0);
 
     let lang = st.lang();
     let title = if st.weather.city.is_empty() {
@@ -120,17 +105,16 @@ pub fn draw_forecast_card(g: &Graphics, th: &DashTheme, vm: &DashboardViewModel,
             tr(lang, "Прогноз на 3 дні", "3-Day Forecast")
         )
     };
-    g.draw_string(
+    c.draw_text(
         &title,
-        &f_hdr,
-        &sub,
+        &st_hdr,
+        th.text_sub,
         RectF::new(
             (r.x + s(12.0)) as f32,
             (r.y + s(4.0)) as f32,
             (r.width - s(24.0)) as f32,
             s(15.0) as f32,
         ),
-        &sf_l,
     );
 
     let n = st.weather.forecast.len().min(3);
@@ -140,22 +124,19 @@ pub fn draw_forecast_card(g: &Graphics, th: &DashTheme, vm: &DashboardViewModel,
     let col_w = (r.width - s(16.0)) / (n as i32);
     for (i, (day_lbl, em, desc)) in st.weather.forecast.iter().take(3).enumerate() {
         let cx = r.x + s(8.0) + (i as i32) * col_w;
-        g.draw_string(
+        c.draw_text(
             day_lbl,
-            &f_day,
-            &wb,
+            &st_day,
+            Color::WHITE,
             RectF::new(cx as f32, (r.y + s(20.0)) as f32, col_w as f32, s(14.0) as f32),
-            &sf_c,
         );
         let er = RectI::new(cx + (col_w - s(18.0)) / 2, r.y + s(34.0), s(18.0), s(18.0));
-        let f_em = Font::new("Segoe UI Symbol", 10.0);
-        g.draw_string(em, &f_em, &wb, RectF::from_rect(er), &sf_c);
-        g.draw_string(
+        c.draw_text(em, &st_em, Color::WHITE, RectF::from_rect(er));
+        c.draw_text(
             desc,
-            &f_val,
-            &sub,
+            &st_val,
+            th.text_sub,
             RectF::new(cx as f32, (r.y + s(54.0)) as f32, col_w as f32, s(15.0) as f32),
-            &sf_c,
         );
     }
 }

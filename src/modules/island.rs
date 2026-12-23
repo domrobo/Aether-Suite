@@ -33,12 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
 use crate::ecosystem::list_bluetooth_devices;
-use crate::gdip::{
-    Bitmap, Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointI,
-    RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
-    STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
-};
+use crate::gdip::{Bitmap, Color, Graphics, LayeredSurface, PointF, PointI, RectF, RectI};
 use crate::i18n::tr;
+use crate::render::{draw_on_surface, CanvasExt, TextAlign, TextStyle};
 use crate::smtc::MediaSnapshot;
 use crate::suite_ipc::{
     SuiteConfig, ACT_MODULE_QUIT, MSG_ISLAND_ACTION, MSG_ISLAND_MANUAL_TRACK, MSG_ISLAND_RELOAD,
@@ -107,12 +104,14 @@ thread_local! {
     static APP: RefCell<Option<IslandApp>> = const { RefCell::new(None) };
 }
 
-fn with_app<F: FnOnce(&mut IslandApp)>(f: F) {
+fn with_app<R>(f: impl FnOnce(&mut IslandApp) -> R) -> Option<R> {
     APP.with(|c| {
-        if let Some(ref mut a) = *c.borrow_mut() {
-            f(a);
+        if let Ok(mut b) = c.try_borrow_mut() {
+            b.as_mut().map(f)
+        } else {
+            None
         }
-    });
+    })
 }
 
 fn unpack_pt(lp: LPARAM) -> PointI {
@@ -238,8 +237,7 @@ impl IslandApp {
         self.btn_play = RectI::empty();
         self.btn_next = RectI::empty();
 
-        if let Some(g) = surf.graphics() {
-            g.clear_transparent_and_setup();
+        draw_on_surface(&surf, true, |c| {
             let card = RectI::new(pad, pad, cw, ch);
             let rad = (ch / 2).min(self.s(24.0));
 
@@ -251,163 +249,190 @@ impl IslandApp {
                     card.width + sp,
                     card.height + sp / 2,
                 );
-                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
-                    let sb = SolidBrush::new(Color::argb(24, 2, 4, 12));
-                    g.fill_path(&sb, &p);
-                }
+                c.fill_round_rect_solid(sr, rad + sp / 2, Color::argb(24, 2, 4, 12));
             }
 
-            if let Some(cp) = GraphicsPath::round_rect(card, rad) {
-                g.set_clip_path(&cp, COMBINE_MODE_REPLACE);
+            c.push_clip_round_rect(RectF::from_rect(card), rad as f32);
 
-                let mut drew_blur = false;
-                if self.suite_cfg.acrylic_blur_enabled {
-                    let scr = RectI::new(left + pad, top + pad, cw, ch);
-                    let frost_alpha = 0.22 + (self.suite_cfg.acrylic_blur_opacity as f32 / 220.0) * 0.34;
-                    drew_blur = self.backdrop.draw_aligned_alpha(
-                        &g,
-                        card,
-                        scr,
-                        self.suite_cfg.acrylic_blur_opacity,
-                        frost_alpha,
+            let mut drew_blur = false;
+            if self.suite_cfg.acrylic_blur_enabled {
+                let scr = RectI::new(left + pad, top + pad, cw, ch);
+                let frost_alpha =
+                    0.22 + (self.suite_cfg.acrylic_blur_opacity as f32 / 220.0) * 0.34;
+                drew_blur = self.backdrop.draw_aligned_alpha_canvas(
+                    c,
+                    card,
+                    scr,
+                    self.suite_cfg.acrylic_blur_opacity,
+                    frost_alpha,
+                );
+            }
+
+            let th = self.theme.clone();
+            let bg_top = if drew_blur {
+                SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().min(138))
+            } else {
+                SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().clamp(155, 196))
+            };
+            let bg_bot = if drew_blur {
+                SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().min(156))
+            } else {
+                SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().clamp(172, 210))
+            };
+            c.fill_linear_rect_i(
+                card,
+                PointF::new(card.x as f32, card.y as f32),
+                PointF::new(card.right() as f32, card.bottom() as f32),
+                bg_top,
+                bg_bot,
+            );
+
+            let sheen_h = self.s(18.0);
+            c.fill_linear_rect_i(
+                RectI::new(card.x, card.y, card.width, sheen_h),
+                PointF::new(card.x as f32, card.y as f32),
+                PointF::new(card.x as f32, (card.y + sheen_h) as f32),
+                SuiteTheme::with_alpha(th.sub_top, 52),
+                Color::argb(0, th.sub_top.r(), th.sub_top.g(), th.sub_top.b()),
+            );
+
+            let lang = self.suite_cfg.lang();
+            let st_pri = TextStyle::single_line("Segoe UI Semibold", 8.6, TextAlign::Near);
+            let st_sub = TextStyle::single_line("Segoe UI", 7.4, TextAlign::Near);
+            let st_sym = TextStyle::centered("Segoe UI Symbol", 10.5);
+
+            match payload {
+                IslandPayload::Track(ref snap) => {
+                    let art_sz = self.s(26.0 + eff_t * 18.0);
+                    let art_r = RectI::new(
+                        card.x + self.s(10.0),
+                        card.y + self.s(8.0),
+                        art_sz,
+                        art_sz,
+                    );
+                    c.push_clip_round_rect(RectF::from_rect(art_r), self.s(7.0) as f32);
+                    if let Some(ref cbmp) = self.cover_bmp {
+                        c.draw_bitmap(cbmp, RectF::from_rect(art_r), None, 1.0);
+                    } else {
+                        c.fill_rect_solid(art_r, SuiteTheme::with_alpha(th.accent1, 78));
+                        c.draw_text("♫", &st_sym, th.text_main, RectF::from_rect(art_r));
+                    }
+                    c.pop_clip();
+
+                    let tx = art_r.right() + self.s(10.0);
+                    let tw = (card.right() - tx - self.s(14.0)).max(self.s(60.0));
+                    c.draw_text(
+                        &snap.title,
+                        &st_pri,
+                        th.text_main,
+                        RectF::new(
+                            tx as f32,
+                            (card.y + self.s(5.0)) as f32,
+                            tw as f32,
+                            self.s(18.0) as f32,
+                        ),
+                    );
+                    c.draw_text(
+                        &snap.artist,
+                        &st_sub,
+                        th.text_sub,
+                        RectF::new(
+                            tx as f32,
+                            (card.y + self.s(21.0)) as f32,
+                            tw as f32,
+                            self.s(15.0) as f32,
+                        ),
+                    );
+
+                    if eff_t > 0.45 {
+                        let row_y = card.bottom() - self.s(30.0);
+                        let btn_sz = self.s(24.0);
+                        let cx = card.x + card.width / 2;
+                        self.btn_play = RectI::new(cx - btn_sz / 2, row_y, btn_sz, btn_sz);
+                        self.btn_prev = RectI::new(
+                            self.btn_play.left() - self.s(16.0) - btn_sz,
+                            row_y,
+                            btn_sz,
+                            btn_sz,
+                        );
+                        self.btn_next = RectI::new(
+                            self.btn_play.right() + self.s(16.0),
+                            row_y,
+                            btn_sz,
+                            btn_sz,
+                        );
+
+                        for (id, br, sym) in [
+                            (1, self.btn_prev, "⏮"),
+                            (2, self.btn_play, if snap.is_playing { "⏸" } else { "▶" }),
+                            (3, self.btn_next, "⏭"),
+                        ] {
+                            if self.hover_btn == id {
+                                c.fill_ellipse_solid(br, SuiteTheme::with_alpha(th.accent1, 64));
+                            }
+                            c.draw_text(sym, &st_sym, th.text_main, RectF::from_rect(br));
+                        }
+                    }
+                }
+                IslandPayload::Bluetooth {
+                    ref name,
+                    connected,
+                    battery,
+                } => {
+                    let col = if connected { th.accent2 } else { th.text_sub };
+                    c.draw_text(
+                        "ᛒ",
+                        &st_sym,
+                        col,
+                        RectF::new(
+                            (card.x + self.s(10.0)) as f32,
+                            card.y as f32,
+                            self.s(22.0) as f32,
+                            card.height as f32,
+                        ),
+                    );
+                    let status = match (connected, battery) {
+                        (true, Some(p)) => {
+                            format!("{} • ⚡ {}%", tr(lang, "Підключено", "Connected"), p)
+                        }
+                        (true, None) => tr(lang, "Підключено", "Connected").to_string(),
+                        (false, _) => tr(lang, "Відключено", "Disconnected").to_string(),
+                    };
+                    let tx = card.x + self.s(34.0);
+                    let tw = card.width - self.s(46.0);
+                    c.draw_text(
+                        name,
+                        &st_pri,
+                        th.text_main,
+                        RectF::new(
+                            tx as f32,
+                            (card.y + self.s(5.0)) as f32,
+                            tw as f32,
+                            self.s(18.0) as f32,
+                        ),
+                    );
+                    c.draw_text(
+                        &status,
+                        &st_sub,
+                        th.text_sub,
+                        RectF::new(
+                            tx as f32,
+                            (card.y + self.s(21.0)) as f32,
+                            tw as f32,
+                            self.s(15.0) as f32,
+                        ),
                     );
                 }
-
-                let th = &self.theme;
-                let bg_top = if drew_blur {
-                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().min(138))
-                } else {
-                    SuiteTheme::with_alpha(th.bg_top, th.bg_top.a().clamp(155, 196))
-                };
-                let bg_bot = if drew_blur {
-                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().min(156))
-                } else {
-                    SuiteTheme::with_alpha(th.bg_bot, th.bg_bot.a().clamp(172, 210))
-                };
-                let bg = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.right(), card.bottom()),
-                    bg_top,
-                    bg_bot,
-                );
-                g.fill_rect_i(&bg, card);
-
-                let sheen = LinearGradientBrush::new_i(
-                    PointI::new(card.x, card.y),
-                    PointI::new(card.x, card.y + self.s(18.0)),
-                    SuiteTheme::with_alpha(th.sub_top, 52),
-                    Color::argb(0, th.sub_top.r(), th.sub_top.g(), th.sub_top.b()),
-                );
-                g.fill_rect_i(&sheen, RectI::new(card.x, card.y, card.width, self.s(18.0)));
-
-                let lang = self.suite_cfg.lang();
-                let f_pri = Font::new("Segoe UI Semibold", 8.6);
-                let f_sub = Font::new("Segoe UI", 7.4);
-                let f_sym = Font::new("Segoe UI Symbol", 10.5);
-                let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
-                let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-                let wb = SolidBrush::new(th.text_main);
-                let sub_b = SolidBrush::new(th.text_sub);
-
-                match payload {
-                    IslandPayload::Track(ref snap) => {
-                        let art_sz = self.s(26.0 + eff_t * 18.0);
-                        let art_r = RectI::new(
-                            card.x + self.s(10.0),
-                            card.y + self.s(8.0),
-                            art_sz,
-                            art_sz,
-                        );
-                        if let Some(ap) = GraphicsPath::round_rect(art_r, self.s(7.0)) {
-                            let st = g.save();
-                            g.set_clip_path(&ap, COMBINE_MODE_INTERSECT);
-                            if let Some(ref cbmp) = self.cover_bmp {
-                                g.draw_image_rect(cbmp, art_r);
-                            } else {
-                                let fb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 78));
-                                g.fill_rect_i(&fb, art_r);
-                                g.draw_string("♫", &f_sym, &wb, RectF::from_rect(art_r), &sf_c);
-                            }
-                            g.restore(st);
-                        }
-
-                        let tx = art_r.right() + self.s(10.0);
-                        let tw = (card.right() - tx - self.s(14.0)).max(self.s(60.0));
-                        g.draw_string(
-                            &snap.title,
-                            &f_pri,
-                            &wb,
-                            RectF::new(tx as f32, (card.y + self.s(5.0)) as f32, tw as f32, self.s(18.0) as f32),
-                            &sf_l,
-                        );
-                        g.draw_string(
-                            &snap.artist,
-                            &f_sub,
-                            &sub_b,
-                            RectF::new(tx as f32, (card.y + self.s(21.0)) as f32, tw as f32, self.s(15.0) as f32),
-                            &sf_l,
-                        );
-
-                        if eff_t > 0.45 {
-                            let row_y = card.bottom() - self.s(30.0);
-                            let btn_sz = self.s(24.0);
-                            let cx = card.x + card.width / 2;
-                            self.btn_play = RectI::new(cx - btn_sz / 2, row_y, btn_sz, btn_sz);
-                            self.btn_prev = RectI::new(self.btn_play.left() - self.s(16.0) - btn_sz, row_y, btn_sz, btn_sz);
-                            self.btn_next = RectI::new(self.btn_play.right() + self.s(16.0), row_y, btn_sz, btn_sz);
-
-                            for (id, br, sym) in [
-                                (1, self.btn_prev, "⏮"),
-                                (2, self.btn_play, if snap.is_playing { "⏸" } else { "▶" }),
-                                (3, self.btn_next, "⏭"),
-                            ] {
-                                if self.hover_btn == id {
-                                    let hb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 64));
-                                    g.fill_ellipse_i(&hb, br);
-                                }
-                                g.draw_string(sym, &f_sym, &wb, RectF::from_rect(br), &sf_c);
-                            }
-                        }
-                    }
-                    IslandPayload::Bluetooth { ref name, connected, battery } => {
-                        let col = if connected { th.accent2 } else { th.text_sub };
-                        let bb = SolidBrush::new(col);
-                        g.draw_string(
-                            "ᛒ",
-                            &f_sym,
-                            &bb,
-                            RectF::new((card.x + self.s(10.0)) as f32, card.y as f32, self.s(22.0) as f32, card.height as f32),
-                            &sf_c,
-                        );
-                        let status = match (connected, battery) {
-                            (true, Some(p)) => format!("{} • ⚡ {}%", tr(lang, "Підключено", "Connected"), p),
-                            (true, None) => tr(lang, "Підключено", "Connected").to_string(),
-                            (false, _) => tr(lang, "Відключено", "Disconnected").to_string(),
-                        };
-                        let tx = card.x + self.s(34.0);
-                        let tw = card.width - self.s(46.0);
-                        g.draw_string(
-                            name,
-                            &f_pri,
-                            &wb,
-                            RectF::new(tx as f32, (card.y + self.s(5.0)) as f32, tw as f32, self.s(18.0) as f32),
-                            &sf_l,
-                        );
-                        g.draw_string(
-                            &status,
-                            &f_sub,
-                            &sub_b,
-                            RectF::new(tx as f32, (card.y + self.s(21.0)) as f32, tw as f32, self.s(15.0) as f32),
-                            &sf_l,
-                        );
-                    }
-                }
-
-                g.reset_clip();
-                let rim = Pen::new(SuiteTheme::with_alpha(th.rim_top, 165), (1.15 * self.dpi).max(1.0));
-                g.draw_path(&rim, &cp);
             }
-        }
+
+            c.pop_clip();
+            c.stroke_round_rect_solid(
+                card,
+                rad,
+                SuiteTheme::with_alpha(th.rim_top, 165),
+                (1.15 * self.dpi).max(1.0),
+            );
+        });
 
         surf.present(self.hwnd, left, top, 255);
         unsafe {

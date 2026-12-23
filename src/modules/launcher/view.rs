@@ -953,8 +953,12 @@ impl LauncherApp {
             self.suite_cfg.hotkey_pocket.mods,
             self.suite_cfg.hotkey_pocket.vk,
         );
+        let hk_spot = format_hotkey(
+            self.suite_cfg.hotkey_spotlight.mods,
+            self.suite_cfg.hotkey_spotlight.vk,
+        );
 
-        let cards: [(&str, &str, &str, &str, bool); 5] = [
+        let cards: [(&str, &str, &str, &str, bool); 6] = [
             (
                 tr(
                     lang,
@@ -1030,6 +1034,21 @@ impl LauncherApp {
                 tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_pocket,
             ),
+            (
+                tr(
+                    lang,
+                    "Aether Spotlight — Командна палітра",
+                    "Aether Spotlight — Command Palette",
+                ),
+                hk_spot.as_str(),
+                tr(
+                    lang,
+                    "Пошук програм/файлів • Tab → у Pocket",
+                    "Search apps & files • Tab → send to Pocket",
+                ),
+                tr(lang, "Відкрити", "Open"),
+                self.suite_cfg.enable_spotlight,
+            ),
         ];
 
         let mut y = r.y + self.s(56.0);
@@ -1038,8 +1057,8 @@ impl LauncherApp {
         let f_sub = Font::new("Segoe UI", 8.0);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
 
-        // Unified grouped list card for the 5 modules (12px radius, 4px grid)
-        let list_h = card_h * 5;
+        // Unified grouped list card for the 6 modules (12px radius, 4px grid)
+        let list_h = card_h * 6;
         let list_r = RectI::new(r.x, y, r.width, list_h);
         self.draw_panel_card(g, list_r, self.s(12.0));
 
@@ -1403,7 +1422,7 @@ impl LauncherApp {
         self.draw_group_label(g, r.x, y, tr(lang, "Гарячі клавіші", "Keyboard shortcuts"));
         y += self.s(24.0);
 
-        let hk_r = RectI::new(r.x, y, r.width, self.s(192.0));
+        let hk_r = RectI::new(r.x, y, r.width, self.s(236.0));
         self.draw_panel_card(g, hk_r, self.s(12.0));
         let f_hdr = Font::new("Segoe UI Semibold", 8.6);
         let hb = SolidBrush::new(pal.text_primary);
@@ -1452,6 +1471,7 @@ impl LauncherApp {
             ),
             (4usize, "Aether Pocket", self.suite_cfg.hotkey_pocket),
             (5usize, "Aether Island", self.suite_cfg.hotkey_island),
+            (6usize, "Aether Spotlight", self.suite_cfg.hotkey_spotlight),
         ];
         let cell_w = (hk_r.width - self.s(44.0)) / 2;
         for (idx, lbl, bind) in hk_defs {

@@ -193,6 +193,7 @@ impl LauncherViewModel {
             self.state.suite_cfg.hotkey_dashboard,
             self.state.suite_cfg.hotkey_pocket,
             self.state.suite_cfg.hotkey_island,
+            self.state.suite_cfg.hotkey_spotlight,
         ];
         if existing
             .iter()
@@ -225,7 +226,8 @@ impl LauncherViewModel {
             2 => self.state.suite_cfg.hotkey_widget = candidate,
             3 => self.state.suite_cfg.hotkey_dashboard = candidate,
             4 => self.state.suite_cfg.hotkey_pocket = candidate,
-            _ => self.state.suite_cfg.hotkey_island = candidate,
+            5 => self.state.suite_cfg.hotkey_island = candidate,
+            _ => self.state.suite_cfg.hotkey_spotlight = candidate,
         }
         self.state.recording_hotkey = None;
         vec![
@@ -350,6 +352,7 @@ impl LauncherViewModel {
                 self.state.suite_cfg.hotkey_dashboard = def.hotkey_dashboard;
                 self.state.suite_cfg.hotkey_pocket = def.hotkey_pocket;
                 self.state.suite_cfg.hotkey_island = def.hotkey_island;
+                self.state.suite_cfg.hotkey_spotlight = def.hotkey_spotlight;
                 self.state.recording_hotkey = None;
                 let msg = tr(
                     self.state.lang(),

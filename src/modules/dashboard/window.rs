@@ -19,12 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
     MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -43,13 +43,14 @@ use crate::modules::dashboard::model::{
 use crate::modules::dashboard::sections::{default_sections, DashboardSection};
 use crate::modules::dashboard::view::{make_tray_icon, sample_accent};
 use crate::modules::dashboard::viewmodel::{DashCmd, DashEffect, DashboardViewModel};
+use crate::services::dev_env::{kill_process_by_pid, sample_dev_env};
 use crate::services::theme_sync::{spawn_theme_ecosystem_sync, EcosystemSyncTargets};
 use crate::services::wallpaper_sync::{find_wallpaper_engine_dir, WallpaperSyncService};
 use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
     set_suite_autostart_enabled, DashboardConfig, SuiteConfig, ACT_MODULE_QUIT,
-    MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD, MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD,
-    MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MUTEX_LAUNCHER,
+    MSG_DASHBOARD_ACTION, MSG_DASHBOARD_RELOAD, MSG_DESKTOP2_TOGGLE, MSG_ISLAND_MANUAL_TRACK,
+    MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MUTEX_LAUNCHER,
 };
 use crate::sys_controls::{
     cycle_audio_output_device, fetch_weather_report, get_default_audio_device_name,
@@ -76,6 +77,7 @@ const TIMER_WE_POLL: usize = 4;
 const TIMER_WP_DEBOUNCE: usize = 5;
 const TIMER_GAUGE_ANIM: usize = 6;
 const TIMER_THEME_BROADCAST: usize = 7;
+const TIMER_CORNER_POLL: usize = 8;
 const TIMER_CORNER_DWELL: usize = 10;
 
 const WM_APP_TRAY: u32 = WM_APP + 40;
@@ -91,6 +93,8 @@ pub(super) struct HotZoneState {
     pub bounds: RectI,
     pub hit_bmp: Option<Bitmap>,
     pub tracking_mouse: bool,
+    pub corner_enter_at: Option<Instant>,
+    pub corner_triggered: bool,
 }
 
 #[allow(dead_code)]
@@ -202,6 +206,9 @@ impl DashApp {
                 }
                 DashEffect::OpenUri(uri) => {
                     shell_open_uri(uri);
+                }
+                DashEffect::OpenUrl(url) => {
+                    shell_open_uri(&url);
                 }
                 DashEffect::ResizeAndRedraw => {
                     self.resize_and_redraw_open();
@@ -480,6 +487,45 @@ impl DashApp {
         }
         self.anim_start = Instant::now();
         self.vm.state.is_animating = true;
+        if self.hot_zone.bounds.contains_pt(cursor_pos()) {
+            self.hot_zone.corner_triggered = true;
+            self.hot_zone.corner_enter_at = None;
+        }
+    }
+
+    fn poll_top_right_corner(&mut self) {
+        let pt = cursor_pos();
+        let inside = self.hot_zone.bounds.contains_pt(pt);
+        if !inside {
+            self.hot_zone.corner_enter_at = None;
+            self.hot_zone.corner_triggered = false;
+            return;
+        }
+        if self.vm.state.is_open || self.vm.state.is_animating || any_mouse_button_down() {
+            self.hot_zone.corner_enter_at = None;
+            return;
+        }
+        if self.hot_zone.corner_triggered {
+            return;
+        }
+        let now = Instant::now();
+        match self.hot_zone.corner_enter_at {
+            None => {
+                self.hot_zone.corner_enter_at = Some(now);
+            }
+            Some(entered) if now.duration_since(entered) >= Duration::from_millis(180) => {
+                if !is_fullscreen_game_or_video_active(
+                    self.hwnd,
+                    self.hot_zone.hwnd,
+                    self.vm.state.mon_bounds,
+                ) {
+                    self.hot_zone.corner_triggered = true;
+                    self.hot_zone.corner_enter_at = None;
+                    self.slide_open();
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     fn sync_gauge_anim_timer(&self) {
@@ -772,6 +818,7 @@ unsafe extern "system" fn dash_wnd_proc(
                     app.spawn_wallpaper_sync();
                 }
                 TIMER_GAUGE_ANIM => app.step_gauge_anim(),
+                TIMER_CORNER_POLL => app.poll_top_right_corner(),
                 TIMER_THEME_BROADCAST => {
                     let _ = KillTimer(hwnd, TIMER_THEME_BROADCAST);
                     broadcast_theme_sync();
@@ -997,10 +1044,7 @@ unsafe extern "system" fn dash_wnd_proc(
                     }
                     11 => {
                         app.slide_close();
-                        let d2_msg = register_window_message("WM_AETHER_DESKTOP2_TOGGLE");
-                        if d2_msg != 0 {
-                            let _ = PostMessageW(HWND_BROADCAST, d2_msg, WPARAM(0), LPARAM(0));
-                        }
+                        broadcast_msg(MSG_DESKTOP2_TOGGLE, 0);
                     }
                     12 => {
                         app.slide_close();
@@ -1028,6 +1072,9 @@ unsafe extern "system" fn dash_wnd_proc(
                     44 => app.dispatch_cmd(DashCmd::ToggleBtDrawer),
                     60..=75 => app.dispatch_cmd(DashCmd::ActivateDrawerItem((h - 60) as usize)),
                     79 => app.dispatch_cmd(DashCmd::OpenDrawerSettings),
+                    80 => app.dispatch_cmd(DashCmd::ToggleDevBar),
+                    90..=97 => app.dispatch_cmd(DashCmd::OpenDevPort((h - 90) as usize)),
+                    100..=107 => app.dispatch_cmd(DashCmd::KillDevPort((h - 100) as usize)),
                     _ => {}
                 }
             });
@@ -1235,7 +1282,7 @@ pub fn run() {
         let hz_bounds = RectI::new(mon.right() - hz_w, mon.y, hz_w, hz_h);
         let hz_title = to_wide("");
         let hz_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             PCWSTR(hz_cls.as_ptr()),
             PCWSTR(hz_title.as_ptr()),
             WS_POPUP,
@@ -1297,6 +1344,7 @@ pub fn run() {
             while let Ok(cmd) = worker_rx.recv() {
                 let mut wifi_list = None;
                 let mut bt_list = None;
+                let mut dev_env = None;
                 match &cmd {
                     WorkerCmd::SetVol(v) => {
                         set_master_volume(*v);
@@ -1349,11 +1397,20 @@ pub fn run() {
                         std::thread::sleep(Duration::from_millis(350));
                         bt_list = Some(list_bluetooth_devices());
                     }
+                    WorkerCmd::ScanDevEnv => {
+                        dev_env = Some(sample_dev_env());
+                    }
+                    WorkerCmd::KillDevPid(pid) => {
+                        let _ = kill_process_by_pid(*pid);
+                        std::thread::sleep(Duration::from_millis(180));
+                        dev_env = Some(sample_dev_env());
+                    }
                     WorkerCmd::Sample { .. } => {
                         sample_tick = sample_tick.wrapping_add(1);
                         if sample_tick % 3 == 1 {
                             last_radios = get_radios_state();
                             last_audio = get_default_audio_device_name();
+                            dev_env = Some(sample_dev_env());
                         }
                         if sample_tick % 5 == 1 {
                             bt_list = Some(list_bluetooth_devices());
@@ -1387,6 +1444,7 @@ pub fn run() {
                         audio_device: last_audio.clone(),
                         wifi_list,
                         bt_list,
+                        dev_env,
                     });
                 }
                 let target = HWND(hwnd_val as *mut std::ffi::c_void);
@@ -1415,6 +1473,8 @@ pub fn run() {
                 bounds: hz_bounds,
                 hit_bmp,
                 tracking_mouse: false,
+                corner_enter_at: None,
+                corner_triggered: false,
             },
             _tray: tray,
             anim_start: Instant::now(),
@@ -1444,6 +1504,7 @@ pub fn run() {
             *cell.borrow_mut() = Some(app);
         });
 
+        let _ = SetTimer(hwnd, TIMER_CORNER_POLL, 85, None);
         let _ = SetTimer(hwnd, TIMER_WEATHER, 20 * 60 * 1000, None);
         if we_dir.is_some() {
             let _ = SetTimer(hwnd, TIMER_WE_POLL, 5000, None);

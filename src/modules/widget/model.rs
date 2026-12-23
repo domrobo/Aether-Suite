@@ -141,6 +141,8 @@ pub struct WidgetState {
     pub marquee_wait: i32,
 
     pub is_auto_hidden_by_app: bool,
+    /// Temporary on-top override triggered by `Alt + M` or Launcher Open when `always_on_top` is false.
+    pub peek_on_top: bool,
 }
 
 impl WidgetState {
@@ -186,6 +188,7 @@ impl WidgetState {
             marquee_offset: 0.0,
             marquee_wait: 45,
             is_auto_hidden_by_app: false,
+            peek_on_top: false,
         }
     }
 }

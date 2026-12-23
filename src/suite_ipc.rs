@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -18,11 +18,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST};
 
 use crate::win_utils::{
-    exe_dir, exe_path_string, reg_read_hkcu_string, register_window_message, to_wide,
-    unix_millis_stamp, user_desktop_dir,
+    exe_dir, exe_path_string, post_to_aether_windows, reg_read_hkcu_string,
+    register_window_message, to_wide, unix_millis_stamp, user_desktop_dir,
 };
 
 pub const SUITE_RUN_VALUE_NAME: &str = "AetherSuite";
@@ -40,6 +39,7 @@ pub const MUTEX_WIDGET: &str = "Local\\AetherMediaWidgetMutex";
 pub const MUTEX_DASHBOARD: &str = "Local\\AetherDashboardMutex";
 pub const MUTEX_ISLAND: &str = "Local\\AetherIslandMutex";
 pub const MUTEX_POCKET: &str = "Local\\AetherPocketMutex";
+pub const MUTEX_SPOTLIGHT: &str = "Local\\AetherSpotlightMutex";
 
 // IPC Window Message Names
 pub const MSG_LAUNCHER_SHOW: &str = "WM_AETHER_SUITE_LAUNCHER_SHOW";
@@ -68,11 +68,17 @@ pub const MSG_POCKET_TOGGLE: &str = "WM_AETHER_POCKET_TOGGLE";
 pub const MSG_POCKET_RELOAD: &str = "WM_AETHER_POCKET_RELOAD";
 pub const MSG_POCKET_ACTION: &str = "WM_AETHER_POCKET_ACTION";
 
+pub const MSG_SPOTLIGHT_TOGGLE: &str = "WM_AETHER_SPOTLIGHT_TOGGLE";
+pub const MSG_SPOTLIGHT_RELOAD: &str = "WM_AETHER_SPOTLIGHT_RELOAD";
+pub const MSG_SPOTLIGHT_ACTION: &str = "WM_AETHER_SPOTLIGHT_ACTION";
+
 // Action WPARAM codes
 pub const ACT_D2_RESTORE_BASELINE: usize = 1;
 pub const ACT_D2_SAVE_BASELINE: usize = 2;
 pub const ACT_D2_RESYNC: usize = 3;
 pub const ACT_WIDGET_RESET_POS: usize = 1;
+pub const ACT_WIDGET_SHOW_PEEK: usize = 2;
+pub const ACT_POCKET_INGEST_INBOX: usize = 10;
 pub const ACT_MODULE_QUIT: usize = 99;
 
 // --- Shared Config Structs ---
@@ -98,6 +104,7 @@ pub struct SuiteConfig {
     pub enable_dashboard: bool,
     pub enable_island: bool,
     pub enable_pocket: bool,
+    pub enable_spotlight: bool,
     pub launcher_hotkey_alt_a: bool,
     /// UI language: `"uk"` (Ukrainian) or `"en-GB"` (British English)
     pub language: String,
@@ -126,6 +133,7 @@ pub struct SuiteConfig {
     pub hotkey_dashboard: HotkeyBinding,
     pub hotkey_pocket: HotkeyBinding,
     pub hotkey_island: HotkeyBinding,
+    pub hotkey_spotlight: HotkeyBinding,
 }
 
 impl Default for SuiteConfig {
@@ -136,6 +144,7 @@ impl Default for SuiteConfig {
             enable_dashboard: true,
             enable_island: true,
             enable_pocket: true,
+            enable_spotlight: true,
             launcher_hotkey_alt_a: true,
             language: "uk".to_string(),
             target_monitor: 0,
@@ -156,6 +165,7 @@ impl Default for SuiteConfig {
             hotkey_dashboard: HotkeyBinding::new(0x0001, 0x53), // Alt + S
             hotkey_pocket: HotkeyBinding::new(0x0001, 0x50),   // Alt + P
             hotkey_island: HotkeyBinding::new(0x0001, 0x49),   // Alt + I
+            hotkey_spotlight: HotkeyBinding::new(0x0001, 0x20), // Alt + Space
         }
     }
 }
@@ -294,6 +304,7 @@ pub fn default_dashboard_blocks() -> Vec<DashBlockCfg> {
         "telemetry",
         "sliders",
         "toggles",
+        "devbar",
         "actions",
         "themes",
     ]
@@ -427,9 +438,7 @@ impl SuiteProfile {
 pub fn broadcast_msg(msg_name: &str, wparam: usize) {
     let id = register_window_message(msg_name);
     if id != 0 {
-        unsafe {
-            let _ = PostMessageW(HWND_BROADCAST, id, WPARAM(wparam), LPARAM(0));
-        }
+        post_to_aether_windows(id, wparam, 0);
     }
 }
 
@@ -441,6 +450,7 @@ pub fn broadcast_suite_reload_all() {
     broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
     broadcast_msg(MSG_ISLAND_RELOAD, 0);
     broadcast_msg(MSG_POCKET_RELOAD, 0);
+    broadcast_msg(MSG_SPOTLIGHT_RELOAD, 0);
 }
 
 pub fn open_launcher_window() {
@@ -472,11 +482,13 @@ pub enum SuiteModule {
     Dashboard,
     Island,
     Pocket,
+    Spotlight,
 }
 
 /// Per-module spawn timestamp (ms) preventing duplicate rapid spawns before the new
 /// process/thread reaches `CreateMutexW`.
-static MODULE_SPAWN_STAMP_MS: [AtomicU64; 5] = [
+static MODULE_SPAWN_STAMP_MS: [AtomicU64; 6] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -492,6 +504,7 @@ impl SuiteModule {
             Self::Dashboard => 2,
             Self::Island => 3,
             Self::Pocket => 4,
+            Self::Spotlight => 5,
         }
     }
 
@@ -502,6 +515,7 @@ impl SuiteModule {
             Self::Dashboard => "dashboard",
             Self::Island => "island",
             Self::Pocket => "pocket",
+            Self::Spotlight => "spotlight",
         }
     }
 
@@ -512,6 +526,7 @@ impl SuiteModule {
             Self::Dashboard => MUTEX_DASHBOARD,
             Self::Island => MUTEX_ISLAND,
             Self::Pocket => MUTEX_POCKET,
+            Self::Spotlight => MUTEX_SPOTLIGHT,
         }
     }
 
@@ -522,6 +537,7 @@ impl SuiteModule {
             Self::Dashboard => MSG_DASHBOARD_ACTION,
             Self::Island => MSG_ISLAND_ACTION,
             Self::Pocket => MSG_POCKET_ACTION,
+            Self::Spotlight => MSG_SPOTLIGHT_ACTION,
         }
     }
 
@@ -532,6 +548,7 @@ impl SuiteModule {
             Self::Dashboard => MSG_DASHBOARD_TOGGLE,
             Self::Island => MSG_ISLAND_TOGGLE,
             Self::Pocket => MSG_POCKET_TOGGLE,
+            Self::Spotlight => MSG_SPOTLIGHT_TOGGLE,
         }
     }
 
@@ -565,6 +582,7 @@ impl SuiteModule {
                 Self::Dashboard => crate::modules::dashboard::run(),
                 Self::Island => crate::modules::island::run(),
                 Self::Pocket => crate::modules::pocket::run(),
+                Self::Spotlight => crate::modules::spotlight::run(),
             });
         } else if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(&exe)
@@ -593,12 +611,7 @@ impl SuiteModule {
                 });
             }
         } else if matches!(self, Self::Widget) {
-            let mut wc = WidgetConfig::load();
-            if wc.is_hidden {
-                wc.is_hidden = false;
-                wc.save();
-            }
-            broadcast_msg(MSG_WIDGET_RELOAD, 0);
+            broadcast_msg(MSG_WIDGET_ACTION, ACT_WIDGET_SHOW_PEEK);
         } else {
             broadcast_msg(self.toggle_msg_name(), 0);
         }
@@ -612,6 +625,7 @@ pub fn sync_modules_with_config(cfg: &SuiteConfig) {
         (SuiteModule::Dashboard, cfg.enable_dashboard),
         (SuiteModule::Island, cfg.enable_island),
         (SuiteModule::Pocket, cfg.enable_pocket),
+        (SuiteModule::Spotlight, cfg.enable_spotlight),
     ] {
         if en {
             m.start();
@@ -627,6 +641,7 @@ pub fn stop_all_modules() {
     SuiteModule::Dashboard.stop();
     SuiteModule::Island.stop();
     SuiteModule::Pocket.stop();
+    SuiteModule::Spotlight.stop();
 }
 
 /// Waits up to `max_wait_ms` for all running suite modules to release their single-instance mutexes.
@@ -638,6 +653,7 @@ pub fn wait_all_modules_stopped(max_wait_ms: u64) {
         SuiteModule::Dashboard,
         SuiteModule::Island,
         SuiteModule::Pocket,
+        SuiteModule::Spotlight,
     ];
     while std::time::Instant::now() < deadline {
         if all.iter().all(|m| !m.is_running()) {

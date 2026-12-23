@@ -960,6 +960,52 @@ impl Bitmap {
             GdipSaveImageToFile(self.as_image_ptr(), wide.as_ptr(), &CLSID_JPEG_ENCODER, null()) == 0
         }
     }
+
+    /// Saves the bitmap as JPEG with explicit compression quality (`1..=100`).
+    pub fn save_jpeg_quality(&self, path: &Path, quality: u32) -> bool {
+        #[repr(C)]
+        struct EncoderParameter {
+            guid: GUID,
+            number_of_values: u32,
+            value_type: u32,
+            value: *const c_void,
+        }
+        #[repr(C)]
+        struct EncoderParameters {
+            count: u32,
+            parameter: [EncoderParameter; 1],
+        }
+        const ENCODER_QUALITY_GUID: GUID = GUID {
+            data1: 0x1D5B_E4B5,
+            data2: 0xFA4A,
+            data3: 0x452D,
+            data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let q: u32 = quality.clamp(1, 100);
+        let params = EncoderParameters {
+            count: 1,
+            parameter: [EncoderParameter {
+                guid: ENCODER_QUALITY_GUID,
+                number_of_values: 1,
+                value_type: 4, // EncoderParameterValueTypeLong
+                value: &q as *const u32 as *const c_void,
+            }],
+        };
+        unsafe {
+            GdipSaveImageToFile(
+                self.as_image_ptr(),
+                wide.as_ptr(),
+                &CLSID_JPEG_ENCODER,
+                &params as *const EncoderParameters as *const c_void,
+            ) == 0
+        }
+    }
 }
 
 impl Drop for Bitmap {
@@ -1812,6 +1858,12 @@ impl LayeredSurface {
 
     pub fn height(&self) -> i32 {
         self.height
+    }
+
+    /// Underlying memory DC backed by the top-down 32bpp premultiplied BGRA DIBSection.
+    /// Used by `Direct2DCanvas` (`ID2D1DCRenderTarget::BindDC`) for hardware-accelerated rendering.
+    pub fn hdc(&self) -> HDC {
+        self.mem_dc
     }
 
     /// Direct read-only view of the persistent 32bpp premultiplied BGRA DIBSection pixels.

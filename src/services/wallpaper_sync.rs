@@ -10,7 +10,7 @@ use windows::Foundation::{AsyncActionCompletedHandler, AsyncStatus, IAsyncAction
 use windows::Storage::StorageFile;
 use windows::System::UserProfile::LockScreen;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::gdip::{Bitmap, Graphics, RectI, SMOOTHING_HIGH_QUALITY};
@@ -467,9 +467,7 @@ impl WallpaperSyncService {
         let hwnd_val = notify_hwnd.0 as isize;
 
         std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             if let Some(active_file) = read_active_wallpaper_file_from_config(&cfg_path, mon_idx) {
                 let changed = if let Ok(mut prev) = last_wp.lock() {
                     let diff = !prev.eq_ignore_ascii_case(&active_file);
@@ -527,6 +525,11 @@ impl WallpaperSyncService {
             }
             if let Ok(mut b) = busy_flag.lock() {
                 *b = false;
+            }
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         });
     }

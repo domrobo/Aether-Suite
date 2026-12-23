@@ -5,6 +5,7 @@ use std::time::Instant;
 use crate::ecosystem::{BtDevice, WifiNetwork};
 use crate::gdip::{Color, PointI, RectI};
 use crate::i18n::Lang;
+use crate::services::dev_env::DevEnvSnapshot;
 use crate::smtc::MediaSnapshot;
 use crate::suite_ipc::{DashboardConfig, SuiteConfig};
 use crate::sys_controls::{RadioSnapshot, WeatherReport};
@@ -44,6 +45,7 @@ pub struct LiveSample {
     pub audio_device: String,
     pub wifi_list: Option<Vec<WifiNetwork>>,
     pub bt_list: Option<Vec<BtDevice>>,
+    pub dev_env: Option<DevEnvSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub enum WorkerCmd {
     ConnectWifi { ssid: String, disconnect: bool },
     ScanBt,
     ToggleBtDev { address: u64, connect: bool },
+    ScanDevEnv,
+    KillDevPid(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +88,9 @@ pub struct DashHitMap {
     pub r_sys_expand: [RectI; 2],
     pub r_drawer_items: Vec<RectI>,
     pub r_drawer_settings: RectI,
+    pub r_dev_toggle: RectI,
+    pub r_dev_open: Vec<RectI>,
+    pub r_dev_kill: Vec<RectI>,
     pub r_actions: [RectI; 4],
     pub r_themes: [RectI; 6],
 }
@@ -104,6 +111,9 @@ impl DashHitMap {
         self.r_sys_expand = [RectI::empty(); 2];
         self.r_drawer_items.clear();
         self.r_drawer_settings = RectI::empty();
+        self.r_dev_toggle = RectI::empty();
+        self.r_dev_open.clear();
+        self.r_dev_kill.clear();
         self.r_actions = [RectI::empty(); 4];
         self.r_themes = [RectI::empty(); 6];
     }
@@ -159,6 +169,19 @@ impl DashHitMap {
         }
         if !self.r_drawer_settings.is_empty() && self.r_drawer_settings.contains_pt(pt) {
             return 79;
+        }
+        if !self.r_dev_toggle.is_empty() && self.r_dev_toggle.contains_pt(pt) {
+            return 80;
+        }
+        for (i, rr) in self.r_dev_open.iter().enumerate() {
+            if rr.contains_pt(pt) {
+                return 90 + i as i32;
+            }
+        }
+        for (i, rr) in self.r_dev_kill.iter().enumerate() {
+            if rr.contains_pt(pt) {
+                return 100 + i as i32;
+            }
         }
         for i in 0..4 {
             if self.r_actions[i].contains_pt(pt) {
@@ -226,6 +249,8 @@ pub struct DashboardState {
     pub drawer: DrawerState,
     pub wifi_networks: Vec<WifiNetwork>,
     pub bt_devices: Vec<BtDevice>,
+    pub dev_env: DevEnvSnapshot,
+    pub dev_expanded: bool,
 
     pub hover_id: i32,
     pub drag_slider: i32,
@@ -294,6 +319,8 @@ impl DashboardState {
             drawer: DrawerState::Closed,
             wifi_networks: Vec::new(),
             bt_devices: Vec::new(),
+            dev_env: DevEnvSnapshot::default(),
+            dev_expanded: false,
             hover_id: 0,
             drag_slider: 0,
         }

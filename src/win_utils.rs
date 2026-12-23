@@ -15,7 +15,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -53,17 +54,18 @@ use windows::Win32::UI::Shell::{
     SHBindToParent, SHFileOperationW, SHGetFolderPathW, SHParseDisplayName,
     SHQueryUserNotificationState, ShellExecuteW, CMF_NORMAL, CMINVOKECOMMANDINFO,
     CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_DESKTOPDIRECTORY, CSIDL_MYPICTURES, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
-    SendMessageW, SetForegroundWindow, SetProcessDPIAware, SystemParametersInfoW, TrackPopupMenu,
-    GWL_EXSTYLE, HWND_BROADCAST, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetProcessDPIAware,
+    SystemParametersInfoW, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 use crate::gdip::{Bitmap, Graphics, PointI, RectI};
@@ -656,6 +658,68 @@ impl FrostedBackdrop {
         true
     }
 
+    /// Draws the blurred monitor backdrop onto any `Canvas` (`Direct2DCanvas` or `GdiPlusCanvas`),
+    /// aligned to `screen_rect` inside `dst_in_win` with opacity `alpha`.
+    pub fn draw_aligned_alpha_canvas(
+        &mut self,
+        c: &mut dyn crate::render::Canvas,
+        dst_in_win: RectI,
+        screen_rect: RectI,
+        strength: u8,
+        alpha: f32,
+    ) -> bool {
+        if alpha <= 0.005
+            || !self.has_capture()
+            || self.mon_bounds.width <= 0
+            || self.mon_bounds.height <= 0
+            || dst_in_win.width <= 0
+            || dst_in_win.height <= 0
+            || screen_rect.width <= 0
+            || screen_rect.height <= 0
+        {
+            return false;
+        }
+        let mon = self.mon_bounds;
+        let w = self.w;
+        let h = self.h;
+        let Some(bmp) = self.ensure_blurred(strength) else {
+            return false;
+        };
+
+        let il = screen_rect.x.max(mon.x);
+        let it = screen_rect.y.max(mon.y);
+        let ir = screen_rect.right().min(mon.right());
+        let ib = screen_rect.bottom().min(mon.bottom());
+        if ir <= il || ib <= it {
+            return false;
+        }
+
+        let scale_dx = dst_in_win.width as f64 / screen_rect.width as f64;
+        let scale_dy = dst_in_win.height as f64 / screen_rect.height as f64;
+        let dx = dst_in_win.x as f32 + ((il - screen_rect.x) as f64 * scale_dx) as f32;
+        let dy = dst_in_win.y as f32 + ((it - screen_rect.y) as f64 * scale_dy) as f32;
+        let dw = ((ir - il) as f64 * scale_dx).max(1.0) as f32;
+        let dh = ((ib - it) as f64 * scale_dy).max(1.0) as f32;
+
+        let sx = (((il - mon.x) as f64 / mon.width as f64) * w as f64).floor() as i32;
+        let sy = (((it - mon.y) as f64 / mon.height as f64) * h as f64).floor() as i32;
+        let sx2 = (((ir - mon.x) as f64 / mon.width as f64) * w as f64).ceil() as i32;
+        let sy2 = (((ib - mon.y) as f64 / mon.height as f64) * h as f64).ceil() as i32;
+
+        let sx = sx.clamp(0, w - 1);
+        let sy = sy.clamp(0, h - 1);
+        let sw = (sx2.clamp(sx + 1, w) - sx).max(1);
+        let sh = (sy2.clamp(sy + 1, h) - sy).max(1);
+
+        c.draw_bitmap(
+            bmp,
+            crate::gdip::RectF::new(dx, dy, dw, dh),
+            Some(crate::gdip::RectF::new(sx as f32, sy as f32, sw as f32, sh as f32)),
+            alpha,
+        );
+        true
+    }
+
     /// Pre-warms the blurred backdrop buffer for `strength` so subsequent drag composites
     /// run in sub-millisecond time without triggering a box-blur pass on the first frame.
     pub fn prewarm_blur(&mut self, strength: u8) -> bool {
@@ -928,12 +992,49 @@ pub fn acquire_single_instance(mutex_name: &str, toggle_msg_name: &str) -> Optio
         let handle = CreateMutexW(None, true, PCWSTR(mtx_w.as_ptr())).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if toggle_msg != 0 {
-                let _ = PostMessageW(HWND_BROADCAST, toggle_msg, WPARAM(0), LPARAM(0));
+                post_to_aether_windows(toggle_msg, 0, 0);
             }
             let _ = CloseHandle(handle);
             return None;
         }
         Some(SingleInstanceGuard { handle, toggle_msg })
+    }
+}
+
+/// Posts a window message ONLY to top-level windows belonging to Aether Suite
+/// (whose Win32 class name starts with `"Aether"`), avoiding `HWND_BROADCAST` pollution
+/// across unrelated Windows shell or third-party application windows.
+pub fn post_to_aether_windows(msg: u32, wparam: usize, lparam: isize) {
+    if msg == 0 {
+        return;
+    }
+    struct Ctx {
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf);
+        if n >= 6 {
+            // Fast UTF-16 prefix check for "Aether"
+            const PREFIX: [u16; 6] = [
+                'A' as u16, 'e' as u16, 't' as u16, 'h' as u16, 'e' as u16, 'r' as u16,
+            ];
+            if buf[..6] == PREFIX {
+                let ctx = &*(lp.0 as *const Ctx);
+                let _ = PostMessageW(hwnd, ctx.msg, ctx.wparam, ctx.lparam);
+            }
+        }
+        BOOL(1)
+    }
+    let ctx = Ctx {
+        msg,
+        wparam: WPARAM(wparam),
+        lparam: LPARAM(lparam),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&ctx as *const Ctx as isize));
     }
 }
 
@@ -1130,27 +1231,59 @@ pub fn is_widget_area_clear(self_hwnd: HWND, card_screen_rect: RectI) -> bool {
 pub fn is_fullscreen_game_or_video_active(ignore1: HWND, ignore2: HWND, mon: RectI) -> bool {
     unsafe {
         if let Ok(quns) = SHQueryUserNotificationState() {
-            if quns == QUNS_BUSY
-                || quns == QUNS_RUNNING_D3D_FULL_SCREEN
-                || quns == QUNS_PRESENTATION_MODE
-            {
+            // Only exclusive D3D fullscreen or presentation mode — never QUNS_BUSY, which Windows
+            // also reports for normal maximized windows with auto-hide taskbar or Wallpaper Engine.
+            if quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE {
                 return true;
             }
         }
 
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == ignore1 || fg == ignore2 {
+        if fg.0.is_null()
+            || fg == ignore1
+            || fg == ignore2
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+        {
             return false;
         }
         let cls = window_class_name(fg);
-        if matches!(
-            cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
+        if cls.starts_with("Aether")
+            || matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "DV2ControlHost"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "TaskListThumbnailWnd"
+                    | "NotifyIconOverflowWindow"
+            )
+        {
             return false;
         }
+
+        // Standard maximized desktop windows (browser, IDE, Explorer, etc.) have a title bar or
+        // sizing frame even when the taskbar is set to auto-hide; true fullscreen games and F11 /
+        // HTML5 fullscreen videos strip standard window chrome.
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if IsZoomed(fg).as_bool()
+            && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0)
+        {
+            return false;
+        }
+
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
+        let got_bounds = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(fg, &mut r).is_ok();
+        if !got_bounds {
             return false;
         }
         r.left <= mon.left() + 2
@@ -1505,7 +1638,6 @@ pub fn shell_launch_item(path: &str, as_admin: bool) {
         return;
     }
     unsafe {
-        let verb = to_wide(if as_admin { "runas" } else { "open" });
         let file = to_wide(path);
         let work_dir = Path::new(path)
             .parent()
@@ -1515,14 +1647,39 @@ pub fn shell_launch_item(path: &str, as_admin: bool) {
             .as_ref()
             .map(|w| PCWSTR(w.as_ptr()))
             .unwrap_or(PCWSTR::null());
-        let _ = ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
-            dir_ptr,
-            SW_SHOWNORMAL,
-        );
+        if as_admin {
+            let verb = to_wide("runas");
+            let _ = ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                dir_ptr,
+                SW_SHOWNORMAL,
+            );
+        } else {
+            // Use the default Shell verb (NULL) first to match Explorer double-click for files,
+            // folders, .lnk shortcuts, and UWP/Store associations; fall back to explicit "open".
+            let res = ShellExecuteW(
+                HWND::default(),
+                PCWSTR::null(),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                dir_ptr,
+                SW_SHOWNORMAL,
+            );
+            if (res.0 as isize) <= 32 {
+                let verb = to_wide("open");
+                let _ = ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(file.as_ptr()),
+                    PCWSTR::null(),
+                    dir_ptr,
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
     }
 }
 

@@ -254,6 +254,7 @@ impl LauncherApp {
             SuiteModule::Dashboard.is_running(),
             SuiteModule::Island.is_running(),
             SuiteModule::Pocket.is_running(),
+            SuiteModule::Spotlight.is_running(),
         ];
         let auto = is_suite_autostart_enabled();
         let changed = next != self.vm.state.mod_alive || auto != self.vm.state.autostart_on;
@@ -877,7 +878,8 @@ impl LauncherApp {
                     1 => SuiteModule::Widget,
                     2 => SuiteModule::Dashboard,
                     3 => SuiteModule::Island,
-                    _ => SuiteModule::Pocket,
+                    4 => SuiteModule::Pocket,
+                    _ => SuiteModule::Spotlight,
                 };
                 let turn_on = !self.vm.state.mod_alive[idx];
                 match idx {
@@ -885,7 +887,8 @@ impl LauncherApp {
                     1 => self.vm.state.suite_cfg.enable_widget = turn_on,
                     2 => self.vm.state.suite_cfg.enable_dashboard = turn_on,
                     3 => self.vm.state.suite_cfg.enable_island = turn_on,
-                    _ => self.vm.state.suite_cfg.enable_pocket = turn_on,
+                    4 => self.vm.state.suite_cfg.enable_pocket = turn_on,
+                    _ => self.vm.state.suite_cfg.enable_spotlight = turn_on,
                 }
                 self.suite_store.save(&self.vm.state.suite_cfg);
                 if turn_on {
@@ -902,14 +905,16 @@ impl LauncherApp {
                     1 => SuiteModule::Widget,
                     2 => SuiteModule::Dashboard,
                     3 => SuiteModule::Island,
-                    _ => SuiteModule::Pocket,
+                    4 => SuiteModule::Pocket,
+                    _ => SuiteModule::Spotlight,
                 };
                 match idx {
                     0 => self.vm.state.suite_cfg.enable_desktop2 = true,
                     1 => self.vm.state.suite_cfg.enable_widget = true,
                     2 => self.vm.state.suite_cfg.enable_dashboard = true,
                     3 => self.vm.state.suite_cfg.enable_island = true,
-                    _ => self.vm.state.suite_cfg.enable_pocket = true,
+                    4 => self.vm.state.suite_cfg.enable_pocket = true,
+                    _ => self.vm.state.suite_cfg.enable_spotlight = true,
                 }
                 self.suite_store.save(&self.vm.state.suite_cfg);
                 self.vm.state.mod_alive[idx] = true;

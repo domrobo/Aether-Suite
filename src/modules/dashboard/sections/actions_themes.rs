@@ -1,15 +1,13 @@
 //! Quick Action tiles (`actions`) and 6-theme switcher (`themes`) `DashboardSection`s.
 
-use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen, PointI, RectF, RectI,
-    SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
-};
+use crate::gdip::{Color, PointF, RectF, RectI};
 use crate::i18n::tr;
 use crate::modules::dashboard::model::DashHitMap;
 use crate::modules::dashboard::sections::{DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::render::{Brush, Canvas, CanvasExt, TextAlign, TextStyle};
 use crate::theme::SuiteTheme;
-use crate::ui_icons::{draw_line_icon, LineIcon};
+use crate::ui_icons::{draw_line_icon_canvas, LineIcon};
 use crate::win_utils::scale;
 
 pub struct QuickActionsSection;
@@ -25,7 +23,7 @@ impl DashboardSection for QuickActionsSection {
 
     fn render(
         &self,
-        g: &Graphics,
+        c: &mut dyn Canvas,
         rect: RectI,
         ctx: &SectionRenderCtx<'_>,
         hits: &mut DashHitMap,
@@ -49,21 +47,25 @@ impl DashboardSection for QuickActionsSection {
         let gap = s(8.0);
         let tw = (r.width - gap * 3) / 4;
 
-        let f_l = Font::new("Segoe UI", 8.0);
-        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-        let lb = SolidBrush::new(Color::argb(220, 232, 236, 244));
+        let st_l = TextStyle::centered("Segoe UI", 8.0);
+        let col_lbl = Color::argb(220, 232, 236, 244);
 
         for i in 0..4 {
             let tile = RectI::new(r.x + (i as i32) * (tw + gap), r.y, tw, r.height);
             hits.r_actions[i] = tile;
             let hov = st.hover_id == (10 + i as i32);
 
-            if let Some(tp) = GraphicsPath::round_rect(tile, s(12.0)) {
-                let bg = SolidBrush::new(Color::argb(if hov { 48 } else { 24 }, 255, 255, 255));
-                g.fill_path(&bg, &tp);
-                let rim = Pen::new(Color::argb(if hov { 82 } else { 32 }, 255, 255, 255), 1.0);
-                g.draw_path(&rim, &tp);
-            }
+            c.fill_round_rect_solid(
+                tile,
+                s(12.0),
+                Color::argb(if hov { 48 } else { 24 }, 255, 255, 255),
+            );
+            c.stroke_round_rect_solid(
+                tile,
+                s(12.0),
+                Color::argb(if hov { 82 } else { 32 }, 255, 255, 255),
+                1.0,
+            );
 
             let ico_sz = s(18.0);
             let ico_r = RectI::new(
@@ -72,24 +74,27 @@ impl DashboardSection for QuickActionsSection {
                 ico_sz,
                 ico_sz,
             );
-            draw_line_icon(
-                g,
+            draw_line_icon_canvas(
+                c,
                 ICONS[i],
                 ico_r,
-                if hov { Color::WHITE } else { Color::rgb(232, 236, 244) },
+                if hov {
+                    Color::WHITE
+                } else {
+                    Color::rgb(232, 236, 244)
+                },
                 st.dpi,
             );
-            g.draw_string(
+            c.draw_text(
                 labels[i],
-                &f_l,
-                &lb,
+                &st_l,
+                col_lbl,
                 RectF::new(
                     tile.x as f32,
                     (tile.y + s(40.0)) as f32,
                     tile.width as f32,
                     s(18.0) as f32,
                 ),
-                &sf_c,
             );
         }
     }
@@ -108,7 +113,7 @@ impl DashboardSection for ThemesSection {
 
     fn render(
         &self,
-        g: &Graphics,
+        c: &mut dyn Canvas,
         rect: RectI,
         ctx: &SectionRenderCtx<'_>,
         hits: &mut DashHitMap,
@@ -119,21 +124,25 @@ impl DashboardSection for ThemesSection {
         let s = |v: f32| scale(v, dpi);
         let r = RectI::new(rect.x, rect.y, rect.width, s(26.0));
 
-        let f = Font::new("Segoe UI Semibold", 7.8);
-        let tb = SolidBrush::new(th.text_sub);
-        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let st_f = TextStyle::new(
+            "Segoe UI Semibold",
+            7.8,
+            TextAlign::Near,
+            TextAlign::Center,
+            true,
+            false,
+        );
         let lang = st.lang();
         let theme_name = if st.cfg.theme_index == 0 {
             tr(lang, "Авто (шпалери)", "Auto (Wallpaper)")
         } else {
             th.name
         };
-        g.draw_string(
+        c.draw_text(
             &format!("{}: {}", tr(lang, "Тема", "Theme"), theme_name),
-            &f,
-            &tb,
+            &st_f,
+            th.text_sub,
             RectF::new((r.x + s(4.0)) as f32, r.y as f32, s(175.0) as f32, r.height as f32),
-            &sf_l,
         );
 
         let dot_d = s(15.0);
@@ -157,45 +166,45 @@ impl DashboardSection for ThemesSection {
             if i == 0 {
                 let c1 = SuiteTheme::with_alpha(st.themes[0].accent1, 255);
                 let c2 = SuiteTheme::with_alpha(st.themes[0].accent2, 255);
-                let cb = LinearGradientBrush::new_i(
-                    PointI::new(dr.x, dr.y),
-                    PointI::new(dr.right(), dr.bottom()),
-                    c1,
-                    c2,
+                let stops = [(0.0, c1), (1.0, c2)];
+                c.fill_ellipse(
+                    RectF::from_rect(dr),
+                    &Brush::Linear {
+                        p0: PointF::new(dr.x as f32, dr.y as f32),
+                        p1: PointF::new(dr.right() as f32, dr.bottom() as f32),
+                        stops: &stops,
+                    },
                 );
-                g.fill_ellipse_i(&cb, dr);
             } else {
-                let cb = SolidBrush::new(st.themes[i].swatch_color);
-                g.fill_ellipse_i(&cb, dr);
+                c.fill_ellipse_solid(dr, st.themes[i].swatch_color);
             }
 
             if active {
-                let ap = Pen::new(Color::WHITE, (1.8 * dpi).max(1.2));
                 let off = 2.2 * dpi;
-                g.draw_ellipse_f(
-                    &ap,
+                c.stroke_ellipse(
                     RectF::new(
                         dr.x as f32 - off,
                         dr.y as f32 - off,
                         dr.width as f32 + off * 2.0,
                         dr.height as f32 + off * 2.0,
                     ),
+                    &Brush::Solid(Color::WHITE),
+                    (1.8 * dpi).max(1.2),
                 );
             } else if hov {
-                let hp = Pen::new(Color::argb(165, 255, 255, 255), (1.2 * dpi).max(1.0));
                 let off = 1.2 * dpi;
-                g.draw_ellipse_f(
-                    &hp,
+                c.stroke_ellipse(
                     RectF::new(
                         dr.x as f32 - off,
                         dr.y as f32 - off,
                         dr.width as f32 + off * 2.0,
                         dr.height as f32 + off * 2.0,
                     ),
+                    &Brush::Solid(Color::argb(165, 255, 255, 255)),
+                    (1.2 * dpi).max(1.0),
                 );
             } else {
-                let bp = Pen::new(Color::argb(80, 255, 255, 255), 1.0);
-                g.draw_ellipse_i(&bp, dr);
+                c.stroke_ellipse_solid(dr, Color::argb(80, 255, 255, 255), 1.0);
             }
         }
     }

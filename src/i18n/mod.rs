@@ -430,6 +430,11 @@ pub fn dash_block_title(lang: Lang, id: &str) -> &'static str {
         "telemetry" => tr(lang, "Кільця CPU / RAM / Батарея", "CPU / RAM / Battery Rings"),
         "sliders" => tr(lang, "Гучність і яскравість", "Volume & Brightness"),
         "toggles" => tr(lang, "Wi-Fi, Bluetooth і Аудіо", "Wi-Fi, Bluetooth & Audio"),
+        "devbar" => tr(
+            lang,
+            "Dev Quick Bar (порти / Docker / WSL)",
+            "Dev Quick Bar (Ports / Docker / WSL)",
+        ),
         "actions" => tr(lang, "Швидкі дії", "Quick Actions"),
         "themes" => tr(lang, "Палітра тем", "Theme Palette"),
         _ => tr(lang, "Секція", "Section"),

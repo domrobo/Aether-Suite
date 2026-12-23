@@ -24,11 +24,14 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use crate::gdip::Color;
+use crate::services::preview::zip_deflate::{
+    zip_extract_entry_from_file_with_entries, zip_list_entries_from_file,
+};
 use crate::services::theme_sync::{
     sync_vscode_accent, sync_windows_dwm, sync_windows_terminal, SyncPalette,
 };
-use crate::suite_ipc::{broadcast_msg, MSG_SUITE_QUIT_ALL};
-use crate::win_utils::{exe_dir, from_wide_nul, to_wide};
+use crate::suite_ipc::{broadcast_msg, wait_all_modules_stopped, MSG_SUITE_QUIT_ALL};
+use crate::win_utils::{exe_dir, from_wide_nul, to_wide, unix_millis_stamp};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1030,13 +1033,214 @@ fn extract_tag_from_releases_atom(xml: &str) -> Option<String> {
 }
 
 fn verify_release_exe_asset(tag: &str) -> Option<String> {
-    let dl_path = format!("/domrobo/Widgets/releases/download/{}/AetherSuite.exe", tag);
-    if let Some((status, _)) = https_probe_no_redirect("github.com", &dl_path, "HEAD") {
-        if matches!(status, 200 | 301 | 302 | 303 | 307 | 308) {
-            return Some(format!("https://github.com{}", dl_path));
+    let candidates = [
+        format!("/domrobo/Widgets/releases/download/{}/AetherSuite.exe", tag),
+        format!(
+            "/domrobo/Widgets/releases/download/{}/AetherSuite-win64-portable.zip",
+            tag
+        ),
+        format!(
+            "/domrobo/Widgets/releases/download/{}/AetherSuite-{}-win64-portable.zip",
+            tag, tag
+        ),
+    ];
+    for dl_path in candidates {
+        if let Some((status, _)) = https_probe_no_redirect("github.com", &dl_path, "HEAD") {
+            if matches!(status, 200 | 301 | 302 | 303 | 307 | 308) {
+                return Some(format!("https://github.com{}", dl_path));
+            }
         }
     }
     None
+}
+
+fn is_valid_pe_executable(bytes: &[u8]) -> bool {
+    if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    pe_off + 4 <= bytes.len() && &bytes[pe_off..pe_off + 4] == b"PE\0\0"
+}
+
+/// Validates a downloaded release payload (either raw `AetherSuite.exe` or a portable `.zip`
+/// release archive containing `AetherSuite.exe`) and returns the verified PE executable bytes.
+pub fn extract_exe_from_update_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() >= 2 && &payload[..2] == b"MZ" {
+        if is_valid_pe_executable(payload) {
+            return Ok(payload.to_vec());
+        }
+        return Err("Downloaded executable failed PE header validation".to_string());
+    }
+    if payload.len() >= 4 && &payload[..4] == b"PK\x03\x04" {
+        let tmp_zip = std::env::temp_dir().join(format!(
+            "AetherSuite_update_{}.zip",
+            unix_millis_stamp()
+        ));
+        std::fs::write(&tmp_zip, payload).map_err(|e| e.to_string())?;
+        let res = (|| -> Result<Vec<u8>, String> {
+            let entries = zip_list_entries_from_file(&tmp_zip)
+                .ok_or_else(|| "Failed to read portable release ZIP".to_string())?;
+            let exe_name = entries
+                .iter()
+                .find(|e| {
+                    let fname = e.name.rsplit(['/', '\\']).next().unwrap_or(&e.name);
+                    fname.eq_ignore_ascii_case("AetherSuite.exe")
+                })
+                .map(|e| e.name.clone())
+                .ok_or_else(|| "AetherSuite.exe not found inside release ZIP".to_string())?;
+            let exe_bytes =
+                zip_extract_entry_from_file_with_entries(&tmp_zip, &entries, &exe_name)
+                    .ok_or_else(|| "Failed to extract AetherSuite.exe from release ZIP".to_string())?;
+            if !is_valid_pe_executable(&exe_bytes) {
+                return Err("Extracted AetherSuite.exe failed PE validation".to_string());
+            }
+            Ok(exe_bytes)
+        })();
+        let _ = std::fs::remove_file(&tmp_zip);
+        return res;
+    }
+    Err("Downloaded file is neither a valid Windows executable nor a ZIP release".to_string())
+}
+
+/// Downloads a binary asset over HTTPS, explicitly following cross-host redirects (GitHub -> S3 CDN)
+/// and verifying HTTP 200 with a generous 60s receive timeout.
+fn https_download_follow_redirects(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut cur_url = initial_url.to_string();
+    for _hop in 0..6 {
+        let (host_str, path_str) =
+            parse_https_url(&cur_url).ok_or_else(|| format!("Invalid HTTPS URL: {}", cur_url))?;
+        let hop_res = unsafe {
+            let ua = to_wide("AetherSuite/3.1 (Windows 11; Rust)");
+            let h_session = WinHttpOpen(
+                PCWSTR(ua.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if h_session.is_null() {
+                return Err("WinHttpOpen failed".to_string());
+            }
+            let _ = WinHttpSetTimeouts(h_session, 10_000, 10_000, 15_000, 60_000);
+            let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            let _ = WinHttpSetOption(
+                Some(h_session),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&redir.to_ne_bytes()),
+            );
+
+            let host = to_wide(&host_str);
+            let h_connect = WinHttpConnect(h_session, PCWSTR(host.as_ptr()), 443, 0);
+            if h_connect.is_null() {
+                let _ = WinHttpCloseHandle(h_session);
+                return Err(format!("Cannot connect to {}", host_str));
+            }
+            let verb = to_wide("GET");
+            let path = to_wide(&path_str);
+            let h_req = WinHttpOpenRequest(
+                h_connect,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if h_req.is_null() {
+                let _ = WinHttpCloseHandle(h_connect);
+                let _ = WinHttpCloseHandle(h_session);
+                return Err("WinHttpOpenRequest failed".to_string());
+            }
+            let hdr = to_wide("Accept: application/octet-stream\r\n");
+            let _ = WinHttpAddRequestHeaders(h_req, &hdr[..hdr.len() - 1], WINHTTP_ADDREQ_FLAG_ADD);
+
+            let mut out: Result<(u32, Option<String>, Vec<u8>), String> =
+                Err("HTTP request failed".to_string());
+            if WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
+                && WinHttpReceiveResponse(h_req, null_mut()).is_ok()
+            {
+                let mut status: u32 = 0;
+                let mut slen = std::mem::size_of::<u32>() as u32;
+                let _ = WinHttpQueryHeaders(
+                    h_req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some(&mut status as *mut u32 as *mut c_void),
+                    &mut slen,
+                    null_mut(),
+                );
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let mut loc_buf = vec![0u16; 2048];
+                    let mut loc_bytes = (loc_buf.len() * 2) as u32;
+                    let loc = if WinHttpQueryHeaders(
+                        h_req,
+                        WINHTTP_QUERY_LOCATION,
+                        PCWSTR::null(),
+                        Some(loc_buf.as_mut_ptr() as *mut c_void),
+                        &mut loc_bytes,
+                        null_mut(),
+                    )
+                    .is_ok()
+                    {
+                        let s = from_wide_nul(&loc_buf);
+                        if s.is_empty() { None } else { Some(s) }
+                    } else {
+                        None
+                    };
+                    out = Ok((status, loc, Vec::new()));
+                } else if status == 200 {
+                    let mut body = Vec::with_capacity(2 * 1024 * 1024);
+                    loop {
+                        let mut avail: u32 = 0;
+                        if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
+                            break;
+                        }
+                        let to_read = avail.min(65536);
+                        let mut chunk = vec![0u8; to_read as usize];
+                        let mut read_len: u32 = 0;
+                        if WinHttpReadData(
+                            h_req,
+                            chunk.as_mut_ptr() as *mut c_void,
+                            to_read,
+                            &mut read_len,
+                        )
+                        .is_err()
+                            || read_len == 0
+                        {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..read_len as usize]);
+                        if body.len() > max_bytes {
+                            break;
+                        }
+                    }
+                    out = Ok((200, None, body));
+                } else {
+                    out = Err(format!("HTTP {}", status));
+                }
+            }
+            let _ = WinHttpCloseHandle(h_req);
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            out
+        }?;
+
+        match hop_res {
+            (200, _, body) if !body.is_empty() => return Ok(body),
+            (200, _, _) => return Err("Empty response body".to_string()),
+            (301 | 302 | 303 | 307 | 308, Some(loc), _) => {
+                if loc.starts_with("https://") {
+                    cur_url = loc;
+                } else if loc.starts_with('/') {
+                    cur_url = format!("https://{}{}", host_str, loc);
+                } else {
+                    return Err("Unsupported redirect URL".to_string());
+                }
+            }
+            (code, _, _) => return Err(format!("Unexpected HTTP status {}", code)),
+        }
+    }
+    Err("Too many redirects while downloading update".to_string())
 }
 
 pub fn cleanup_old_update_binary() {
@@ -1105,42 +1309,45 @@ pub fn check_github_release() -> Result<ReleaseInfo, String> {
         .to_string();
 
     let mut exe_url = None;
+    let mut zip_url = None;
     if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
         for a in assets {
             let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let url = a
+                .get("browser_download_url")
+                .and_then(|u| u.as_str())
+                .map(|s| s.to_string());
             if name.eq_ignore_ascii_case("AetherSuite.exe") {
-                exe_url = a
-                    .get("browser_download_url")
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string());
+                exe_url = url;
                 break;
+            } else if name.to_ascii_lowercase().ends_with(".zip")
+                && name.to_ascii_lowercase().contains("aethersuite")
+                && zip_url.is_none()
+            {
+                zip_url = url;
             }
         }
     }
+    let download_url = exe_url.or(zip_url);
 
     let is_newer = parse_semver(tag) > parse_semver(APP_VERSION);
     Ok(ReleaseInfo {
         tag_name: tag.to_string(),
         html_url,
-        exe_download_url: exe_url,
+        exe_download_url: download_url,
         is_newer,
     })
 }
 
 pub fn download_and_apply_update(download_url: &str) -> Result<(), String> {
-    let (host, path) =
-        parse_https_url(download_url).ok_or_else(|| "Invalid download URL".to_string())?;
-    let bytes = https_get_bytes(&host, &path, None, 25 * 1024 * 1024)
-        .ok_or_else(|| "Failed to download AetherSuite.exe".to_string())?;
-    if bytes.len() < 100_000 || &bytes[..2] != b"MZ" {
-        return Err("Downloaded file is not a valid Windows executable".to_string());
-    }
+    let raw_bytes = https_download_follow_redirects(download_url, 40 * 1024 * 1024)?;
+    let exe_bytes = extract_exe_from_update_payload(&raw_bytes)?;
 
     let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new_exe = cur_exe.with_extension("exe.new");
     let old_exe = cur_exe.with_extension("exe.old");
 
-    std::fs::write(&new_exe, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&new_exe, &exe_bytes).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&old_exe);
     std::fs::rename(&cur_exe, &old_exe).map_err(|e| e.to_string())?;
     if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
@@ -1149,7 +1356,7 @@ pub fn download_and_apply_update(download_url: &str) -> Result<(), String> {
     }
 
     broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_all_modules_stopped(2000);
     let _ = std::process::Command::new(&cur_exe)
         .current_dir(exe_dir())
         .spawn();
@@ -1186,6 +1393,31 @@ mod updater_tests {
         assert!(parse_semver("v3.1.0") > parse_semver("3.0.9"));
         assert!(!(parse_semver("v1") > parse_semver("3.0.0")));
         assert!(!(parse_semver("v3.0.0") > parse_semver("3.0.0")));
+    }
+
+    #[test]
+    fn extracts_and_validates_pe_from_raw_exe_and_portable_zip() {
+        let mut fake_pe = vec![0u8; 120_000];
+        fake_pe[0] = b'M';
+        fake_pe[1] = b'Z';
+        fake_pe[60..64].copy_from_slice(&128u32.to_le_bytes());
+        fake_pe[128..132].copy_from_slice(b"PE\0\0");
+
+        let direct = extract_exe_from_update_payload(&fake_pe).expect("Raw PE failed");
+        assert_eq!(direct.len(), fake_pe.len());
+
+        // Pack fake PE inside a portable ZIP and verify updater extracts it seamlessly
+        let dir = std::env::temp_dir().join(format!("aether_upd_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let exe_p = dir.join("AetherSuite.exe");
+        let zip_p = dir.join("AetherSuite-win64-portable.zip");
+        std::fs::write(&exe_p, &fake_pe).unwrap();
+        crate::services::share_prep::pack_files_to_zip(&[exe_p], &zip_p).unwrap();
+        let zip_bytes = std::fs::read(&zip_p).unwrap();
+        let extracted = extract_exe_from_update_payload(&zip_bytes).expect("ZIP PE failed");
+        assert_eq!(extracted, fake_pe);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
