@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -24,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
     IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
@@ -91,8 +93,8 @@ const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
 pub(super) struct LauncherShellKey {
     pub width: i32,
     pub height: i32,
-    pub blur_enabled: bool,
-    pub blur_opacity: u8,
+    pub surface_mode: u8,
+    pub blur_strength: u8,
     pub blur_x: i32,
     pub blur_y: i32,
     pub backdrop_rev: u64,
@@ -345,17 +347,30 @@ impl LauncherApp {
         let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
         apply_window_blur_clipped(
             self.hwnd,
-            self.vm.state.suite_cfg.acrylic_blur_enabled,
+            self.vm.state.suite_cfg.launcher_surface_mode == 2,
             true,
-            self.vm.state.suite_cfg.acrylic_blur_opacity,
+            self.vm.state.suite_cfg.launcher_blur_strength,
             Some((card, self.s(14.0))),
         );
-        if !self.vm.state.suite_cfg.acrylic_blur_enabled {
+        if self.vm.state.suite_cfg.launcher_surface_mode != 2 {
             self.backdrop.clear();
-        } else if !self.is_shown_on_screen() && !self.backdrop.has_capture() {
+        } else if !self.backdrop.has_capture() {
             let mon = self.current_monitor_bounds();
-            self.backdrop.capture_monitor(mon);
-            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            if self.is_shown_on_screen() {
+                // Temporarily hide for 1 DWM frame so GetDC captures clean desktop behind Launcher
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    let _ = DwmFlush();
+                }
+                self.backdrop.capture_monitor(mon);
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else {
+                self.backdrop.capture_monitor(mon);
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            }
         }
     }
 
@@ -555,7 +570,7 @@ impl LauncherApp {
         self.refresh_cached_meta();
         let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
         if !self.is_visible || was_iconic {
-            if self.vm.state.suite_cfg.acrylic_blur_enabled {
+            if self.vm.state.suite_cfg.launcher_surface_mode == 2 {
                 let mon = self.current_monitor_bounds();
                 self.backdrop.capture_monitor(mon);
                 self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
@@ -566,6 +581,13 @@ impl LauncherApp {
             self.anim.tab_target = self.vm.state.active_tab as f32;
             self.anim.scroll_cur = self.vm.state.scroll_y as f32;
             self.anim.scroll_target = self.vm.state.scroll_y as f32;
+            let lblur_init = if self.vm.state.suite_cfg.launcher_surface_mode == 2 {
+                1.0
+            } else {
+                0.0
+            };
+            self.anim.launcher_blur_expand = lblur_init;
+            self.anim.launcher_blur_expand_target = lblur_init;
             let blur_init = if self.vm.state.suite_cfg.acrylic_blur_enabled {
                 1.0
             } else {
@@ -691,6 +713,13 @@ impl LauncherApp {
                 }
                 let ratio = ((mx - track.x) as f64) / (track.width as f64);
                 self.dispatch_vm(LauncherCmd::SetWidgetDensityRatio(ratio));
+            }
+            DragSlider::LauncherBlur(track) => {
+                if track.width <= 0 {
+                    return;
+                }
+                let ratio = ((mx - track.x) as f64) / (track.width as f64);
+                self.dispatch_vm(LauncherCmd::SetLauncherBlurRatio(ratio));
             }
             DragSlider::AcrylicOpacity(track) => {
                 if track.width <= 0 {
@@ -898,6 +927,22 @@ impl LauncherApp {
                 } else {
                     shell_open_uri(&info.html_url);
                 }
+            }
+            HitId::LauncherSurfaceMode(mode) => {
+                self.dispatch_vm(LauncherCmd::SetLauncherSurfaceMode(mode));
+            }
+            HitId::LauncherBlurSlider => {
+                let track = RectI::new(
+                    hit_rect.x + self.s(6.0),
+                    hit_rect.y + self.s(10.0),
+                    hit_rect.width - self.s(12.0),
+                    hit_rect.height - self.s(20.0),
+                );
+                self.drag_slider = DragSlider::LauncherBlur(track);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+                self.apply_slider_drag(pt.x);
             }
             HitId::ToggleAcrylicBlur => {
                 self.dispatch_vm(LauncherCmd::ToggleAcrylicBlur);
@@ -1380,7 +1425,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    if app.vm.state.suite_cfg.acrylic_blur_enabled {
+                    if app.vm.state.suite_cfg.launcher_surface_mode == 2 {
                         app.render();
                     }
                     return;

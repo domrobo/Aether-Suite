@@ -50,7 +50,8 @@ use crate::quick_preview::{
     PreviewTarget, QuickLookWorker,
 };
 use crate::services::explorer_sync::{
-    commit_desktop_item_positions, query_desktop_item_count, read_desktop_snapshot,
+    commit_desktop_item_positions, query_desktop_item_count, query_desktop_spacing,
+    read_desktop_snapshot,
 };
 use crate::suite_ipc::{
     SuiteConfig, VeilConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE,
@@ -465,11 +466,10 @@ impl AppState {
     }
 
     fn recalc_grid_bounds(&mut self) {
-        self.grid_cols = ((self.screen_w - self.grid_origin_x + (self.grid_step_x / 2))
-            / self.grid_step_x.max(1))
-        .max(1);
-        self.grid_rows =
-            ((self.screen_h - self.grid_origin_y + 40) / self.grid_step_y.max(1)).max(1);
+        let sx = self.grid_step_x.max(48);
+        let sy = self.grid_step_y.max(48);
+        self.grid_cols = ((self.screen_w - self.grid_origin_x + (sx / 3)) / sx).max(1);
+        self.grid_rows = ((self.screen_h - self.grid_origin_y + (sy / 3)) / sy).max(1);
     }
 
     fn compute_hit_rect(&self, phys_x: i32, phys_y: i32) -> RectI {
@@ -497,11 +497,16 @@ impl AppState {
         if cache.items.is_empty() {
             return false;
         }
-        if cache.grid_step_x >= 80 {
+        let legacy_oversized = cache.grid_step_x >= 130 && cache.grid_step_y >= 130;
+        if !legacy_oversized && cache.grid_step_x >= 48 && cache.grid_step_y >= 48 {
             self.grid_step_x = cache.grid_step_x;
-        }
-        if cache.grid_step_y >= 80 {
             self.grid_step_y = cache.grid_step_y;
+        } else if let Some((sx, sy)) = query_desktop_spacing() {
+            self.grid_step_x = sx;
+            self.grid_step_y = sy;
+        } else {
+            self.grid_step_x = scale(84.0, self.dpi).max(68);
+            self.grid_step_y = scale(100.0, self.dpi).max(84);
         }
         self.grid_origin_x = cache.grid_origin_x;
         self.grid_origin_y = cache.grid_origin_y;
@@ -2571,12 +2576,12 @@ pub fn run() {
             },
             menu: None,
             context_item_idx: None,
-            grid_origin_x: 44,
-            grid_origin_y: 3,
-            grid_step_x: 150,
-            grid_step_y: 164,
-            grid_cols: 19,
-            grid_rows: 9,
+            grid_origin_x: 14,
+            grid_origin_y: 2,
+            grid_step_x: scale(84.0, dpi).max(68),
+            grid_step_y: scale(100.0, dpi).max(84),
+            grid_cols: 24,
+            grid_rows: 10,
             mon_bounds: screen_bounds,
             mon_work_x: wa.x,
             mon_work_y: wa.y,

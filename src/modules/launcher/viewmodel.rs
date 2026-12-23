@@ -42,6 +42,8 @@ pub enum LauncherCmd {
     ToggleLangPicker,
     SelectLanguage(Lang),
     ToggleLauncherHotkey,
+    SetLauncherSurfaceMode(u8),
+    SetLauncherBlurRatio(f64),
     ToggleAcrylicBlur,
     SetAcrylicOpacityRatio(f64),
     CycleTargetMonitor { monitor_count: usize },
@@ -427,6 +429,34 @@ impl LauncherViewModel {
                     LauncherEffect::BroadcastSuiteConfigReload,
                     LauncherEffect::ShowToast { msg, is_err: false },
                 ]
+            }
+            LauncherCmd::SetLauncherSurfaceMode(mode) => {
+                let next = mode.min(2);
+                if self.state.suite_cfg.launcher_surface_mode == next {
+                    return Vec::new();
+                }
+                self.state.suite_cfg.launcher_surface_mode = next;
+                let lang = self.state.lang();
+                let msg = match next {
+                    0 => tr(lang, "Лаунчер: непрозорий режим", "Launcher: opaque mode"),
+                    1 => tr(lang, "Лаунчер: прозорий режим", "Launcher: translucent mode"),
+                    _ => tr(lang, "Лаунчер: розмиття фону", "Launcher: frosted blur"),
+                }
+                .to_string();
+                vec![
+                    LauncherEffect::SaveSuiteConfig,
+                    LauncherEffect::ApplyBlurNow,
+                    LauncherEffect::ShowToast { msg, is_err: false },
+                ]
+            }
+            LauncherCmd::SetLauncherBlurRatio(ratio) => {
+                let val = (ratio.clamp(0.0, 1.0) * 100.0).round().clamp(0.0, 100.0) as u8;
+                if self.state.suite_cfg.launcher_blur_strength != val {
+                    self.state.suite_cfg.launcher_blur_strength = val;
+                    vec![LauncherEffect::SaveSuiteConfig, LauncherEffect::Render]
+                } else {
+                    Vec::new()
+                }
             }
             LauncherCmd::SetAcrylicOpacityRatio(ratio) => {
                 let op = Self::acrylic_opacity_from_ratio(ratio);

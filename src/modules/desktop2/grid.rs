@@ -33,8 +33,10 @@ impl GridMetrics {
     }
 
     pub fn recalc_bounds(&mut self) {
-        self.cols = ((self.screen_w - self.origin_x + (self.step_x / 2)) / self.step_x.max(1)).max(1);
-        self.rows = ((self.screen_h - self.origin_y + 40) / self.step_y.max(1)).max(1);
+        let sx = self.step_x.max(48);
+        let sy = self.step_y.max(48);
+        self.cols = ((self.screen_w - self.origin_x + (sx / 3)) / sx).max(1);
+        self.rows = ((self.screen_h - self.origin_y + (sy / 3)) / sy).max(1);
     }
 
     pub fn phys_to_col(&self, x: i32) -> i32 {
@@ -79,6 +81,7 @@ pub fn find_nearest_free_slot(cells: &[Option<usize>], start: usize) -> Option<u
 
 /// Computes new `(item_idx, new_x, new_y)` positions when dragging `moved_idx` to `(drop_x, drop_y)`
 /// in Grid Snap + Auto-Shift mode.
+/// Only touches `moved_idx` and icons that actually collide/shift — never rebuilds unrelated icons.
 pub fn compute_auto_shift_positions(
     grid: &GridMetrics,
     positions: &[(i32, i32)],
@@ -97,18 +100,16 @@ pub fn compute_auto_shift_positions(
     let rows = grid.rows.max(1) as usize;
     let total = (grid.cols.max(1) as usize) * rows;
     let mut cells: Vec<Option<usize>> = vec![None; total];
+    let mut initial_cell: Vec<Option<usize>> = vec![None; positions.len()];
 
     for (i, &(px, py)) in positions.iter().enumerate() {
         if i == moved_idx {
             continue;
         }
         let idx = (grid.phys_to_col(px) as usize) * rows + (grid.phys_to_row(py) as usize);
-        if idx < total {
-            if cells[idx].is_none() {
-                cells[idx] = Some(i);
-            } else if let Some(free) = find_nearest_free_slot(&cells, idx) {
-                cells[free] = Some(i);
-            }
+        if idx < total && cells[idx].is_none() {
+            cells[idx] = Some(i);
+            initial_cell[i] = Some(idx);
         }
     }
 
@@ -116,8 +117,13 @@ pub fn compute_auto_shift_positions(
     let orig_idx = ((orig_col as usize) * rows + (orig_row as usize)).min(total - 1);
 
     if cells[target_idx].is_none() {
-        cells[target_idx] = Some(moved_idx);
-    } else if target_col == orig_col && cells[orig_idx].is_none() && orig_row != target_row {
+        // Fast path: target cell is empty — only move the dragged icon, never touch anything else!
+        let nx = grid.col_to_phys_x((target_idx / rows) as i32);
+        let ny = grid.row_to_phys_y((target_idx % rows) as i32);
+        return vec![(moved_idx, nx, ny)];
+    }
+
+    if target_col == orig_col && cells[orig_idx].is_none() && orig_row != target_row {
         let tc = target_col as usize;
         let tr = target_row as usize;
         let orow = orig_row as usize;
@@ -155,6 +161,10 @@ pub fn compute_auto_shift_positions(
             cells[idx] = cells[idx + 1];
         }
         cells[target_idx] = Some(moved_idx);
+    } else {
+        let nx = grid.col_to_phys_x((target_idx / rows) as i32);
+        let ny = grid.row_to_phys_y((target_idx % rows) as i32);
+        return vec![(moved_idx, nx, ny)];
     }
 
     let mut updates = Vec::new();
@@ -162,12 +172,10 @@ pub fn compute_auto_shift_positions(
         let Some(item_idx) = *slot else {
             continue;
         };
-        let nx = grid.col_to_phys_x((idx / rows) as i32);
-        let ny = grid.row_to_phys_y((idx % rows) as i32);
-        if item_idx == moved_idx
-            || positions[item_idx].0 != nx
-            || positions[item_idx].1 != ny
-        {
+        // Only emit updates for the dragged item or items whose cell actually shifted!
+        if item_idx == moved_idx || initial_cell[item_idx] != Some(idx) {
+            let nx = grid.col_to_phys_x((idx / rows) as i32);
+            let ny = grid.row_to_phys_y((idx % rows) as i32);
             updates.push((item_idx, nx, ny));
         }
     }
@@ -280,6 +288,16 @@ mod tests {
         assert_eq!(pos[2], (20, 20));
         assert_eq!(pos[0], (20, 120));
         assert_eq!(pos[1], (20, 220));
+    }
+
+    #[test]
+    fn moving_one_icon_never_rebuilds_unrelated_offgrid_icons() {
+        let grid = GridMetrics::new(14, 2, 76, 100, 1920, 1040);
+        // Item 0 & 1 are slightly off-grid; Item 2 is dragged to an empty cell (col 5, row 3)
+        let pos = vec![(19, 8), (95, 109), (14, 202)];
+        let updates = compute_auto_shift_positions(&grid, &pos, 2, 14 + 5 * 76, 2 + 3 * 100);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0], (2, 14 + 5 * 76, 2 + 3 * 100));
     }
 
     #[test]

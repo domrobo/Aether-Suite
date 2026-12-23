@@ -105,10 +105,14 @@ pub struct SuiteConfig {
     pub target_monitor: i32,
     /// Run modules as STA threads inside one AetherSuite.exe process instead of child processes
     pub single_process_mode: bool,
-    /// Enable frosted-glass backdrop blur
+    /// Enable frosted-glass backdrop blur on widgets
     pub acrylic_blur_enabled: bool,
-    /// Frosted blur intensity (0..220)
+    /// Frosted blur intensity on widgets (0..220)
     pub acrylic_blur_opacity: u8,
+    /// Launcher-only background mode: 0 = Opaque, 1 = Translucent, 2 = Frosted Blur
+    pub launcher_surface_mode: u8,
+    /// Launcher-only configurable blur strength (0..=100)
+    pub launcher_blur_strength: u8,
     /// Ecosystem palette synchronisation (Aether Sync 2.0) on wallpaper or theme change
     pub sync_windows_accent: bool,
     pub sync_terminal_palette: bool,
@@ -138,6 +142,8 @@ impl Default for SuiteConfig {
             single_process_mode: false,
             acrylic_blur_enabled: false,
             acrylic_blur_opacity: 85,
+            launcher_surface_mode: 2,
+            launcher_blur_strength: 70,
             sync_windows_accent: false,
             sync_terminal_palette: false,
             sync_vscode_palette: false,

@@ -169,7 +169,12 @@ pub fn read_desktop_snapshot(
 
     with_desktop_folder_view(|fv| unsafe {
         let mut sp = POINT::default();
-        if fv.GetSpacing(&mut sp).is_ok() && sp.x >= 80 && sp.y >= 80 {
+        if fv.GetSpacing(&mut sp).is_ok()
+            && sp.x >= 48
+            && sp.y >= 48
+            && sp.x <= 240
+            && sp.y <= 240
+        {
             step_x = sp.x;
             step_y = sp.y;
         }
@@ -245,6 +250,23 @@ pub fn read_desktop_snapshot(
         min_x,
         min_y,
     }
+}
+
+/// Queries Windows Explorer's actual desktop icon grid spacing `(step_x, step_y)`.
+pub fn query_desktop_spacing() -> Option<(i32, i32)> {
+    let mut out: Option<(i32, i32)> = None;
+    with_desktop_folder_view(|fv| unsafe {
+        let mut sp = POINT::default();
+        if fv.GetSpacing(&mut sp).is_ok()
+            && sp.x >= 48
+            && sp.y >= 48
+            && sp.x <= 240
+            && sp.y <= 240
+        {
+            out = Some((sp.x, sp.y));
+        }
+    });
+    out
 }
 
 /// Queries the current number of items in the Windows Explorer desktop view.

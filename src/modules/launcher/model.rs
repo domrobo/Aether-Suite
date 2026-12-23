@@ -20,6 +20,8 @@ pub enum HitId {
     ToggleSingleProcess,
     ToggleLanguage,
     SelectLanguage(Lang),
+    LauncherSurfaceMode(u8), // 0=Opaque, 1=Translucent, 2=Frosted Blur
+    LauncherBlurSlider,
     ToggleAcrylicBlur,
     AcrylicSlider,
     CycleTargetMonitor,
@@ -81,6 +83,7 @@ pub enum DragSlider {
     None,
     D2Backdrop(RectI),
     WidgetDensity(RectI),
+    LauncherBlur(RectI),
     AcrylicOpacity(RectI),
 }
 

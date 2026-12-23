@@ -48,7 +48,10 @@ struct LauncherPalette {
 }
 
 impl LauncherPalette {
-    fn from_theme(th: &SuiteTheme, frosted: bool) -> Self {
+    /// `surface_mode`: `0` = Opaque (solid), `1` = Translucent, `2` = Frosted Blur.
+    /// In translucent / blur modes, the sidebar and inner module/settings cards are intentionally
+    /// less transparent than the outer content canvas so text & controls stay crisp and legible.
+    fn from_theme(th: &SuiteTheme, surface_mode: u8) -> Self {
         let lift = |c: Color, delta: i32, alpha: u8| -> Color {
             Color::argb(
                 alpha,
@@ -66,15 +69,22 @@ impl LauncherPalette {
         let base_dark = mix(th.bg_bot, Color::rgb(15, 15, 18), 0.22, 255);
         let base_mid = mix(th.bg_top, Color::rgb(22, 23, 28), 0.22, 255);
 
-        let sb_alpha = if frosted { 150 } else { 206 };
-        let ct_alpha = if frosted { 130 } else { 190 };
+        let (sb_alpha, ct_alpha, card_alpha, ctrl_alpha, ctrl_hov_alpha, inp_alpha) =
+            match surface_mode {
+                // Opaque mode: 100% solid surfaces
+                0 => (255u8, 255u8, 255u8, 255u8, 255u8, 255u8),
+                // Translucent mode: glassy canvas with denser, less-transparent sidebar & module cards
+                1 => (218u8, 146u8, 206u8, 228u8, 242u8, 218u8),
+                // Frosted Blur mode: blurred canvas with high-contrast, less-transparent sidebar & module cards
+                _ => (212u8, 138u8, 198u8, 222u8, 238u8, 212u8),
+            };
 
         let sidebar_bg = lift(base_dark, 2, sb_alpha);
         let content_bg = lift(base_mid, 7, ct_alpha);
-        let card_bg = lift(base_mid, 16, if frosted { 96 } else { 126 });
-        let control_bg = lift(base_mid, 26, if frosted { 142 } else { 176 });
-        let control_hover = lift(base_mid, 38, if frosted { 176 } else { 208 });
-        let input_bg = lift(base_dark, -2, if frosted { 152 } else { 184 });
+        let card_bg = lift(base_mid, 16, card_alpha);
+        let control_bg = lift(base_mid, 26, ctrl_alpha);
+        let control_hover = lift(base_mid, 38, ctrl_hov_alpha);
+        let input_bg = lift(base_dark, -2, inp_alpha);
 
         let accent = SuiteTheme::with_alpha(th.accent1, 255);
         let accent_soft = SuiteTheme::with_alpha(accent, 34);
@@ -134,7 +144,7 @@ impl LauncherPalette {
 
 impl LauncherApp {
     fn palette(&self) -> LauncherPalette {
-        LauncherPalette::from_theme(&self.theme, self.suite_cfg.acrylic_blur_enabled)
+        LauncherPalette::from_theme(&self.theme, self.suite_cfg.launcher_surface_mode.min(2))
     }
 
     pub(super) fn present_only(&self) {
@@ -165,21 +175,16 @@ impl LauncherApp {
         let topbar_h = self.s(48.0);
         let sidebar_w = self.s(224.0);
         let th = self.theme.clone();
-        let blur_x = if self.suite_cfg.acrylic_blur_enabled {
-            self.left + self.pad
-        } else {
-            0
-        };
-        let blur_y = if self.suite_cfg.acrylic_blur_enabled {
-            self.top + self.pad
-        } else {
-            0
-        };
+        let surface_mode = self.suite_cfg.launcher_surface_mode.min(2);
+        let blur_strength = self.suite_cfg.launcher_blur_strength.min(100);
+        let blur_on = surface_mode == 2;
+        let blur_x = if blur_on { self.left + self.pad } else { 0 };
+        let blur_y = if blur_on { self.top + self.pad } else { 0 };
         let shell_key = LauncherShellKey {
             width: self.width,
             height: self.height,
-            blur_enabled: self.suite_cfg.acrylic_blur_enabled,
-            blur_opacity: self.suite_cfg.acrylic_blur_opacity,
+            surface_mode,
+            blur_strength,
             blur_x,
             blur_y,
             backdrop_rev: self.backdrop_rev,
@@ -193,8 +198,6 @@ impl LauncherApp {
         };
 
         let dpi = self.dpi;
-        let blur_on = self.suite_cfg.acrylic_blur_enabled;
-        let blur_op = self.suite_cfg.acrylic_blur_opacity;
         let backdrop_ref = &mut self.backdrop;
         let th_s = th.clone();
         let w = self.width;
@@ -221,19 +224,21 @@ impl LauncherApp {
                 if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                     sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
-                    if blur_on {
+                    if blur_on && blur_strength > 0 {
                         let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                        let frost_alpha = 0.22 + (blur_op as f32 / 220.0) * 0.34;
+                        let raw_blur = ((blur_strength as u32 * 220) / 100).clamp(1, 220) as u8;
+                        // High frost coverage (0.80..0.98) prevents sharp unblurred lines from bleeding through
+                        let frost_alpha = 0.80 + (blur_strength as f32 / 100.0) * 0.18;
                         let _ = backdrop_ref.draw_aligned_alpha(
                             sg,
                             card,
                             screen_card,
-                            blur_op,
+                            raw_blur,
                             frost_alpha,
                         );
                     }
 
-                    let pal = LauncherPalette::from_theme(&th_s, blur_on);
+                    let pal = LauncherPalette::from_theme(&th_s, surface_mode);
 
                     // Right content surface (matte elevated canvas)
                     let content_bg = SolidBrush::new(pal.content_bg);
@@ -1094,40 +1099,111 @@ impl LauncherApp {
             false,
         );
 
-        // Frosted Glass Blur card (smoothly animated expand/collapse)
+        // Visual Effects card: Launcher-only background mode (Opaque / Translucent / Blur) + configurable blur,
+        // plus separate Widgets frosted glass blur controls.
         y += sys_r.height + self.s(24.0);
         self.draw_group_label(g, r.x, y, tr(lang, "Візуальні ефекти", "Visual effects"));
         y += self.s(24.0);
 
-        let blur_t = self.anim.set_blur_expanded(self.suite_cfg.acrylic_blur_enabled);
-        let blur_h = self.s(48.0 + 64.0 * blur_t);
+        let l_mode = self.suite_cfg.launcher_surface_mode.min(2);
+        let l_blur_t = self.anim.set_launcher_blur_expanded(l_mode == 2);
+        let w_blur_t = self.anim.set_blur_expanded(self.suite_cfg.acrylic_blur_enabled);
+        let l_blur_extra = 62.0 * l_blur_t;
+        let w_blur_extra = 66.0 * w_blur_t;
+        let blur_h = self.s(106.0 + l_blur_extra + w_blur_extra);
         let blur_r = RectI::new(r.x, y, r.width, blur_h);
         self.draw_panel_card(g, blur_r, self.s(12.0));
+
+        // Row 1: Launcher background mode (Opaque | Translucent | Blur)
+        let f_mode = Font::new("Segoe UI", 8.6);
+        let b_mode = SolidBrush::new(pal.text_primary);
+        let row1_y = blur_r.y + self.s(12.0);
+        g.draw_string(
+            tr(lang, "Фон лаунчера", "Launcher background"),
+            &f_mode,
+            &b_mode,
+            RectF::new(
+                (blur_r.x + self.s(16.0)) as f32,
+                row1_y as f32,
+                self.s(180.0) as f32,
+                self.s(30.0) as f32,
+            ),
+            &sf_l,
+        );
+        let seg_w = self.s(104.0);
+        let seg_gap = self.s(6.0);
+        let seg_x0 = blur_r.right() - self.s(16.0) - seg_w * 3 - seg_gap * 2;
+        let mode_defs = [
+            (0u8, tr(lang, "Непрозорий", "Opaque")),
+            (1u8, tr(lang, "Прозорий", "Translucent")),
+            (2u8, tr(lang, "Розмиття", "Blur")),
+        ];
+        for (i, (m, lbl)) in mode_defs.into_iter().enumerate() {
+            let sr = RectI::new(
+                seg_x0 + (i as i32) * (seg_w + seg_gap),
+                row1_y,
+                seg_w,
+                self.s(30.0),
+            );
+            self.draw_pill_button(g, sr, HitId::LauncherSurfaceMode(m), lbl, l_mode == m, false);
+        }
+
+        let mut vy = blur_r.y + self.s(52.0);
+        if l_blur_t > 0.05 {
+            let saved_lb = g.save();
+            g.set_clip_rect(
+                RectF::new(
+                    blur_r.x as f32,
+                    vy as f32,
+                    blur_r.width as f32,
+                    self.s(l_blur_extra) as f32,
+                ),
+                COMBINE_MODE_INTERSECT,
+            );
+            self.draw_hairline(g, blur_r.x + self.s(16.0), vy, blur_r.width - self.s(32.0));
+            let l_pct = self.suite_cfg.launcher_blur_strength.min(100) as i32;
+            let track = self.draw_labeled_slider(
+                g,
+                RectI::new(
+                    blur_r.x + self.s(16.0),
+                    vy + self.s(8.0),
+                    blur_r.width - self.s(32.0),
+                    self.s(48.0),
+                ),
+                tr(lang, "Сила розмиття лаунчера", "Launcher blur strength"),
+                l_pct,
+                HitId::LauncherBlurSlider,
+            );
+            if matches!(self.drag_slider, DragSlider::LauncherBlur(_)) {
+                self.drag_slider = DragSlider::LauncherBlur(track);
+            }
+            g.restore(saved_lb);
+            vy += self.s(l_blur_extra);
+        }
+
+        // Divider + Widgets Frosted Glass toggle & slider (unchanged behavior for widgets)
+        self.draw_hairline(g, blur_r.x + self.s(16.0), vy, blur_r.width - self.s(32.0));
         self.draw_toggle_row(
             g,
             RectI::new(
                 blur_r.x + self.s(8.0),
-                blur_r.y + self.s(6.0),
+                vy + self.s(8.0),
                 blur_r.width - self.s(16.0),
                 self.s(36.0),
             ),
             tr(
                 lang,
-                "Розмиття фону (Frosted Glass)",
-                "Frosted glass backdrop blur",
+                "Розмиття фону віджетів (Frosted Glass)",
+                "Widgets frosted glass blur",
             ),
             self.suite_cfg.acrylic_blur_enabled,
             HitId::ToggleAcrylicBlur,
         );
-        if blur_t > 0.05 {
+        if w_blur_t > 0.05 {
+            let w_sl_y = vy + self.s(50.0);
             let saved_b = g.save();
             g.set_clip_rect(RectF::from_rect(blur_r), COMBINE_MODE_INTERSECT);
-            self.draw_hairline(
-                g,
-                blur_r.x + self.s(16.0),
-                blur_r.y + self.s(48.0),
-                blur_r.width - self.s(32.0),
-            );
+            self.draw_hairline(g, blur_r.x + self.s(16.0), w_sl_y, blur_r.width - self.s(32.0));
             let blur_pct =
                 (((self.suite_cfg.acrylic_blur_opacity as f64 / 220.0) * 100.0).round() as i32)
                     .clamp(0, 100);
@@ -1135,7 +1211,7 @@ impl LauncherApp {
                 g,
                 RectI::new(
                     blur_r.x + self.s(16.0),
-                    blur_r.y + self.s(56.0),
+                    w_sl_y + self.s(8.0),
                     blur_r.width - self.s(32.0),
                     self.s(48.0),
                 ),

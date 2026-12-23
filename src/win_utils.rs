@@ -469,8 +469,8 @@ impl FrostedBackdrop {
         if !self.has_capture() {
             return None;
         }
-        // Map slider 0..220 to 1/5-scale blur radius 2..13 (= 10..65 physical px Gaussian frost)
-        let radius = ((strength as i32) * 11 / 220 + 2).clamp(2, 13);
+        // Map slider 0..220 to 1/5-scale blur radius 2..20 (= 10..100 physical px Gaussian frost)
+        let radius = ((strength as i32) * 18 / 220 + 2).clamp(2, 20);
         if self.blurred_bmp.is_some() && self.last_radius == radius {
             return self.blurred_bmp.as_ref();
         }
@@ -507,9 +507,9 @@ impl FrostedBackdrop {
                     sb += (px & 0xFF) as i32;
                 }
                 for x in 0..w {
-                    let cr = ((sr * inv_div) >> 16) as u32;
-                    let cg = ((sg * inv_div) >> 16) as u32;
-                    let cb = ((sb * inv_div) >> 16) as u32;
+                    let cr = ((sr * inv_div) >> 16).min(255) as u32;
+                    let cg = ((sg * inv_div) >> 16).min(255) as u32;
+                    let cb = ((sb * inv_div) >> 16).min(255) as u32;
                     dst_row[x] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
 
                     let p_sub = src_row[x.saturating_sub(r)];
@@ -539,9 +539,9 @@ impl FrostedBackdrop {
                     sb += (px & 0xFF) as i32;
                 }
                 for y in 0..h {
-                    let cr = ((sr * inv_div) >> 16) as u32;
-                    let cg = ((sg * inv_div) >> 16) as u32;
-                    let cb = ((sb * inv_div) >> 16) as u32;
+                    let cr = ((sr * inv_div) >> 16).min(255) as u32;
+                    let cg = ((sg * inv_div) >> 16).min(255) as u32;
+                    let cb = ((sb * inv_div) >> 16).min(255) as u32;
                     buf[y * w + x] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
 
                     let p_sub = tmp[y.saturating_sub(r) * w + x];

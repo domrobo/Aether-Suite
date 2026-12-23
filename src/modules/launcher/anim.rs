@@ -61,7 +61,10 @@ pub struct LauncherAnim {
     hovers_cur: HashMap<HitId, f32>,
     hovers_target: HashMap<HitId, f32>,
 
-    // Smooth expand/collapse for Frosted Blur settings card (0.0..=1.0)
+    // Smooth expand/collapse for Launcher & Widget blur sliders (0.0..=1.0)
+    pub launcher_blur_expand: f32,
+    pub launcher_blur_expand_target: f32,
+    launcher_blur_expand_init: bool,
     pub blur_expand: f32,
     pub blur_expand_target: f32,
     blur_expand_init: bool,
@@ -99,6 +102,9 @@ impl LauncherAnim {
             toggles_target: HashMap::new(),
             hovers_cur: HashMap::new(),
             hovers_target: HashMap::new(),
+            launcher_blur_expand: 0.0,
+            launcher_blur_expand_target: 0.0,
+            launcher_blur_expand_init: false,
             blur_expand: 0.0,
             blur_expand_target: 0.0,
             blur_expand_init: false,
@@ -134,6 +140,16 @@ impl LauncherAnim {
         self.hovers_cur.clear();
         self.hovers_target.clear();
         self.last_tick = Instant::now();
+    }
+
+    pub fn set_launcher_blur_expanded(&mut self, expanded: bool) -> f32 {
+        let tgt = if expanded { 1.0 } else { 0.0 };
+        self.launcher_blur_expand_target = tgt;
+        if !self.launcher_blur_expand_init {
+            self.launcher_blur_expand = tgt;
+            self.launcher_blur_expand_init = true;
+        }
+        self.launcher_blur_expand
     }
 
     pub fn set_blur_expanded(&mut self, expanded: bool) -> f32 {
@@ -217,6 +233,9 @@ impl LauncherAnim {
             return true;
         }
         if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
+            return true;
+        }
+        if (self.launcher_blur_expand - self.launcher_blur_expand_target).abs() > 0.008 {
             return true;
         }
         if (self.lang_expand - self.lang_expand_target).abs() > 0.008 {
@@ -324,6 +343,14 @@ impl LauncherAnim {
         }
 
         // 8. Frosted Blur & 30-language picker expand/collapse
+        if (self.launcher_blur_expand - self.launcher_blur_expand_target).abs() > 0.008 {
+            self.launcher_blur_expand =
+                damp(self.launcher_blur_expand, self.launcher_blur_expand_target, 18.0, dt);
+            changed = true;
+        } else if self.launcher_blur_expand != self.launcher_blur_expand_target {
+            self.launcher_blur_expand = self.launcher_blur_expand_target;
+            changed = true;
+        }
         if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
             self.blur_expand = damp(self.blur_expand, self.blur_expand_target, 18.0, dt);
             changed = true;
