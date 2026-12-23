@@ -2008,67 +2008,137 @@ impl LauncherApp {
             false,
         );
 
-        // Ecosystem Palette Synchronisation card
+        // Aether Sync 2.0 — Ecosystem Theme Generator & Auto-Sync card
         y += ex_r.height + self.s(16.0);
         self.draw_group_label(
             g,
             r.x,
             y,
-            tr(lang, "СИНХРОНІЗАЦІЯ ЕКОСИСТЕМИ", "ECOSYSTEM SYNC"),
+            tr(
+                lang,
+                "AETHER SYNC 2.0 — ГЕНЕРАТОР ТЕМ",
+                "AETHER SYNC 2.0 — THEME GENERATOR",
+            ),
         );
         y += self.s(20.0);
 
-        let eco_r = RectI::new(r.x, y, r.width, self.s(124.0));
+        let sync_rows: [(&str, bool, HitId); 6] = [
+            (
+                tr(
+                    lang,
+                    "Системний акцентний колір Windows 11 (DWM)",
+                    "Windows 11 System Accent Colour (DWM)",
+                ),
+                self.suite_cfg.sync_windows_accent,
+                HitId::ToggleSyncWinAccent,
+            ),
+            (
+                tr(
+                    lang,
+                    "Кольорова схема Windows Terminal (Aether Sync)",
+                    "Windows Terminal Colour Scheme (Aether Sync)",
+                ),
+                self.suite_cfg.sync_terminal_palette,
+                HitId::ToggleSyncTerminal,
+            ),
+            (
+                tr(
+                    lang,
+                    "Акцентна підсвітка VS Code (colorCustomizations)",
+                    "VS Code Accent Highlights (colorCustomizations)",
+                ),
+                self.suite_cfg.sync_vscode_palette,
+                HitId::ToggleSyncVsCode,
+            ),
+            (
+                tr(
+                    lang,
+                    "Obsidian — живий CSS-сніпет (усі vault-и)",
+                    "Obsidian — Live CSS Snippet (all vaults)",
+                ),
+                self.suite_cfg.sync_obsidian_theme,
+                HitId::ToggleSyncObsidian,
+            ),
+            (
+                tr(
+                    lang,
+                    "Discord — Vencord / Vesktop / Equicord / BetterDiscord",
+                    "Discord — Vencord / Vesktop / Equicord / BetterDiscord",
+                ),
+                self.suite_cfg.sync_discord_theme,
+                HitId::ToggleSyncDiscord,
+            ),
+            (
+                tr(
+                    lang,
+                    "Firefox / Zen Browser (userChrome.css + user.js)",
+                    "Firefox / Zen Browser (userChrome.css + user.js)",
+                ),
+                self.suite_cfg.sync_firefox_zen_theme,
+                HitId::ToggleSyncFirefoxZen,
+            ),
+        ];
+
+        let row_step = self.s(40.0);
+        let eco_r = RectI::new(r.x, y, r.width, row_step * 6 + self.s(54.0));
         self.draw_panel_card(g, eco_r, self.s(10.0));
-        self.draw_toggle_row(
+
+        for (idx, &(label, checked, hit)) in sync_rows.iter().enumerate() {
+            let ry = eco_r.y + self.s(4.0) + (idx as i32) * row_step;
+            if idx > 0 {
+                self.draw_hairline(
+                    g,
+                    eco_r.x + self.s(14.0),
+                    ry - self.s(2.0),
+                    eco_r.width - self.s(28.0),
+                );
+            }
+            self.draw_toggle_row(
+                g,
+                RectI::new(
+                    eco_r.x + self.s(10.0),
+                    ry,
+                    eco_r.width - self.s(20.0),
+                    self.s(36.0),
+                ),
+                label,
+                checked,
+                hit,
+            );
+        }
+
+        let bar_div_y = eco_r.y + row_step * 6 + self.s(4.0);
+        self.draw_hairline(
             g,
-            RectI::new(
-                eco_r.x + self.s(10.0),
-                eco_r.y + self.s(4.0),
-                eco_r.width - self.s(20.0),
-                self.s(36.0),
-            ),
-            tr(
-                lang,
-                "Системний акцентний колір Windows 11 (DWM)",
-                "Windows 11 System Accent Colour (DWM)",
-            ),
-            self.suite_cfg.sync_windows_accent,
-            HitId::ToggleSyncWinAccent,
+            eco_r.x + self.s(14.0),
+            bar_div_y,
+            eco_r.width - self.s(28.0),
         );
-        self.draw_hairline(g, eco_r.x + self.s(14.0), eco_r.y + self.s(42.0), eco_r.width - self.s(28.0));
-        self.draw_toggle_row(
+        let bar_y = bar_div_y + self.s(10.0);
+        let bar_gap = self.s(10.0);
+        let bar_inner = eco_r.width - self.s(28.0) - bar_gap;
+        let btn_sync_w = (bar_inner * 60) / 100;
+        let btn_dir_w = bar_inner - btn_sync_w;
+        self.draw_pill_button(
             g,
-            RectI::new(
-                eco_r.x + self.s(10.0),
-                eco_r.y + self.s(44.0),
-                eco_r.width - self.s(20.0),
-                self.s(36.0),
-            ),
-            tr(
-                lang,
-                "Кольорова схема Windows Terminal (Aether Sync)",
-                "Windows Terminal Colour Scheme (Aether Sync)",
-            ),
-            self.suite_cfg.sync_terminal_palette,
-            HitId::ToggleSyncTerminal,
+            RectI::new(eco_r.x + self.s(14.0), bar_y, btn_sync_w, self.s(30.0)),
+            HitId::SyncEcosystemNow,
+            tr(lang, "⚡  Синхронізувати зараз", "⚡  Sync All Now"),
+            true,
+            false,
         );
-        self.draw_hairline(g, eco_r.x + self.s(14.0), eco_r.y + self.s(82.0), eco_r.width - self.s(28.0));
-        self.draw_toggle_row(
+        self.draw_pill_button(
             g,
             RectI::new(
-                eco_r.x + self.s(10.0),
-                eco_r.y + self.s(84.0),
-                eco_r.width - self.s(20.0),
-                self.s(36.0),
+                eco_r.x + self.s(14.0) + btn_sync_w + bar_gap,
+                bar_y,
+                btn_dir_w,
+                self.s(30.0),
             ),
-            tr(
-                lang,
-                "Акцентна підсвітка VS Code (workbench.colorCustomizations)",
-                "VS Code Accent Highlights (workbench.colorCustomizations)",
-            ),
-            self.suite_cfg.sync_vscode_palette,
-            HitId::ToggleSyncVsCode,
+            HitId::OpenThemesFolder,
+            tr(lang, "▤  Відкрити папку themes/", "▤  Open themes/ Folder"),
+            false,
+            false,
         );
 
         // Control Center Block Builder card

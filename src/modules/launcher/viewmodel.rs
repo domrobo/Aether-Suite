@@ -6,6 +6,7 @@
 
 use crate::core::config_store::ConfigRepository;
 use crate::i18n::tr;
+use crate::services::theme_sync::EcosystemSyncTargets;
 use crate::suite_ipc::{
     DashboardConfig, HotkeyBinding, SuiteConfig, SuiteProfile, VeilConfig, WidgetConfig,
 };
@@ -63,6 +64,9 @@ pub enum LauncherCmd {
     ToggleSyncWinAccent,
     ToggleSyncTerminal,
     ToggleSyncVsCode,
+    ToggleSyncObsidian,
+    ToggleSyncDiscord,
+    ToggleSyncFirefoxZen,
 }
 
 /// Side effects requested by `LauncherViewModel` and executed by the thin Win32 host.
@@ -82,6 +86,7 @@ pub enum LauncherEffect {
     BroadcastWidgetReload,
     BroadcastDashboardReload,
     BroadcastThemeSync,
+    SyncEcosystem(EcosystemSyncTargets),
     ShowToast { msg: String, is_err: bool },
     Render,
 }
@@ -496,13 +501,18 @@ impl LauncherViewModel {
                     "Theme synced across all widgets",
                 )
                 .to_string();
-                vec![
+                let mut fx = vec![
                     LauncherEffect::SaveDashboardConfig,
                     LauncherEffect::ReloadActiveTheme,
                     LauncherEffect::BroadcastDashboardReload,
                     LauncherEffect::BroadcastThemeSync,
-                    LauncherEffect::ShowToast { msg, is_err: false },
-                ]
+                ];
+                let targets = EcosystemSyncTargets::from_suite_cfg(&self.state.suite_cfg);
+                if targets.any() {
+                    fx.push(LauncherEffect::SyncEcosystem(targets));
+                }
+                fx.push(LauncherEffect::ShowToast { msg, is_err: false });
+                fx
             }
             LauncherCmd::BeginEditCity => {
                 self.state.recording_hotkey = None;
@@ -600,29 +610,98 @@ impl LauncherViewModel {
             LauncherCmd::ToggleSyncWinAccent => {
                 self.state.suite_cfg.sync_windows_accent =
                     !self.state.suite_cfg.sync_windows_accent;
-                vec![
+                let mut fx = vec![
                     LauncherEffect::SaveSuiteConfig,
                     LauncherEffect::BroadcastSuiteConfigReload,
                     LauncherEffect::Render,
-                ]
+                ];
+                if self.state.suite_cfg.sync_windows_accent {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        windows_accent: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
             }
             LauncherCmd::ToggleSyncTerminal => {
                 self.state.suite_cfg.sync_terminal_palette =
                     !self.state.suite_cfg.sync_terminal_palette;
-                vec![
+                let mut fx = vec![
                     LauncherEffect::SaveSuiteConfig,
                     LauncherEffect::BroadcastSuiteConfigReload,
                     LauncherEffect::Render,
-                ]
+                ];
+                if self.state.suite_cfg.sync_terminal_palette {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        terminal: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
             }
             LauncherCmd::ToggleSyncVsCode => {
                 self.state.suite_cfg.sync_vscode_palette =
                     !self.state.suite_cfg.sync_vscode_palette;
-                vec![
+                let mut fx = vec![
                     LauncherEffect::SaveSuiteConfig,
                     LauncherEffect::BroadcastSuiteConfigReload,
                     LauncherEffect::Render,
-                ]
+                ];
+                if self.state.suite_cfg.sync_vscode_palette {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        vscode: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
+            }
+            LauncherCmd::ToggleSyncObsidian => {
+                self.state.suite_cfg.sync_obsidian_theme =
+                    !self.state.suite_cfg.sync_obsidian_theme;
+                let mut fx = vec![
+                    LauncherEffect::SaveSuiteConfig,
+                    LauncherEffect::BroadcastSuiteConfigReload,
+                    LauncherEffect::Render,
+                ];
+                if self.state.suite_cfg.sync_obsidian_theme {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        obsidian: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
+            }
+            LauncherCmd::ToggleSyncDiscord => {
+                self.state.suite_cfg.sync_discord_theme =
+                    !self.state.suite_cfg.sync_discord_theme;
+                let mut fx = vec![
+                    LauncherEffect::SaveSuiteConfig,
+                    LauncherEffect::BroadcastSuiteConfigReload,
+                    LauncherEffect::Render,
+                ];
+                if self.state.suite_cfg.sync_discord_theme {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        discord: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
+            }
+            LauncherCmd::ToggleSyncFirefoxZen => {
+                self.state.suite_cfg.sync_firefox_zen_theme =
+                    !self.state.suite_cfg.sync_firefox_zen_theme;
+                let mut fx = vec![
+                    LauncherEffect::SaveSuiteConfig,
+                    LauncherEffect::BroadcastSuiteConfigReload,
+                    LauncherEffect::Render,
+                ];
+                if self.state.suite_cfg.sync_firefox_zen_theme {
+                    fx.push(LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+                        firefox_zen: true,
+                        ..Default::default()
+                    }));
+                }
+                fx
             }
         }
     }
@@ -797,5 +876,41 @@ mod tests {
         assert_eq!(LauncherViewModel::widget_alpha_from_ratio(1.0), 230);
         assert_eq!(LauncherViewModel::acrylic_opacity_from_ratio(0.0), 0);
         assert_eq!(LauncherViewModel::acrylic_opacity_from_ratio(1.0), 220);
+    }
+
+    #[test]
+    fn ecosystem_sync_toggles_and_manual_theme_switch_emit_sync_effects() {
+        let mut vm = LauncherViewModel::default_state();
+        // No sync toggles active -> SelectTheme does not emit SyncEcosystem
+        let fx_plain = vm.dispatch(LauncherCmd::SelectTheme(4));
+        assert!(!fx_plain
+            .iter()
+            .any(|e| matches!(e, LauncherEffect::SyncEcosystem(_))));
+
+        // Enabling Obsidian emits immediate Obsidian sync
+        let fx_obs = vm.dispatch(LauncherCmd::ToggleSyncObsidian);
+        assert!(vm.state.suite_cfg.sync_obsidian_theme);
+        assert!(fx_obs.contains(&LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+            obsidian: true,
+            ..Default::default()
+        })));
+
+        // Enabling Discord & Firefox/Zen then switching theme emits combined targets
+        vm.dispatch(LauncherCmd::ToggleSyncDiscord);
+        vm.dispatch(LauncherCmd::ToggleSyncFirefoxZen);
+        let fx_theme = vm.dispatch(LauncherCmd::SelectTheme(5));
+        assert!(fx_theme.contains(&LauncherEffect::SyncEcosystem(EcosystemSyncTargets {
+            obsidian: true,
+            discord: true,
+            firefox_zen: true,
+            ..Default::default()
+        })));
+
+        // Disabling Obsidian does NOT emit SyncEcosystem
+        let fx_off = vm.dispatch(LauncherCmd::ToggleSyncObsidian);
+        assert!(!vm.state.suite_cfg.sync_obsidian_theme);
+        assert!(!fx_off
+            .iter()
+            .any(|e| matches!(e, LauncherEffect::SyncEcosystem(_))));
     }
 }

@@ -61,6 +61,11 @@ pub enum HitId {
     ToggleSyncWinAccent,
     ToggleSyncTerminal,
     ToggleSyncVsCode,
+    ToggleSyncObsidian,
+    ToggleSyncDiscord,
+    ToggleSyncFirefoxZen,
+    SyncEcosystemNow,
+    OpenThemesFolder,
     ApplyVsCode(&'static str),
     OpenWallpaperFolder,
 }

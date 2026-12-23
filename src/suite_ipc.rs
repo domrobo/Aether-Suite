@@ -109,10 +109,13 @@ pub struct SuiteConfig {
     pub acrylic_blur_enabled: bool,
     /// Frosted blur intensity (0..220)
     pub acrylic_blur_opacity: u8,
-    /// Ecosystem palette synchronisation when Wallpaper Engine changes wallpaper
+    /// Ecosystem palette synchronisation (Aether Sync 2.0) on wallpaper or theme change
     pub sync_windows_accent: bool,
     pub sync_terminal_palette: bool,
     pub sync_vscode_palette: bool,
+    pub sync_obsidian_theme: bool,
+    pub sync_discord_theme: bool,
+    pub sync_firefox_zen_theme: bool,
     pub hotkey_launcher: HotkeyBinding,
     pub hotkey_desktop2: HotkeyBinding,
     pub hotkey_widget: HotkeyBinding,
@@ -138,6 +141,9 @@ impl Default for SuiteConfig {
             sync_windows_accent: false,
             sync_terminal_palette: false,
             sync_vscode_palette: false,
+            sync_obsidian_theme: false,
+            sync_discord_theme: false,
+            sync_firefox_zen_theme: false,
             hotkey_launcher: HotkeyBinding::new(0x0001, 0x41), // Alt + A
             hotkey_desktop2: HotkeyBinding::new(0x0001, 0xC0), // Alt + ~
             hotkey_widget: HotkeyBinding::new(0x0001, 0x4D),   // Alt + M

@@ -11,6 +11,7 @@ adaptive_theme.json
 layout_cache.json
 baseline_positions.json
 icon_cache/
+themes/
 lockscreen_synced.jpg
 backup/
 .vscode/

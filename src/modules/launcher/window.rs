@@ -41,6 +41,9 @@ use crate::gdip::{
     SolidBrush,
 };
 use crate::i18n::{tr, Lang};
+use crate::services::theme_sync::{
+    apply_theme_ecosystem_sync, spawn_theme_ecosystem_sync, themes_output_dir, EcosystemSyncTargets,
+};
 use crate::suite_ipc::{
     apply_vscode_preset, broadcast_msg, broadcast_suite_reload_all, create_desktop_shortcut,
     find_repo_asset_dir, is_suite_autostart_enabled, set_suite_autostart_enabled, stop_all_modules,
@@ -403,6 +406,9 @@ impl LauncherApp {
                 }
                 LauncherEffect::BroadcastThemeSync => {
                     broadcast_theme_sync();
+                }
+                LauncherEffect::SyncEcosystem(targets) => {
+                    spawn_theme_ecosystem_sync(self.theme.clone(), targets);
                 }
                 LauncherEffect::ShowToast { msg, is_err } => {
                     pending_toast = Some((msg, is_err));
@@ -984,6 +990,32 @@ impl LauncherApp {
             }
             HitId::ToggleSyncVsCode => {
                 self.dispatch_vm(LauncherCmd::ToggleSyncVsCode);
+            }
+            HitId::ToggleSyncObsidian => {
+                self.dispatch_vm(LauncherCmd::ToggleSyncObsidian);
+            }
+            HitId::ToggleSyncDiscord => {
+                self.dispatch_vm(LauncherCmd::ToggleSyncDiscord);
+            }
+            HitId::ToggleSyncFirefoxZen => {
+                self.dispatch_vm(LauncherCmd::ToggleSyncFirefoxZen);
+            }
+            HitId::SyncEcosystemNow => {
+                let mut targets = EcosystemSyncTargets::from_suite_cfg(&self.vm.state.suite_cfg);
+                if !targets.any() {
+                    // If no toggles are enabled yet, generate Obsidian, Discord, and Firefox/Zen themes
+                    targets.obsidian = true;
+                    targets.discord = true;
+                    targets.firefox_zen = true;
+                }
+                let sum = apply_theme_ecosystem_sync(&self.theme, targets);
+                let uk = self.lang() == Lang::Uk;
+                self.show_toast(sum.format_toast(uk), false);
+            }
+            HitId::OpenThemesFolder => {
+                let dir = themes_output_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                shell_open_uri(&dir.to_string_lossy());
             }
             HitId::ApplyVsCode(preset) => match apply_vscode_preset(preset) {
                 Ok(msg) => self.show_toast(msg, false),

@@ -8,12 +8,11 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use windows::core::{GUID, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -21,14 +20,11 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendNotifyMessageW, HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, WM_SETTINGCHANGE,
-};
 
 use crate::gdip::Color;
+use crate::services::theme_sync::{
+    sync_vscode_accent, sync_windows_dwm, sync_windows_terminal, SyncPalette,
+};
 use crate::suite_ipc::{broadcast_msg, MSG_SUITE_QUIT_ALL};
 use crate::win_utils::{exe_dir, from_wide_nul, to_wide};
 
@@ -983,25 +979,8 @@ pub fn download_and_apply_update(download_url: &str) -> Result<(), String> {
 }
 
 // ============================================================================
-// 5. Ecosystem Palette Synchronisation (Windows 11 DWM, Terminal, VS Code)
+// 5. Ecosystem Palette Synchronisation (delegated to `services::theme_sync`)
 // ============================================================================
-
-fn rgb_hex(r: u8, g: u8, b: u8) -> String {
-    format!("#{:02x}{:02x}{:02x}", r, g, b)
-}
-
-fn reg_write_hkcu_dword(subkey: &str, name: &str, val: u32) {
-    unsafe {
-        let sk = to_wide(subkey);
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_WRITE, &mut hkey).is_ok() {
-            let vn = to_wide(name);
-            let bytes = val.to_le_bytes();
-            let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_DWORD, Some(&bytes));
-            let _ = RegCloseKey(hkey);
-        }
-    }
-}
 
 pub fn apply_ecosystem_palette_sync(
     accent: Color,
@@ -1009,173 +988,14 @@ pub fn apply_ecosystem_palette_sync(
     sync_terminal: bool,
     sync_vscode: bool,
 ) {
-    let r = accent.r();
-    let g = accent.g();
-    let b = accent.b();
-
-    // 1. Windows 11 DWM Accent Color
+    let pal = SyncPalette::from_accent_color(accent);
     if sync_windows {
-        let abgr: u32 = 0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
-        let argb: u32 = 0xC400_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-        reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor", abgr);
-        reg_write_hkcu_dword(
-            "Software\\Microsoft\\Windows\\DWM",
-            "ColorizationColor",
-            argb,
-        );
-        reg_write_hkcu_dword(
-            "Software\\Microsoft\\Windows\\DWM",
-            "ColorizationAfterglow",
-            argb,
-        );
-        reg_write_hkcu_dword(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
-            "AccentColorMenu",
-            abgr,
-        );
-        unsafe {
-            let _ = SendNotifyMessageW(
-                HWND_BROADCAST,
-                WM_DWMCOLORIZATIONCOLORCHANGED,
-                WPARAM(argb as usize),
-                LPARAM(1),
-            );
-            let imm = to_wide("ImmersiveColorSet");
-            let _ = SendNotifyMessageW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                WPARAM(0),
-                LPARAM(imm.as_ptr() as isize),
-            );
-        }
+        sync_windows_dwm(&pal);
     }
-
-    // 2. Windows Terminal Adaptive Color Scheme
     if sync_terminal {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let candidates = [
-                PathBuf::from(&local)
-                    .join("Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json"),
-                PathBuf::from(&local)
-                    .join("Packages\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\\LocalState\\settings.json"),
-                PathBuf::from(&local).join("Microsoft\\Windows Terminal\\settings.json"),
-            ];
-            for path in candidates {
-                if !path.is_file() {
-                    continue;
-                }
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                        let bg_r = (r as u32 / 14 + 9).min(30) as u8;
-                        let bg_g = (g as u32 / 14 + 10).min(30) as u8;
-                        let bg_b = (b as u32 / 14 + 14).min(34) as u8;
-                        let acc_hex = rgb_hex(r, g, b);
-                        let scheme = json!({
-                            "name": "Aether Sync",
-                            "background": rgb_hex(bg_r, bg_g, bg_b),
-                            "foreground": "#EBF0FA",
-                            "cursorColor": acc_hex,
-                            "selectionBackground": rgb_hex((r as u32 / 3) as u8, (g as u32 / 3) as u8, (b as u32 / 3) as u8),
-                            "black": "#151822",
-                            "red": "#F38BA8",
-                            "green": "#A6E3A1",
-                            "yellow": "#F9E2AF",
-                            "blue": acc_hex,
-                            "purple": "#CBA6F7",
-                            "cyan": "#89DCEB",
-                            "white": "#CDD6F4",
-                            "brightBlack": "#585B70",
-                            "brightRed": "#F38BA8",
-                            "brightGreen": "#A6E3A1",
-                            "brightYellow": "#F9E2AF",
-                            "brightBlue": acc_hex,
-                            "brightPurple": "#CBA6F7",
-                            "brightCyan": "#94E2D5",
-                            "brightWhite": "#FFFFFF"
-                        });
-                        if let Some(obj) = root.as_object_mut() {
-                            let schemes = obj
-                                .entry("schemes")
-                                .or_insert_with(|| Value::Array(Vec::new()));
-                            if let Some(arr) = schemes.as_array_mut() {
-                                if let Some(slot) = arr
-                                    .iter_mut()
-                                    .find(|s| s.get("name").and_then(|n| n.as_str()) == Some("Aether Sync"))
-                                {
-                                    *slot = scheme;
-                                } else {
-                                    arr.push(scheme);
-                                }
-                            }
-                            let profiles = obj
-                                .entry("profiles")
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            if let Some(p_obj) = profiles.as_object_mut() {
-                                let defs = p_obj
-                                    .entry("defaults")
-                                    .or_insert_with(|| Value::Object(Map::new()));
-                                if let Some(d_obj) = defs.as_object_mut() {
-                                    d_obj.insert(
-                                        "colorScheme".to_string(),
-                                        Value::String("Aether Sync".to_string()),
-                                    );
-                                }
-                            }
-                        }
-                        if let Ok(out) = serde_json::to_string_pretty(&root) {
-                            let _ = std::fs::write(&path, out);
-                        }
-                    }
-                }
-            }
-        }
+        let _ = sync_windows_terminal(&pal);
     }
-
-    // 3. VS Code Accent Highlights Sync (`workbench.colorCustomizations`)
     if sync_vscode {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let path = PathBuf::from(appdata).join("Code\\User\\settings.json");
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                    let acc_hex = rgb_hex(r, g, b);
-                    let dim_hex = rgb_hex(
-                        ((r as u32) * 3 / 5) as u8,
-                        ((g as u32) * 3 / 5) as u8,
-                        ((b as u32) * 3 / 5) as u8,
-                    );
-                    if let Some(obj) = root.as_object_mut() {
-                        let cust = obj
-                            .entry("workbench.colorCustomizations")
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Some(c_obj) = cust.as_object_mut() {
-                            c_obj.insert("focusBorder".to_string(), Value::String(acc_hex.clone()));
-                            c_obj.insert(
-                                "activityBarBadge.background".to_string(),
-                                Value::String(acc_hex.clone()),
-                            );
-                            c_obj.insert(
-                                "tab.activeBorderTop".to_string(),
-                                Value::String(acc_hex.clone()),
-                            );
-                            c_obj.insert(
-                                "statusBarItem.remoteBackground".to_string(),
-                                Value::String(dim_hex.clone()),
-                            );
-                            c_obj.insert(
-                                "textLink.foreground".to_string(),
-                                Value::String(acc_hex.clone()),
-                            );
-                            c_obj.insert(
-                                "button.background".to_string(),
-                                Value::String(dim_hex),
-                            );
-                        }
-                    }
-                    if let Ok(out) = serde_json::to_string_pretty(&root) {
-                        let _ = std::fs::write(&path, out);
-                    }
-                }
-            }
-        }
+        let _ = sync_vscode_accent(&pal);
     }
 }

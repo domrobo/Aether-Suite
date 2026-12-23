@@ -41,6 +41,7 @@ use crate::modules::dashboard::model::{
 use crate::modules::dashboard::sections::{default_sections, DashboardSection};
 use crate::modules::dashboard::view::{make_tray_icon, sample_accent};
 use crate::modules::dashboard::viewmodel::{DashCmd, DashEffect, DashboardViewModel};
+use crate::services::theme_sync::{spawn_theme_ecosystem_sync, EcosystemSyncTargets};
 use crate::services::wallpaper_sync::{find_wallpaper_engine_dir, WallpaperSyncService};
 use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
@@ -170,6 +171,10 @@ impl DashApp {
                 }
                 DashEffect::BroadcastThemeSync => {
                     broadcast_theme_sync();
+                    let targets = EcosystemSyncTargets::from_suite_cfg(&self.vm.state.suite_cfg);
+                    if targets.any() {
+                        spawn_theme_ecosystem_sync(self.vm.state.current_theme(), targets);
+                    }
                 }
                 DashEffect::SendWorker(wcmd) => {
                     let _ = self.worker_tx.send(wcmd);
@@ -329,13 +334,13 @@ impl DashApp {
 
     fn spawn_wallpaper_sync(&self) {
         let st = &self.vm.state;
+        let targets = EcosystemSyncTargets::from_suite_cfg(&st.suite_cfg);
         self.wallpaper_sync.spawn_sync(
             self.hwnd,
             WM_APP_ADAPTIVE_THEME,
             st.mon_index,
-            st.suite_cfg.sync_windows_accent,
-            st.suite_cfg.sync_terminal_palette,
-            st.suite_cfg.sync_vscode_palette,
+            targets,
+            st.cfg.theme_index == 0,
         );
     }
 

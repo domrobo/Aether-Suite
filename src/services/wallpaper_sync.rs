@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::ecosystem::apply_ecosystem_palette_sync;
 use crate::gdip::{Bitmap, Graphics, RectI, SMOOTHING_HIGH_QUALITY};
+use crate::services::theme_sync::{apply_theme_ecosystem_sync, EcosystemSyncTargets};
 use crate::smtc::wait_winrt_op;
 use crate::theme::{
     broadcast_theme_sync, crystal_glass_adaptive_theme, save_adaptive_theme,
@@ -449,9 +449,8 @@ impl WallpaperSyncService {
         notify_hwnd: HWND,
         notify_msg: u32,
         mon_idx: usize,
-        sync_win: bool,
-        sync_term: bool,
-        sync_vsc: bool,
+        targets: EcosystemSyncTargets,
+        auto_theme_active: bool,
     ) {
         let Some(cfg_path) = self.cfg_path.clone() else {
             return;
@@ -503,8 +502,8 @@ impl WallpaperSyncService {
                     });
 
                 if let Some(adaptive) = adaptive_opt {
-                    let accent = adaptive.accent1;
                     save_adaptive_theme(&adaptive);
+                    let adaptive_for_eco = adaptive.clone();
                     if let Ok(mut slot) = adaptive_slot.lock() {
                         *slot = Some(adaptive);
                     }
@@ -521,8 +520,8 @@ impl WallpaperSyncService {
                             save_and_apply_lock_screen_bitmap(&lb);
                         }
                     }
-                    if sync_win || sync_term || sync_vsc {
-                        apply_ecosystem_palette_sync(accent, sync_win, sync_term, sync_vsc);
+                    if auto_theme_active && targets.any() {
+                        let _ = apply_theme_ecosystem_sync(&adaptive_for_eco, targets);
                     }
                 }
             }
