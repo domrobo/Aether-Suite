@@ -2,7 +2,7 @@
 name = "aether-suite"
 version = "3.1.0"
 edition = "2021"
-license-file = "LICENSE"
+license = "PolyForm-Noncommercial-1.0.0"
 description = "Aether Suite for Windows 11 — Unified Liquid Glass Widgets & Settings Launcher in pure Rust"
 
 [lib]
