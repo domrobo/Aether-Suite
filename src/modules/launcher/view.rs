@@ -1,11 +1,12 @@
-//! Liquid Glass / Aether Eclipse GDI+ renderer for Aether Suite Launcher.
-//! Draws the window frame, sidebar, header, and all 4 settings tabs plus toast overlay.
+//! Discord / Antigravity-inspired layered matte GDI+ renderer for Aether Suite Launcher.
+//! Fully synchronized with the active `SuiteTheme` / adaptive wallpaper palette while preserving
+//! clean flat elevation surfaces, hairline dividers, modern switches, and `<kbd>` hotkey chips.
 
 use crate::ecosystem::APP_VERSION;
 use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, PathGradientBrush,
-    Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT,
-    COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
+    Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointF, PointI,
+    RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
+    STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
 use crate::i18n::{dash_block_title, tr};
 use crate::theme::SuiteTheme;
@@ -15,7 +16,124 @@ use super::anim::lerp_color;
 use super::model::{DragSlider, HitId};
 use super::window::{LauncherApp, LauncherShellKey};
 
+/// Theme-synchronized Discord / Antigravity surface palette derived from `SuiteTheme`.
+#[derive(Clone, Copy)]
+struct LauncherPalette {
+    sidebar_bg: Color,
+    content_bg: Color,
+    card_bg: Color,
+    card_border: Color,
+    control_bg: Color,
+    control_hover: Color,
+    control_border: Color,
+    input_bg: Color,
+    divider: Color,
+    outer_border: Color,
+    accent: Color,
+    accent_hover: Color,
+    accent_soft: Color,
+    accent_fg: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    text_muted: Color,
+    switch_off: Color,
+    online_dot: Color,
+    online_halo: Color,
+    offline_dot: Color,
+    danger_bg: Color,
+    danger_hover: Color,
+    danger_border: Color,
+    danger_fg: Color,
+}
+
+impl LauncherPalette {
+    fn from_theme(th: &SuiteTheme, frosted: bool) -> Self {
+        let lift = |c: Color, delta: i32, alpha: u8| -> Color {
+            Color::argb(
+                alpha,
+                (c.r() as i32 + delta).clamp(0, 255) as u8,
+                (c.g() as i32 + delta).clamp(0, 255) as u8,
+                (c.b() as i32 + delta).clamp(0, 255) as u8,
+            )
+        };
+        let mix = |a: Color, b: Color, t: f32, alpha: u8| -> Color {
+            let c = lerp_color(a, b, t);
+            Color::argb(alpha, c.r(), c.g(), c.b())
+        };
+
+        // Anchor matte surfaces to Discord/Antigravity charcoal lightness while preserving theme hue
+        let base_dark = mix(th.bg_bot, Color::rgb(18, 19, 24), 0.34, 255);
+        let base_mid = mix(th.bg_top, Color::rgb(26, 28, 35), 0.34, 255);
+
+        let sb_alpha = if frosted { 216 } else { 252 };
+        let ct_alpha = if frosted { 196 } else { 252 };
+
+        let sidebar_bg = lift(base_dark, 2, sb_alpha);
+        let content_bg = lift(base_mid, 7, ct_alpha);
+        let card_bg = lift(base_mid, 16, if frosted { 210 } else { 250 });
+        let control_bg = lift(base_mid, 26, 250);
+        let control_hover = lift(base_mid, 38, 252);
+        let input_bg = lift(base_dark, -2, 245);
+
+        let accent = SuiteTheme::with_alpha(th.accent1, 255);
+        let accent_hover = lift(accent, 18, 255);
+        let accent_soft = SuiteTheme::with_alpha(accent, 34);
+
+        // Auto-contrast foreground for solid accent buttons & active badges
+        let luma =
+            0.299 * (accent.r() as f32) + 0.587 * (accent.g() as f32) + 0.114 * (accent.b() as f32);
+        let accent_fg = if luma > 152.0 {
+            Color::rgb(15, 17, 22)
+        } else {
+            Color::WHITE
+        };
+
+        let text_primary = mix(Color::rgb(242, 244, 248), th.text_main, 0.25, 255);
+        let text_secondary = mix(Color::rgb(154, 160, 175), th.text_sub, 0.30, 255);
+        let text_muted = mix(Color::rgb(118, 124, 140), th.text_sub, 0.22, 255);
+
+        let card_border = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.35, 24);
+        let control_border = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.30, 32);
+        let divider = mix(Color::rgb(255, 255, 255), th.sub_rim, 0.25, 20);
+        let outer_border = mix(Color::rgb(255, 255, 255), th.rim_top, 0.38, 52);
+
+        let switch_off = mix(Color::rgb(78, 84, 98), th.bg_top, 0.20, 255);
+
+        Self {
+            sidebar_bg,
+            content_bg,
+            card_bg,
+            card_border,
+            control_bg,
+            control_hover,
+            control_border,
+            input_bg,
+            divider,
+            outer_border,
+            accent,
+            accent_hover,
+            accent_soft,
+            accent_fg,
+            text_primary,
+            text_secondary,
+            text_muted,
+            switch_off,
+            online_dot: Color::rgb(35, 165, 90),
+            online_halo: Color::argb(46, 35, 165, 90),
+            offline_dot: Color::rgb(108, 114, 128),
+            danger_bg: Color::argb(26, 237, 66, 69),
+            danger_hover: Color::argb(56, 237, 66, 69),
+            danger_border: Color::argb(78, 237, 66, 69),
+            danger_fg: Color::rgb(252, 142, 146),
+        }
+    }
+}
+
 impl LauncherApp {
+    fn palette(&self) -> LauncherPalette {
+        LauncherPalette::from_theme(&self.theme, self.suite_cfg.acrylic_blur_enabled)
+    }
+
     pub(super) fn present_only(&self) {
         if let Some(ref surf) = self.surface {
             let win_alpha = self.anim.window_const_alpha().max(1);
@@ -37,9 +155,9 @@ impl LauncherApp {
         }
 
         let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
-        let rad = self.s(22.0);
-        let header_h = self.s(58.0);
-        let sidebar_w = self.s(208.0);
+        let rad = self.s(14.0);
+        let topbar_h = self.s(46.0);
+        let sidebar_w = self.s(218.0);
         let th = self.theme.clone();
         let blur_x = if self.suite_cfg.acrylic_blur_enabled {
             self.left + self.pad
@@ -76,21 +194,20 @@ impl LauncherApp {
         let w = self.width;
         let h = self.height;
 
-        // Rebuild static shell + extract raw PARGB slice ONLY when window chrome/theme/blur changed.
-        // Every animation frame blits this shell with a ~0.15ms raw `memcpy`!
+        // Rebuild static Discord/Antigravity window shell ONLY when chrome/theme/blur changes.
         if self.shell_pixels_key != Some(shell_key) || self.shell_pixels.is_none() {
             if let Some(shell_bmp) = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
-                // Multi-layer soft ambient shadow
+                // Crisp multi-layer ambient drop shadow
                 for i in (1..=5).rev() {
-                    let sp = scale(i as f32 * 2.8, dpi);
+                    let sp = scale(i as f32 * 2.5, dpi);
                     let sr = RectI::new(
                         card.x - sp / 2,
-                        card.y + scale(i as f32 * 1.4, dpi),
+                        card.y + scale(i as f32 * 1.3, dpi),
                         card.width + sp,
                         card.height + sp / 2,
                     );
                     if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
-                        let sb = SolidBrush::new(Color::argb(20, 3, 2, 10));
+                        let sb = SolidBrush::new(Color::argb(22, 0, 0, 0));
                         sg.fill_path(&sb, &p);
                     }
                 }
@@ -104,82 +221,38 @@ impl LauncherApp {
                         drew_blur = backdrop_ref.draw_aligned(sg, card, screen_card, blur_op);
                     }
 
-                    let (a_top, a_bot) = if drew_blur { (165, 190) } else { (246, 250) };
-                    let bg = LinearGradientBrush::new_i(
-                        PointI::new(card.x, card.y),
-                        PointI::new(card.right(), card.bottom()),
-                        SuiteTheme::with_alpha(th_s.bg_top, a_top),
-                        SuiteTheme::with_alpha(th_s.bg_bot, a_bot),
-                    );
-                    sg.fill_rect_i(&bg, card);
+                    let pal = LauncherPalette::from_theme(&th_s, drew_blur);
 
-                    // Top-left & top-right theme ambient glow
-                    if let Some(gp1) = GraphicsPath::ellipse(
-                        card.x - scale(80.0, dpi),
-                        card.y - scale(90.0, dpi),
-                        scale(360.0, dpi),
-                        scale(240.0, dpi),
-                    ) {
-                        if let Some(pgb) = PathGradientBrush::from_path(
-                            &gp1,
-                            SuiteTheme::with_alpha(th_s.accent1, 56),
-                            Color::argb(0, th_s.accent1.r(), th_s.accent1.g(), th_s.accent1.b()),
-                        ) {
-                            sg.fill_path(&pgb, &gp1);
-                        }
-                    }
-                    if let Some(gp2) = GraphicsPath::ellipse(
-                        card.right() - scale(280.0, dpi),
-                        card.y - scale(60.0, dpi),
-                        scale(360.0, dpi),
-                        scale(260.0, dpi),
-                    ) {
-                        if let Some(pgb) = PathGradientBrush::from_path(
-                            &gp2,
-                            SuiteTheme::with_alpha(th_s.accent2, 46),
-                            Color::argb(0, th_s.accent2.r(), th_s.accent2.g(), th_s.accent2.b()),
-                        ) {
-                            sg.fill_path(&pgb, &gp2);
-                        }
-                    }
+                    // Right content surface (matte elevated canvas)
+                    let content_bg = SolidBrush::new(pal.content_bg);
+                    sg.fill_rect_i(&content_bg, card);
 
-                    // Left sidebar subtle dark tint
-                    let sb_rect =
-                        RectI::new(card.x, card.y + header_h, sidebar_w, card.height - header_h);
-                    let sb_bg = SolidBrush::new(Color::argb(95, 6, 5, 12));
+                    // Full-height left sidebar surface (deeper charcoal step — Discord / Antigravity split)
+                    let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
+                    let sb_bg = SolidBrush::new(pal.sidebar_bg);
                     sg.fill_rect_i(&sb_bg, sb_rect);
 
-                    // Hairline dividers
-                    let div_pen = Pen::new(Color::argb(30, 210, 195, 255), 1.0);
+                    // Ultra-subtle hairline dividers (sidebar | content, and right topbar bottom)
+                    let div_pen = Pen::new(pal.divider, 1.0);
                     sg.draw_line(
                         &div_pen,
-                        card.x as f32,
-                        (card.y + header_h) as f32,
-                        card.right() as f32,
-                        (card.y + header_h) as f32,
+                        (card.x + sidebar_w) as f32,
+                        card.y as f32,
+                        (card.x + sidebar_w) as f32,
+                        card.bottom() as f32,
                     );
                     sg.draw_line(
                         &div_pen,
                         (card.x + sidebar_w) as f32,
-                        (card.y + header_h) as f32,
-                        (card.x + sidebar_w) as f32,
-                        card.bottom() as f32,
+                        (card.y + topbar_h) as f32,
+                        card.right() as f32,
+                        (card.y + topbar_h) as f32,
                     );
 
                     sg.reset_clip();
 
-                    // Outer specular glass border (theme-synced)
-                    let rim = LinearGradientBrush::new_i(
-                        PointI::new(card.x, card.y),
-                        PointI::new(card.right(), card.bottom()),
-                        th_s.rim_top,
-                        th_s.rim_bot,
-                    );
-                    rim.set_blend(
-                        &[th_s.rim_top, th_s.rim_mid, th_s.rim_mid, th_s.rim_bot],
-                        &[0.0, 0.35, 0.65, 1.0],
-                    );
-                    let border_pen = Pen::from_brush(&rim, (1.3 * dpi).max(1.0));
+                    // Crisp 1px matte outer frame
+                    let border_pen = Pen::new(pal.outer_border, 1.0);
                     sg.draw_path(&border_pen, &card_path);
                 }
             }) {
@@ -200,28 +273,34 @@ impl LauncherApp {
             surf.clear_transparent();
         }
 
+        let pal = self.palette();
+
         if let Some(g) = surf.graphics() {
             g.setup_ui_no_clear();
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
 
-                let sb_rect =
-                    RectI::new(card.x, card.y + header_h, sidebar_w, card.height - header_h);
-
-                // 1. Header
+                // 1. Full-height Left Sidebar (brand + nav + bottom actions)
                 self.recording_in_scroll = false;
-                self.draw_header(&g, RectI::new(card.x, card.y, card.width, header_h));
+                let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
+                self.draw_sidebar(&g, sb_rect, topbar_h);
 
-                // 2. Sidebar
-                self.draw_sidebar(&g, sb_rect);
+                // 2. Right Topbar (breadcrumb title + window controls)
+                let top_r = RectI::new(
+                    card.x + sidebar_w,
+                    card.y,
+                    card.width - sidebar_w,
+                    topbar_h,
+                );
+                self.draw_topbar(&g, top_r);
 
-                // 3. Active Tab Content (smoothly scrolled & animated clipped viewport)
+                // 3. Active Tab Content (smoothly scrolled & clipped viewport)
                 let content_r = RectI::new(
-                    card.x + sidebar_w + self.s(22.0),
-                    card.y + header_h + self.s(16.0),
-                    card.width - sidebar_w - self.s(36.0),
-                    card.height - header_h - self.s(30.0),
+                    card.x + sidebar_w + self.s(24.0),
+                    card.y + topbar_h + self.s(18.0),
+                    card.width - sidebar_w - self.s(38.0),
+                    card.height - topbar_h - self.s(30.0),
                 );
                 self.content_viewport = content_r;
                 self.recording_in_scroll = true;
@@ -233,7 +312,7 @@ impl LauncherApp {
                 let draw_r = RectI::new(
                     content_r.x,
                     content_r.y - scroll_px + enter_off,
-                    content_r.width - self.s(10.0),
+                    content_r.width - self.s(12.0),
                     content_r.height,
                 );
                 let content_h = match self.active_tab {
@@ -251,64 +330,91 @@ impl LauncherApp {
                     self.scroll_y = self.max_scroll;
                 }
 
-                // Sleek glass scrollbar driven by smooth scroll_cur
+                // Slim Discord/Antigravity scrollbar
                 if self.max_scroll > 0 {
-                    let sb_w = self.s(4.0).max(3);
+                    let sb_w = self.s(5.0).max(4);
                     let sb_x = content_r.right() - sb_w;
                     let track_r = RectI::new(sb_x, content_r.y, sb_w, content_r.height);
                     if let Some(tp) = GraphicsPath::round_rect(track_r, sb_w / 2) {
-                        let tb = SolidBrush::new(Color::argb(30, 210, 198, 255));
+                        let tb = SolidBrush::new(Color::argb(14, 255, 255, 255));
                         g.fill_path(&tb, &tp);
                     }
                     let vis_ratio =
-                        (content_r.height as f64 / content_h.max(1) as f64).clamp(0.15, 1.0);
+                        (content_r.height as f64 / content_h.max(1) as f64).clamp(0.14, 1.0);
                     let thumb_h =
-                        ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(26.0));
-                    let scroll_frac =
-                        (self.anim.scroll_cur as f64 / self.max_scroll.max(1) as f64).clamp(0.0, 1.0);
+                        ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(28.0));
+                    let scroll_frac = (self.anim.scroll_cur as f64 / self.max_scroll.max(1) as f64)
+                        .clamp(0.0, 1.0);
                     let thumb_y = content_r.y
                         + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
                     let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
                     if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
-                        let hb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 165));
+                        let hb = SolidBrush::new(SuiteTheme::with_alpha(pal.text_muted, 115));
                         g.fill_path(&hb, &hp);
                     }
                 }
 
-                // Smoothly sliding & fading toast feedback banner
+                // Clean floating Antigravity / Discord toast notification
                 let toast_t = self.anim.toast_t.clamp(0.0, 1.0);
                 if !self.toast.is_empty() && toast_t > 0.01 {
-                    let f_toast = Font::new("Segoe UI Semibold", 8.6);
-                    let sf_c =
-                        StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
-                    let slide_y = ((1.0 - toast_t) * self.s(16.0) as f32).round() as i32;
+                    let f_toast = Font::new("Segoe UI Semibold", 8.5);
+                    let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+                    let slide_y = ((1.0 - toast_t) * self.s(14.0) as f32).round() as i32;
                     let tr = RectI::new(
-                        content_r.x + self.s(24.0),
-                        card.bottom() - self.s(44.0) + slide_y,
-                        content_r.width - self.s(48.0),
-                        self.s(30.0),
+                        content_r.x + self.s(16.0),
+                        card.bottom() - self.s(46.0) + slide_y,
+                        content_r.width - self.s(44.0),
+                        self.s(34.0),
                     );
-                    let bg_a = (235.0 * toast_t).round() as u8;
-                    let rim_a = (190.0 * toast_t).round() as u8;
+                    let bg_a = (246.0 * toast_t).round() as u8;
+                    let rim_a = (56.0 * toast_t).round() as u8;
+                    let bar_a = (255.0 * toast_t).round() as u8;
                     let txt_a = (255.0 * toast_t).round() as u8;
-                    if let Some(tp) = GraphicsPath::round_rect(tr, self.s(15.0)) {
-                        let bg_col = if self.toast_is_err {
-                            Color::argb(bg_a, 68, 18, 28)
-                        } else {
-                            Color::argb(bg_a, 22, 34, 30)
-                        };
-                        let rim_col = if self.toast_is_err {
-                            Color::argb(rim_a, 248, 113, 113)
-                        } else {
-                            Color::argb(rim_a, 110, 231, 183)
-                        };
+                    if let Some(tp) = GraphicsPath::round_rect(tr, self.s(8.0)) {
+                        let bg_col = Color::argb(
+                            bg_a,
+                            pal.sidebar_bg.r(),
+                            pal.sidebar_bg.g(),
+                            pal.sidebar_bg.b(),
+                        );
                         let tb = SolidBrush::new(bg_col);
-                        let tpen = Pen::new(rim_col, 1.2);
+                        let tpen = Pen::new(Color::argb(rim_a, 255, 255, 255), 1.0);
                         g.fill_path(&tb, &tp);
                         g.draw_path(&tpen, &tp);
                     }
-                    let txt_b = SolidBrush::new(Color::argb(txt_a, 255, 255, 255));
-                    g.draw_string(&self.toast, &f_toast, &txt_b, RectF::from_rect(tr), &sf_c);
+                    let stripe_col = if self.toast_is_err {
+                        Color::argb(bar_a, 237, 66, 69)
+                    } else {
+                        Color::argb(bar_a, 35, 165, 90)
+                    };
+                    let stripe_r = RectI::new(
+                        tr.x + self.s(6.0),
+                        tr.y + self.s(7.0),
+                        self.s(3.0),
+                        tr.height - self.s(14.0),
+                    );
+                    if let Some(sp) = GraphicsPath::round_rect(stripe_r, self.s(2.0)) {
+                        let sb = SolidBrush::new(stripe_col);
+                        g.fill_path(&sb, &sp);
+                    }
+                    let txt_b = SolidBrush::new(Color::argb(
+                        txt_a,
+                        pal.text_primary.r(),
+                        pal.text_primary.g(),
+                        pal.text_primary.b(),
+                    ));
+                    g.draw_string(
+                        &self.toast,
+                        &f_toast,
+                        &txt_b,
+                        RectF::new(
+                            (tr.x + self.s(18.0)) as f32,
+                            tr.y as f32,
+                            (tr.width - self.s(28.0)) as f32,
+                            tr.height as f32,
+                        ),
+                        &sf_l,
+                    );
                 }
 
                 g.reset_clip();
@@ -322,30 +428,149 @@ impl LauncherApp {
         self.sync_anim_timer();
     }
 
-    fn draw_header(&mut self, g: &Graphics, r: RectI) {
-        // Emblem circle + diamond star
-        let orb_sz = self.s(30.0);
-        let orb = RectI::new(
-            r.x + self.s(18.0),
-            r.y + (r.height - orb_sz) / 2,
-            orb_sz,
-            orb_sz,
-        );
-        let orb_bg = LinearGradientBrush::new_i(
-            PointI::new(orb.x, orb.y),
-            PointI::new(orb.right(), orb.bottom()),
-            SuiteTheme::with_alpha(self.theme.accent1, 105),
-            SuiteTheme::with_alpha(self.theme.accent2, 82),
-        );
-        let orb_pen = Pen::new(SuiteTheme::with_alpha(self.theme.rim_top, 200), 1.3);
-        g.fill_ellipse_i(&orb_bg, orb);
-        g.draw_ellipse_i(&orb_pen, orb);
+    fn draw_topbar(&mut self, g: &Graphics, r: RectI) {
+        let pal = self.palette();
+        let lang = self.lang();
+        let tab_name = match self.active_tab {
+            0 => tr(lang, "Лаунчер і Модулі", "Launcher & Modules"),
+            1 => "Desktop 2.0",
+            2 => tr(lang, "Медіа Віджет", "Media Widget"),
+            _ => tr(lang, "Control Center", "Control Centre"),
+        };
 
-        let cx = (orb.x + orb.width / 2) as f32;
-        let cy = (orb.y + orb.height / 2) as f32;
-        let rs = self.s(8.0) as f32;
-        let ri = self.s(2.8) as f32;
-        let star_b = SolidBrush::new(self.theme.accent2);
+        let f_crumb = Font::new("Segoe UI", 8.6);
+        let f_cur = Font::new("Segoe UI Semibold", 9.0);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+
+        let b_muted = SolidBrush::new(pal.text_muted);
+        let b_main = SolidBrush::new(pal.text_primary);
+        let prefix = tr(lang, "Налаштування", "Settings");
+        let prefix_w = self.s(82.0);
+
+        g.draw_string(
+            prefix,
+            &f_crumb,
+            &b_muted,
+            RectF::new(
+                (r.x + self.s(24.0)) as f32,
+                r.y as f32,
+                prefix_w as f32,
+                r.height as f32,
+            ),
+            &sf_l,
+        );
+        g.draw_string(
+            "/",
+            &f_crumb,
+            &b_muted,
+            RectF::new(
+                (r.x + self.s(24.0) + prefix_w) as f32,
+                r.y as f32,
+                self.s(14.0) as f32,
+                r.height as f32,
+            ),
+            &sf_l,
+        );
+        g.draw_string(
+            tab_name,
+            &f_cur,
+            &b_main,
+            RectF::new(
+                (r.x + self.s(24.0) + prefix_w + self.s(14.0)) as f32,
+                r.y as f32,
+                self.s(240.0) as f32,
+                r.height as f32,
+            ),
+            &sf_l,
+        );
+
+        // Modern rounded-square window controls (Minimize & Close to tray)
+        let btn_w = self.s(30.0);
+        let btn_h = self.s(26.0);
+        let by = r.y + (r.height - btn_h) / 2;
+        let r_close = RectI::new(r.right() - self.s(12.0) - btn_w, by, btn_w, btn_h);
+        let r_min = RectI::new(r_close.x - self.s(4.0) - btn_w, by, btn_w, btn_h);
+
+        self.push_hit(HitId::WinMinimize, r_min);
+        self.push_hit(HitId::WinCloseToTray, r_close);
+
+        let hov_min = self.hover_hit == Some(HitId::WinMinimize);
+        if hov_min {
+            if let Some(p) = GraphicsPath::round_rect(r_min, self.s(6.0)) {
+                let hb = SolidBrush::new(Color::argb(24, 255, 255, 255));
+                g.fill_path(&hb, &p);
+            }
+        }
+        let mp = Pen::new(
+            if hov_min {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            1.4,
+        );
+        g.draw_line(
+            &mp,
+            (r_min.x + self.s(10.0)) as f32,
+            (r_min.y + btn_h / 2) as f32,
+            (r_min.right() - self.s(10.0)) as f32,
+            (r_min.y + btn_h / 2) as f32,
+        );
+
+        let hov_close = self.hover_hit == Some(HitId::WinCloseToTray);
+        if hov_close {
+            if let Some(p) = GraphicsPath::round_rect(r_close, self.s(6.0)) {
+                let hb = SolidBrush::new(Color::rgb(218, 55, 60));
+                g.fill_path(&hb, &p);
+            }
+        }
+        let cp = Pen::new(
+            if hov_close {
+                Color::WHITE
+            } else {
+                pal.text_secondary
+            },
+            1.4,
+        );
+        let px = self.s(10.5) as f32;
+        let py = self.s(8.5) as f32;
+        g.draw_line(
+            &cp,
+            r_close.x as f32 + px,
+            r_close.y as f32 + py,
+            r_close.right() as f32 - px,
+            r_close.bottom() as f32 - py,
+        );
+        g.draw_line(
+            &cp,
+            r_close.right() as f32 - px,
+            r_close.y as f32 + py,
+            r_close.x as f32 + px,
+            r_close.bottom() as f32 - py,
+        );
+    }
+
+    fn draw_sidebar(&mut self, g: &Graphics, r: RectI, topbar_h: i32) {
+        let pal = self.palette();
+        let lang = self.lang();
+
+        // Brand block at top of sidebar (aligned to topbar height)
+        let badge_sz = self.s(26.0);
+        let badge = RectI::new(
+            r.x + self.s(14.0),
+            r.y + (topbar_h - badge_sz) / 2,
+            badge_sz,
+            badge_sz,
+        );
+        if let Some(bp) = GraphicsPath::round_rect(badge, self.s(7.0)) {
+            let bb = SolidBrush::new(pal.accent);
+            g.fill_path(&bb, &bp);
+        }
+        let cx = (badge.x + badge.width / 2) as f32;
+        let cy = (badge.y + badge.height / 2) as f32;
+        let rs = self.s(7.0) as f32;
+        let ri = self.s(2.4) as f32;
+        let star_b = SolidBrush::new(pal.accent_fg);
         g.fill_polygon(
             &star_b,
             &[
@@ -360,77 +585,43 @@ impl LauncherApp {
             ],
         );
 
-        let f_title = Font::new("Segoe UI Semibold", 11.5);
+        let f_brand = Font::new("Segoe UI Semibold", 10.2);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-
-        let tb = SolidBrush::new(Color::rgb(248, 245, 255));
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let brand_b = SolidBrush::new(pal.text_primary);
         g.draw_string(
             "Aether Suite",
-            &f_title,
-            &tb,
+            &f_brand,
+            &brand_b,
             RectF::new(
-                (orb.right() + self.s(11.0)) as f32,
+                (badge.right() + self.s(10.0)) as f32,
                 r.y as f32,
-                self.s(160.0) as f32,
-                r.height as f32,
+                (r.width - self.s(54.0)) as f32,
+                topbar_h as f32,
             ),
             &sf_l,
         );
 
-        // Window buttons (Minimize to tray & Close to tray)
-        let btn_sz = self.s(30.0);
-        let by = r.y + (r.height - btn_sz) / 2;
-        let r_close = RectI::new(r.right() - self.s(16.0) - btn_sz, by, btn_sz, btn_sz);
-        let r_min = RectI::new(r_close.x - self.s(6.0) - btn_sz, by, btn_sz, btn_sz);
+        // Subtle section divider under brand header
+        self.draw_hairline(g, r.x + self.s(12.0), r.y + topbar_h, r.width - self.s(24.0));
 
-        self.push_hit(HitId::WinMinimize, r_min);
-        self.push_hit(HitId::WinCloseToTray, r_close);
-
-        if self.hover_hit == Some(HitId::WinMinimize) {
-            let hb = SolidBrush::new(Color::argb(36, 255, 255, 255));
-            g.fill_ellipse_i(&hb, r_min);
-        }
-        let mp = Pen::new(Color::rgb(210, 205, 230), 1.6);
-        g.draw_line(
-            &mp,
-            (r_min.x + self.s(9.0)) as f32,
-            (r_min.y + btn_sz / 2) as f32,
-            (r_min.right() - self.s(9.0)) as f32,
-            (r_min.y + btn_sz / 2) as f32,
+        // Discord/Antigravity uppercase category label
+        let f_cat = Font::new("Segoe UI Semibold", 7.1);
+        let cat_b = SolidBrush::new(pal.text_muted);
+        let cat_y = r.y + topbar_h + self.s(14.0);
+        g.draw_string(
+            tr(lang, "МОДУЛІ ТА СИСТЕМА", "WORKSPACE & MODULES"),
+            &f_cat,
+            &cat_b,
+            RectF::new(
+                (r.x + self.s(16.0)) as f32,
+                cat_y as f32,
+                (r.width - self.s(28.0)) as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_l,
         );
 
-        let hov_close = self.hover_hit == Some(HitId::WinCloseToTray);
-        if hov_close {
-            let hb = SolidBrush::new(Color::argb(180, 225, 48, 76));
-            g.fill_ellipse_i(&hb, r_close);
-        }
-        let cp = Pen::new(
-            if hov_close {
-                Color::WHITE
-            } else {
-                Color::rgb(210, 205, 230)
-            },
-            1.6,
-        );
-        let pad_x = self.s(10.0) as f32;
-        g.draw_line(
-            &cp,
-            r_close.x as f32 + pad_x,
-            r_close.y as f32 + pad_x,
-            r_close.right() as f32 - pad_x,
-            r_close.bottom() as f32 - pad_x,
-        );
-        g.draw_line(
-            &cp,
-            r_close.right() as f32 - pad_x,
-            r_close.y as f32 + pad_x,
-            r_close.x as f32 + pad_x,
-            r_close.bottom() as f32 - pad_x,
-        );
-    }
-
-    fn draw_sidebar(&mut self, g: &Graphics, r: RectI) {
-        let lang = self.lang();
         let tabs: [(&str, &str); 4] = [
             ("⚡", tr(lang, "Лаунчер і Модулі", "Launcher & Modules")),
             ("⊞", "Desktop 2.0"),
@@ -438,41 +629,32 @@ impl LauncherApp {
             ("◈", tr(lang, "Control Center", "Control Centre")),
         ];
 
-        let f_tab = Font::new("Segoe UI Semibold", 9.2);
-        let f_glyph = Font::new("Segoe UI Symbol", 10.2);
-        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let f_tab = Font::new("Segoe UI Semibold", 8.9);
+        let f_glyph = Font::new("Segoe UI Symbol", 9.6);
 
-        let pad_x = self.s(12.0);
-        let start_y = r.y + self.s(16.0);
-        let item_h = self.s(40.0);
-        let item_gap = self.s(6.0);
+        let pad_x = self.s(10.0);
+        let start_y = cat_y + self.s(22.0);
+        let item_h = self.s(35.0);
+        let item_gap = self.s(3.0);
         let step_y = item_h + item_gap;
 
-        // Smoothly gliding active tab pill & accent indicator bar
+        // Smoothly gliding flat Discord/Antigravity selection pill + rounded left accent bar
         let glide_y = start_y + (self.anim.tab_pos * step_y as f32).round() as i32;
         let active_tr = RectI::new(r.x + pad_x, glide_y, r.width - pad_x * 2, item_h);
-        if let Some(p) = GraphicsPath::round_rect(active_tr, self.s(10.0)) {
-            let bg = LinearGradientBrush::new_i(
-                PointI::new(active_tr.x, active_tr.y),
-                PointI::new(active_tr.right(), active_tr.bottom()),
-                SuiteTheme::with_alpha(self.theme.accent1, 58),
-                SuiteTheme::with_alpha(self.theme.accent2, 36),
-            );
-            let pen = Pen::new(SuiteTheme::with_alpha(self.theme.accent1, 128), 1.0);
+        if let Some(p) = GraphicsPath::round_rect(active_tr, self.s(7.0)) {
+            let bg = SolidBrush::new(pal.accent_soft);
             g.fill_path(&bg, &p);
-            g.draw_path(&pen, &p);
         }
-        let bar = SolidBrush::new(self.theme.accent1);
-        g.fill_rect_i(
-            &bar,
-            RectI::new(
-                active_tr.x,
-                active_tr.y + self.s(10.0),
-                self.s(3.0),
-                active_tr.height - self.s(20.0),
-            ),
+        let bar_r = RectI::new(
+            active_tr.x + self.s(1.0),
+            active_tr.y + self.s(8.0),
+            self.s(3.0),
+            active_tr.height - self.s(16.0),
         );
+        if let Some(bp) = GraphicsPath::round_rect(bar_r, self.s(2.0)) {
+            let bar = SolidBrush::new(pal.accent);
+            g.fill_path(&bar, &bp);
+        }
 
         let mut y = start_y;
         for (i, &(glyph, label)) in tabs.iter().enumerate() {
@@ -483,23 +665,31 @@ impl LauncherApp {
             let prox = (1.0 - (self.anim.tab_pos - i as f32).abs()).clamp(0.0, 1.0);
 
             if !active && hov {
-                if let Some(p) = GraphicsPath::round_rect(tr, self.s(10.0)) {
-                    let hb = SolidBrush::new(Color::argb(22, 255, 255, 255));
+                if let Some(p) = GraphicsPath::round_rect(tr, self.s(7.0)) {
+                    let hb = SolidBrush::new(Color::argb(14, 255, 255, 255));
                     g.fill_path(&hb, &p);
                 }
             }
 
-            let gc = SolidBrush::new(lerp_color(self.theme.text_sub, self.theme.accent2, prox));
-            let tc = SolidBrush::new(lerp_color(self.theme.text_sub, self.theme.text_main, prox));
+            let gc = SolidBrush::new(lerp_color(pal.text_muted, pal.accent, prox));
+            let tc = SolidBrush::new(lerp_color(
+                if hov {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                },
+                pal.text_primary,
+                prox,
+            ));
 
             g.draw_string(
                 glyph,
                 &f_glyph,
                 &gc,
                 RectF::new(
-                    (tr.x + self.s(8.0)) as f32,
+                    (tr.x + self.s(9.0)) as f32,
                     tr.y as f32,
-                    self.s(26.0) as f32,
+                    self.s(22.0) as f32,
                     tr.height as f32,
                 ),
                 &sf_c,
@@ -509,9 +699,9 @@ impl LauncherApp {
                 &f_tab,
                 &tc,
                 RectF::new(
-                    (tr.x + self.s(36.0)) as f32,
+                    (tr.x + self.s(34.0)) as f32,
                     tr.y as f32,
-                    (tr.width - self.s(42.0)) as f32,
+                    (tr.width - self.s(40.0)) as f32,
                     tr.height as f32,
                 ),
                 &sf_l,
@@ -520,25 +710,33 @@ impl LauncherApp {
             y += step_y;
         }
 
-        // Bottom Master Suite Controls
-        let btn_h = self.s(34.0);
+        // Bottom Master Suite Controls (Discord/Antigravity sidebar dock)
+        let btn_h = self.s(31.0);
+        let btn_gap = self.s(6.0);
         let r_quit = RectI::new(
             r.x + pad_x,
-            r.bottom() - self.s(14.0) - btn_h,
+            r.bottom() - self.s(12.0) - btn_h,
             r.width - pad_x * 2,
             btn_h,
         );
         let r_stop = RectI::new(
             r.x + pad_x,
-            r_quit.y - self.s(7.0) - btn_h,
+            r_quit.y - btn_gap - btn_h,
             r.width - pad_x * 2,
             btn_h,
         );
         let r_start = RectI::new(
             r.x + pad_x,
-            r_stop.y - self.s(7.0) - btn_h,
+            r_stop.y - btn_gap - btn_h,
             r.width - pad_x * 2,
             btn_h,
+        );
+
+        self.draw_hairline(
+            g,
+            r.x + self.s(12.0),
+            r_start.y - self.s(12.0),
+            r.width - self.s(24.0),
         );
 
         self.draw_pill_button(
@@ -570,15 +768,21 @@ impl LauncherApp {
     // --- Tab 0: Modules & System Integration ---
 
     fn draw_tab_modules(&mut self, g: &Graphics, r: RectI) -> i32 {
+        let pal = self.palette();
+        let lang = self.lang();
         self.draw_section_heading(
             g,
             r.x,
             r.y,
-            "Керування модулями Aether Suite",
-            "Вмикай потрібні віджети, налаштовуй монітор, розмиття, хоткеї та профілі. Прокрути вниз для додаткових опцій.",
+            r.width,
+            tr(lang, "Керування модулями", "Module Management"),
+            tr(
+                lang,
+                "Вмикай потрібні віджети, налаштовуй монітор, розмиття, хоткеї та профілі.",
+                "Toggle active widgets, configure monitors, backdrop blur, shortcuts, and profiles.",
+            ),
         );
 
-        let lang = self.lang();
         let hk_d2 = format_hotkey(
             self.suite_cfg.hotkey_desktop2.mods,
             self.suite_cfg.hotkey_desktop2.vk,
@@ -591,68 +795,28 @@ impl LauncherApp {
             self.suite_cfg.hotkey_dashboard.mods,
             self.suite_cfg.hotkey_dashboard.vk,
         );
-        let hk_pock = format_hotkey(
-            self.suite_cfg.hotkey_pocket.mods,
-            self.suite_cfg.hotkey_pocket.vk,
-        );
-        let d2_sub = format!(
-            "{}  •  {}",
-            hk_d2,
-            tr(
-                lang,
-                "Верхній край екрана • Space Quick Look",
-                "Top screen edge • Space Quick Look"
-            )
-        );
-        let wid_sub = format!(
-            "{}  •  {}",
-            hk_wid,
-            tr(
-                lang,
-                "Spotify / Браузери • Живі тексти ♪",
-                "Spotify / Browsers • Live Lyrics ♪"
-            )
-        );
-        let dash_sub = format!(
-            "{}  •  {}",
-            hk_dash,
-            tr(
-                lang,
-                "Правий верхній кут • Wi-Fi / BT",
-                "Top-right corner • Wi-Fi / BT"
-            )
-        );
         let hk_isl = format_hotkey(
             self.suite_cfg.hotkey_island.mods,
             self.suite_cfg.hotkey_island.vk,
         );
-        let isl_sub = format!(
-            "{}  •  {}",
-            hk_isl,
-            tr(
-                lang,
-                "Верхній центр • Зміна треку / BT",
-                "Top centre • Track change / BT",
-            )
-        );
-        let pock_sub = format!(
-            "{}  •  {}",
-            hk_pock,
-            tr(
-                lang,
-                "Лівий край екрана • Drop Shelf",
-                "Left screen edge • Drop Shelf"
-            )
+        let hk_pock = format_hotkey(
+            self.suite_cfg.hotkey_pocket.mods,
+            self.suite_cfg.hotkey_pocket.vk,
         );
 
-        let cards: [(&str, &str, &str, bool); 5] = [
+        let cards: [(&str, &str, &str, &str, bool); 5] = [
             (
                 tr(
                     lang,
                     "Desktop 2.0 — Прозора шторка столу",
                     "Desktop 2.0 — Translucent Curtain",
                 ),
-                d2_sub.as_str(),
+                hk_d2.as_str(),
+                tr(
+                    lang,
+                    "Верхній край екрана • Space Quick Look",
+                    "Top screen edge • Space Quick Look",
+                ),
                 tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_desktop2,
             ),
@@ -662,7 +826,12 @@ impl LauncherApp {
                     "Aether Media Widget — Музичний плеєр",
                     "Aether Media Widget — Music Player",
                 ),
-                wid_sub.as_str(),
+                hk_wid.as_str(),
+                tr(
+                    lang,
+                    "Spotify / Браузери • Живі тексти ♪",
+                    "Spotify / Browsers • Live Lyrics ♪",
+                ),
                 tr(lang, "Показати", "Show"),
                 self.suite_cfg.enable_widget,
             ),
@@ -672,7 +841,12 @@ impl LauncherApp {
                     "Aether Control Center — Панель керування",
                     "Aether Control Centre — Quick Panel",
                 ),
-                dash_sub.as_str(),
+                hk_dash.as_str(),
+                tr(
+                    lang,
+                    "Правий верхній кут • Wi-Fi / BT",
+                    "Top-right corner • Wi-Fi / BT",
+                ),
                 tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_dashboard,
             ),
@@ -682,7 +856,12 @@ impl LauncherApp {
                     "Aether Island — Динамічна капсула",
                     "Aether Island — Dynamic Pill",
                 ),
-                isl_sub.as_str(),
+                hk_isl.as_str(),
+                tr(
+                    lang,
+                    "Верхній центр • Зміна треку / BT",
+                    "Top centre • Track change / BT",
+                ),
                 tr(lang, "Активно", "Active"),
                 self.suite_cfg.enable_island,
             ),
@@ -692,38 +871,55 @@ impl LauncherApp {
                     "Aether Pocket — Кишенька для файлів",
                     "Aether Pocket — Drop Shelf",
                 ),
-                pock_sub.as_str(),
+                hk_pock.as_str(),
+                tr(
+                    lang,
+                    "Лівий край екрана • Drop Shelf",
+                    "Left screen edge • Drop Shelf",
+                ),
                 tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_pocket,
             ),
         ];
 
         let mut y = r.y + self.s(50.0);
-        let card_h = self.s(64.0);
-        let f_name = Font::new("Segoe UI Semibold", 9.4);
+        let card_h = self.s(58.0);
+        let f_name = Font::new("Segoe UI Semibold", 9.1);
         let f_sub = Font::new("Segoe UI", 7.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
 
-        for (i, &(title, sub, btn_lbl, enabled)) in cards.iter().enumerate() {
-            let cr = RectI::new(r.x, y, r.width, card_h);
-            self.draw_glass_card(g, cr, self.s(13.0));
+        // Unified grouped list card for the 5 modules (classic Discord/Antigravity settings list!)
+        let list_h = card_h * 5;
+        let list_r = RectI::new(r.x, y, r.width, list_h);
+        self.draw_panel_card(g, list_r, self.s(10.0));
+
+        for (i, &(title, hk, desc, btn_lbl, enabled)) in cards.iter().enumerate() {
+            let cr = RectI::new(r.x, y + (i as i32) * card_h, r.width, card_h);
+            if i > 0 {
+                self.draw_hairline(g, cr.x + self.s(14.0), cr.y, cr.width - self.s(28.0));
+            }
 
             let alive = self.mod_alive[i];
-            let dot_sz = self.s(9.0);
-            let dot_r = RectI::new(
-                cr.x + self.s(16.0),
-                cr.y + self.s(15.0),
-                dot_sz,
-                dot_sz,
-            );
-            let dot_b = SolidBrush::new(if alive {
-                Color::rgb(52, 211, 153)
-            } else {
-                Color::argb(90, 180, 175, 205)
-            });
-            g.fill_ellipse_i(&dot_b, dot_r);
+            let dot_sz = self.s(8.0);
+            let dot_x = cr.x + self.s(16.0);
+            let dot_y = cr.y + self.s(15.0);
+            if alive {
+                let halo_b = SolidBrush::new(pal.online_halo);
+                g.fill_ellipse_i(
+                    &halo_b,
+                    RectI::new(
+                        dot_x - self.s(3.0),
+                        dot_y - self.s(3.0),
+                        dot_sz + self.s(6.0),
+                        dot_sz + self.s(6.0),
+                    ),
+                );
+            }
+            let dot_b = SolidBrush::new(if alive { pal.online_dot } else { pal.offline_dot });
+            g.fill_ellipse_i(&dot_b, RectI::new(dot_x, dot_y, dot_sz, dot_sz));
 
-            let tb = SolidBrush::new(Color::WHITE);
+            let right_reserve = if i != 3 { self.s(152.0) } else { self.s(68.0) };
+            let tb = SolidBrush::new(pal.text_primary);
             g.draw_string(
                 title,
                 &f_name,
@@ -731,37 +927,40 @@ impl LauncherApp {
                 RectF::new(
                     (cr.x + self.s(32.0)) as f32,
                     (cr.y + self.s(8.0)) as f32,
-                    (cr.width - self.s(185.0)) as f32,
-                    self.s(22.0) as f32,
+                    (cr.width - self.s(36.0) - right_reserve) as f32,
+                    self.s(21.0) as f32,
                 ),
                 &sf_l,
             );
 
-            let status_txt = if alive {
-                tr(lang, "Активний", "Running")
-            } else {
-                tr(lang, "Зупинено", "Stopped")
-            };
-            let sb = SolidBrush::new(Color::rgb(168, 162, 198));
+            // Recessed `<kbd>` hotkey pill + muted description
+            let kbd_w = self.draw_kbd_chip(
+                g,
+                cr.x + self.s(32.0),
+                cr.y + self.s(32.0),
+                self.s(18.0),
+                hk,
+            );
+            let sb = SolidBrush::new(pal.text_secondary);
             g.draw_string(
-                &format!("{}  •  {}", status_txt, sub),
+                desc,
                 &f_sub,
                 &sb,
                 RectF::new(
-                    (cr.x + self.s(32.0)) as f32,
+                    (cr.x + self.s(32.0) + kbd_w + self.s(8.0)) as f32,
                     (cr.y + self.s(31.0)) as f32,
-                    (cr.width - self.s(185.0)) as f32,
-                    self.s(22.0) as f32,
+                    (cr.width - self.s(44.0) - kbd_w - right_reserve) as f32,
+                    self.s(20.0) as f32,
                 ),
                 &sf_l,
             );
 
             if i != 3 {
                 let trig_r = RectI::new(
-                    cr.right() - self.s(146.0),
-                    cr.y + (cr.height - self.s(28.0)) / 2,
-                    self.s(80.0),
-                    self.s(28.0),
+                    cr.right() - self.s(144.0),
+                    cr.y + (cr.height - self.s(26.0)) / 2,
+                    self.s(78.0),
+                    self.s(26.0),
                 );
                 self.draw_pill_button(g, trig_r, HitId::TriggerModule(i), btn_lbl, false, false);
             }
@@ -773,34 +972,37 @@ impl LauncherApp {
                 self.s(20.0),
             );
             self.draw_switch(g, sw_r, HitId::ToggleModule(i), enabled && alive);
-
-            y += card_h + self.s(8.0);
         }
 
         // System integration & Multi-monitor + Single-Process card
-        y += self.s(4.0);
-        let sys_r = RectI::new(r.x, y, r.width, self.s(210.0));
-        self.draw_glass_card(g, sys_r, self.s(13.0));
+        y += list_h + self.s(18.0);
+        self.draw_group_label(g, r.x, y, tr(lang, "СИСТЕМА ТА ЗАПУСК", "SYSTEM & STARTUP"));
+        y += self.s(20.0);
+
+        let sys_r = RectI::new(r.x, y, r.width, self.s(216.0));
+        self.draw_panel_card(g, sys_r, self.s(10.0));
 
         self.draw_toggle_row(
             g,
             RectI::new(
-                sys_r.x + self.s(14.0),
-                sys_r.y + self.s(8.0),
-                sys_r.width - self.s(28.0),
-                self.s(34.0),
+                sys_r.x + self.s(10.0),
+                sys_r.y + self.s(4.0),
+                sys_r.width - self.s(20.0),
+                self.s(36.0),
             ),
             "⚡  Автозапуск Aether Suite разом із Windows (тихий старт у треї)",
             self.autostart_on,
             HitId::ToggleAutostart,
         );
+        self.draw_hairline(g, sys_r.x + self.s(14.0), sys_r.y + self.s(42.0), sys_r.width - self.s(28.0));
+
         self.draw_toggle_row(
             g,
             RectI::new(
-                sys_r.x + self.s(14.0),
+                sys_r.x + self.s(10.0),
                 sys_r.y + self.s(44.0),
-                sys_r.width - self.s(28.0),
-                self.s(34.0),
+                sys_r.width - self.s(20.0),
+                self.s(36.0),
             ),
             &format!(
                 "⌨  Глобальна гаряча клавіша Лаунчера ({})",
@@ -812,29 +1014,32 @@ impl LauncherApp {
             self.suite_cfg.launcher_hotkey_alt_a,
             HitId::ToggleLauncherHotkey,
         );
+        self.draw_hairline(g, sys_r.x + self.s(14.0), sys_r.y + self.s(82.0), sys_r.width - self.s(28.0));
+
         self.draw_toggle_row(
             g,
             RectI::new(
-                sys_r.x + self.s(14.0),
-                sys_r.y + self.s(80.0),
-                sys_r.width - self.s(28.0),
-                self.s(34.0),
+                sys_r.x + self.s(10.0),
+                sys_r.y + self.s(84.0),
+                sys_r.width - self.s(20.0),
+                self.s(36.0),
             ),
             "◈  Однопроцесний режим (Single-Process Mode — менше RAM)",
             self.suite_cfg.single_process_mode,
             HitId::ToggleSingleProcess,
         );
+        self.draw_hairline(g, sys_r.x + self.s(14.0), sys_r.y + self.s(122.0), sys_r.width - self.s(28.0));
 
         // Target monitor selector row
-        let mon_y = sys_r.y + self.s(120.0);
-        let f_lbl = Font::new("Segoe UI", 8.9);
-        let lb = SolidBrush::new(Color::rgb(235, 232, 246));
+        let mon_y = sys_r.y + self.s(128.0);
+        let f_lbl = Font::new("Segoe UI", 8.8);
+        let lb = SolidBrush::new(pal.text_primary);
         g.draw_string(
             "▭  Цільовий монітор віджетів",
             &f_lbl,
             &lb,
             RectF::new(
-                (sys_r.x + self.s(22.0)) as f32,
+                (sys_r.x + self.s(18.0)) as f32,
                 mon_y as f32,
                 self.s(220.0) as f32,
                 self.s(30.0) as f32,
@@ -848,7 +1053,12 @@ impl LauncherApp {
             if m.is_primary {
                 format!("Монітор {} (Основний)", m.index + 1)
             } else {
-                format!("Монітор {} ({}×{})", m.index + 1, m.bounds.width, m.bounds.height)
+                format!(
+                    "Монітор {} ({}×{})",
+                    m.index + 1,
+                    m.bounds.width,
+                    m.bounds.height
+                )
             }
         } else {
             "Монітор 1 (Основний)".to_string()
@@ -859,19 +1069,20 @@ impl LauncherApp {
                 sys_r.right() - self.s(214.0),
                 mon_y,
                 self.s(200.0),
-                self.s(30.0),
+                self.s(28.0),
             ),
             HitId::CycleTargetMonitor,
             &mon_label,
             false,
             false,
         );
+        self.draw_hairline(g, sys_r.x + self.s(14.0), sys_r.y + self.s(164.0), sys_r.width - self.s(28.0));
 
-        let btn_y = sys_r.y + self.s(164.0);
+        let btn_y = sys_r.y + self.s(173.0);
         let half_w = (sys_r.width - self.s(38.0)) / 2;
         self.draw_pill_button(
             g,
-            RectI::new(sys_r.x + self.s(14.0), btn_y, half_w, self.s(32.0)),
+            RectI::new(sys_r.x + self.s(14.0), btn_y, half_w, self.s(30.0)),
             HitId::CreateDesktopShortcut,
             "✦  Створити ярлик на Столі",
             true,
@@ -883,7 +1094,7 @@ impl LauncherApp {
                 sys_r.x + self.s(24.0) + half_w,
                 btn_y,
                 half_w,
-                self.s(32.0),
+                self.s(30.0),
             ),
             HitId::ToggleWindowsIcons,
             "⊞  Сховати/показати іконки ОС",
@@ -891,21 +1102,24 @@ impl LauncherApp {
             false,
         );
 
-        // Acrylic Backdrop Blur card
-        y += sys_r.height + self.s(10.0);
+        // Frosted Glass Blur card
+        y += sys_r.height + self.s(18.0);
+        self.draw_group_label(g, r.x, y, tr(lang, "ВІЗУАЛЬНІ ЕФЕКТИ", "VISUAL EFFECTS"));
+        y += self.s(20.0);
+
         let blur_h = if self.suite_cfg.acrylic_blur_enabled {
             self.s(108.0)
         } else {
-            self.s(52.0)
+            self.s(48.0)
         };
         let blur_r = RectI::new(r.x, y, r.width, blur_h);
-        self.draw_glass_card(g, blur_r, self.s(13.0));
+        self.draw_panel_card(g, blur_r, self.s(10.0));
         self.draw_toggle_row(
             g,
             RectI::new(
-                blur_r.x + self.s(14.0),
-                blur_r.y + self.s(8.0),
-                blur_r.width - self.s(28.0),
+                blur_r.x + self.s(10.0),
+                blur_r.y + self.s(6.0),
+                blur_r.width - self.s(20.0),
                 self.s(36.0),
             ),
             "✨  Розмиття фону (Frosted Glass Blur)",
@@ -913,6 +1127,12 @@ impl LauncherApp {
             HitId::ToggleAcrylicBlur,
         );
         if self.suite_cfg.acrylic_blur_enabled {
+            self.draw_hairline(
+                g,
+                blur_r.x + self.s(14.0),
+                blur_r.y + self.s(46.0),
+                blur_r.width - self.s(28.0),
+            );
             let blur_pct =
                 (((self.suite_cfg.acrylic_blur_opacity as f64 / 220.0) * 100.0).round() as i32)
                     .clamp(0, 100);
@@ -920,9 +1140,9 @@ impl LauncherApp {
                 g,
                 RectI::new(
                     blur_r.x + self.s(18.0),
-                    blur_r.y + self.s(48.0),
+                    blur_r.y + self.s(54.0),
                     blur_r.width - self.s(36.0),
-                    self.s(50.0),
+                    self.s(46.0),
                 ),
                 "Сила розмиття скла",
                 blur_pct,
@@ -933,31 +1153,39 @@ impl LauncherApp {
             }
         }
 
-        // Custom Hotkeys card (all 6 modules)
-        y += blur_r.height + self.s(10.0);
-        let hk_r = RectI::new(r.x, y, r.width, self.s(194.0));
-        self.draw_glass_card(g, hk_r, self.s(13.0));
-        let f_hdr = Font::new("Segoe UI Semibold", 9.0);
-        let hb = SolidBrush::new(Color::WHITE);
+        // Custom Hotkeys card (all 6 modules, Discord/Antigravity keybind rows)
+        y += blur_r.height + self.s(18.0);
+        self.draw_group_label(g, r.x, y, tr(lang, "ГАРЯЧІ КЛАВІШІ", "KEYBINDS"));
+        y += self.s(20.0);
+
+        let hk_r = RectI::new(r.x, y, r.width, self.s(190.0));
+        self.draw_panel_card(g, hk_r, self.s(10.0));
+        let f_hdr = Font::new("Segoe UI Semibold", 8.8);
+        let hb = SolidBrush::new(pal.text_primary);
         g.draw_string(
             tr(
                 lang,
-                "Гарячі клавіші для всіх модулів (натисни, щоб записати нову)",
-                "Hotkeys for all modules (click to record a new shortcut)",
+                "Натисни на блок, щоб записати нову комбінацію",
+                "Click any binding to record a new keyboard shortcut",
             ),
             &f_hdr,
             &hb,
             RectF::new(
                 (hk_r.x + self.s(16.0)) as f32,
                 (hk_r.y + self.s(10.0)) as f32,
-                (hk_r.width - self.s(105.0)) as f32,
-                self.s(22.0) as f32,
+                (hk_r.width - self.s(108.0)) as f32,
+                self.s(24.0) as f32,
             ),
             &sf_l,
         );
         self.draw_pill_button(
             g,
-            RectI::new(hk_r.right() - self.s(86.0), hk_r.y + self.s(8.0), self.s(72.0), self.s(24.0)),
+            RectI::new(
+                hk_r.right() - self.s(86.0),
+                hk_r.y + self.s(10.0),
+                self.s(72.0),
+                self.s(24.0),
+            ),
             HitId::ResetHotkeys,
             tr(lang, "Скинути", "Reset"),
             false,
@@ -967,8 +1195,16 @@ impl LauncherApp {
         let hk_defs = [
             (0usize, tr(lang, "Лаунчер", "Launcher"), self.suite_cfg.hotkey_launcher),
             (1usize, "Desktop 2.0", self.suite_cfg.hotkey_desktop2),
-            (2usize, tr(lang, "Медіа Віджет", "Media Widget"), self.suite_cfg.hotkey_widget),
-            (3usize, tr(lang, "Control Center", "Control Centre"), self.suite_cfg.hotkey_dashboard),
+            (
+                2usize,
+                tr(lang, "Медіа Віджет", "Media Widget"),
+                self.suite_cfg.hotkey_widget,
+            ),
+            (
+                3usize,
+                tr(lang, "Control Center", "Control Centre"),
+                self.suite_cfg.hotkey_dashboard,
+            ),
             (4usize, "Aether Pocket", self.suite_cfg.hotkey_pocket),
             (5usize, "Aether Island", self.suite_cfg.hotkey_island),
         ];
@@ -977,27 +1213,31 @@ impl LauncherApp {
             let col = (idx % 2) as i32;
             let row = (idx / 2) as i32;
             let cx = hk_r.x + self.s(14.0) + col * (cell_w + self.s(10.0));
-            let cy = hk_r.y + self.s(42.0) + row * self.s(46.0);
+            let cy = hk_r.y + self.s(44.0) + row * self.s(44.0);
+            let cr = RectI::new(cx, cy, cell_w, self.s(36.0));
             let is_rec = self.recording_hotkey == Some(idx);
-            let btn_txt = if is_rec {
-                tr(lang, "Натисни клавішу…", "Press a key…").to_string()
-            } else {
-                format!("{}:  {}", lbl, format_hotkey(bind.mods, bind.vk))
-            };
-            self.draw_pill_button(
+            self.draw_hotkey_cell(
                 g,
-                RectI::new(cx, cy, cell_w, self.s(36.0)),
+                cr,
                 HitId::RecordHotkey(idx),
-                &btn_txt,
+                lbl,
+                &format_hotkey(bind.mods, bind.vk),
                 is_rec,
-                false,
             );
         }
 
         // Profiles Export / Import card
-        y += hk_r.height + self.s(10.0);
-        let prof_r = RectI::new(r.x, y, r.width, self.s(84.0));
-        self.draw_glass_card(g, prof_r, self.s(13.0));
+        y += hk_r.height + self.s(18.0);
+        self.draw_group_label(
+            g,
+            r.x,
+            y,
+            tr(lang, "ПРОФІЛІ ТА ОНОВЛЕННЯ", "PROFILES & UPDATES"),
+        );
+        y += self.s(20.0);
+
+        let prof_r = RectI::new(r.x, y, r.width, self.s(82.0));
+        self.draw_panel_card(g, prof_r, self.s(10.0));
         g.draw_string(
             tr(
                 lang,
@@ -1017,7 +1257,12 @@ impl LauncherApp {
         let pb_w = (prof_r.width - self.s(38.0)) / 2;
         self.draw_pill_button(
             g,
-            RectI::new(prof_r.x + self.s(14.0), prof_r.y + self.s(38.0), pb_w, self.s(32.0)),
+            RectI::new(
+                prof_r.x + self.s(14.0),
+                prof_r.y + self.s(38.0),
+                pb_w,
+                self.s(30.0),
+            ),
             HitId::ExportProfile,
             tr(lang, "↗  Експорт профілю (.json)", "↗  Export Profile (.json)"),
             true,
@@ -1029,7 +1274,7 @@ impl LauncherApp {
                 prof_r.x + self.s(24.0) + pb_w,
                 prof_r.y + self.s(38.0),
                 pb_w,
-                self.s(32.0),
+                self.s(30.0),
             ),
             HitId::ImportProfile,
             tr(lang, "↙  Імпорт профілю (.json)", "↙  Import Profile (.json)"),
@@ -1039,8 +1284,8 @@ impl LauncherApp {
 
         // Language (uk / en-GB) & GitHub Releases Auto-Updater card
         y += prof_r.height + self.s(10.0);
-        let upd_r = RectI::new(r.x, y, r.width, self.s(118.0));
-        self.draw_glass_card(g, upd_r, self.s(13.0));
+        let upd_r = RectI::new(r.x, y, r.width, self.s(114.0));
+        self.draw_panel_card(g, upd_r, self.s(10.0));
         g.draw_string(
             tr(
                 lang,
@@ -1060,7 +1305,12 @@ impl LauncherApp {
         let lang_lbl = format!("{}:  {}", tr(lang, "Мова", "Language"), lang.display_name());
         self.draw_pill_button(
             g,
-            RectI::new(upd_r.x + self.s(14.0), upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+            RectI::new(
+                upd_r.x + self.s(14.0),
+                upd_r.y + self.s(38.0),
+                pb_w,
+                self.s(30.0),
+            ),
             HitId::ToggleLanguage,
             &lang_lbl,
             false,
@@ -1075,7 +1325,12 @@ impl LauncherApp {
                 .unwrap_or("new");
             self.draw_pill_button(
                 g,
-                RectI::new(upd_r.x + self.s(24.0) + pb_w, upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+                RectI::new(
+                    upd_r.x + self.s(24.0) + pb_w,
+                    upd_r.y + self.s(38.0),
+                    pb_w,
+                    self.s(30.0),
+                ),
                 HitId::ApplyUpdate,
                 &format!("↓  {} ({})", tr(lang, "Оновити зараз", "Update Now"), tag),
                 true,
@@ -1084,7 +1339,12 @@ impl LauncherApp {
         } else {
             self.draw_pill_button(
                 g,
-                RectI::new(upd_r.x + self.s(24.0) + pb_w, upd_r.y + self.s(36.0), pb_w, self.s(32.0)),
+                RectI::new(
+                    upd_r.x + self.s(24.0) + pb_w,
+                    upd_r.y + self.s(38.0),
+                    pb_w,
+                    self.s(30.0),
+                ),
                 HitId::CheckUpdate,
                 if self.update_checking {
                     tr(lang, "Перевірка...", "Checking...")
@@ -1104,7 +1364,7 @@ impl LauncherApp {
         } else {
             self.update_status.clone()
         };
-        let sub_b = SolidBrush::new(Color::rgb(168, 162, 198));
+        let sub_b = SolidBrush::new(pal.text_muted);
         g.draw_string(
             &st_line,
             &f_sub,
@@ -1113,7 +1373,7 @@ impl LauncherApp {
                 (upd_r.x + self.s(16.0)) as f32,
                 (upd_r.y + self.s(78.0)) as f32,
                 (upd_r.width - self.s(32.0)) as f32,
-                self.s(24.0) as f32,
+                self.s(22.0) as f32,
             ),
             &sf_l,
         );
@@ -1124,17 +1384,19 @@ impl LauncherApp {
     // --- Tab 1: Desktop 2.0 Settings ---
 
     fn draw_tab_desktop2(&mut self, g: &Graphics, r: RectI) -> i32 {
+        let pal = self.palette();
         self.draw_section_heading(
             g,
             r.x,
             r.y,
-            "Налаштування Desktop 2.0",
+            r.width,
+            "Desktop 2.0",
             "Усі зміни застосовуються миттєво. Виклик шторки: Alt + ~ або верхній край чистого столу.",
         );
 
         let mut y = r.y + self.s(54.0);
-        let c1 = RectI::new(r.x, y, r.width, self.s(178.0));
-        self.draw_glass_card(g, c1, self.s(14.0));
+        let c1 = RectI::new(r.x, y, r.width, self.s(182.0));
+        self.draw_panel_card(g, c1, self.s(10.0));
 
         // Opacity slider
         let pct = (((1.0 - (self.veil_cfg.backdrop_alpha as f64 / 245.0)) * 100.0).round() as i32)
@@ -1145,7 +1407,7 @@ impl LauncherApp {
                 c1.x + self.s(16.0),
                 c1.y + self.s(12.0),
                 c1.width - self.s(32.0),
-                self.s(52.0),
+                self.s(48.0),
             ),
             "Прозорість фону шторки",
             pct,
@@ -1154,12 +1416,13 @@ impl LauncherApp {
         if matches!(self.drag_slider, DragSlider::D2Backdrop(_)) {
             self.drag_slider = DragSlider::D2Backdrop(track);
         }
+        self.draw_hairline(g, c1.x + self.s(14.0), c1.y + self.s(68.0), c1.width - self.s(28.0));
 
         // Grid vs Free mode
-        let f_lbl = Font::new("Segoe UI", 9.0);
+        let f_lbl = Font::new("Segoe UI", 8.9);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-        let lb = SolidBrush::new(Color::rgb(226, 222, 242));
-        let row2_y = c1.y + self.s(74.0);
+        let lb = SolidBrush::new(pal.text_primary);
+        let row2_y = c1.y + self.s(78.0);
         g.draw_string(
             "Режим розташування іконок",
             &f_lbl,
@@ -1168,19 +1431,19 @@ impl LauncherApp {
                 (c1.x + self.s(16.0)) as f32,
                 row2_y as f32,
                 self.s(210.0) as f32,
-                self.s(32.0) as f32,
+                self.s(30.0) as f32,
             ),
             &sf_l,
         );
 
-        let seg_w = self.s(108.0);
+        let seg_w = self.s(106.0);
         let r_grid = RectI::new(
             c1.right() - self.s(16.0) - seg_w * 2 - self.s(8.0),
             row2_y,
             seg_w,
-            self.s(32.0),
+            self.s(30.0),
         );
-        let r_free = RectI::new(r_grid.right() + self.s(8.0), row2_y, seg_w, self.s(32.0));
+        let r_free = RectI::new(r_grid.right() + self.s(8.0), row2_y, seg_w, self.s(30.0));
         self.draw_pill_button(
             g,
             r_grid,
@@ -1197,9 +1460,10 @@ impl LauncherApp {
             !self.veil_cfg.grid_snap_mode,
             false,
         );
+        self.draw_hairline(g, c1.x + self.s(14.0), c1.y + self.s(118.0), c1.width - self.s(28.0));
 
         // Glass tint swatches
-        let row3_y = c1.y + self.s(122.0);
+        let row3_y = c1.y + self.s(128.0);
         g.draw_string(
             "Відтінок димчастого скла",
             &f_lbl,
@@ -1207,62 +1471,65 @@ impl LauncherApp {
             RectF::new(
                 (c1.x + self.s(16.0)) as f32,
                 row3_y as f32,
-                self.s(220.0) as f32,
-                self.s(34.0) as f32,
+                self.s(210.0) as f32,
+                self.s(32.0) as f32,
             ),
             &sf_l,
         );
         let tints = [
-            (0, Color::rgb(34, 38, 56), "Обсидіан"),
-            (2, Color::rgb(128, 72, 118), "Аметист"),
-            (3, Color::rgb(28, 86, 132), "Сапфір"),
+            (0, Color::rgb(46, 52, 74), "Обсидіан"),
+            (2, Color::rgb(138, 82, 128), "Аметист"),
+            (3, Color::rgb(38, 102, 152), "Сапфір"),
         ];
-        let chip_w = self.s(90.0);
+        let chip_w = self.s(92.0);
         for (k, &(tid, col, name)) in tints.iter().enumerate() {
             let cr = RectI::new(
-                c1.right() - self.s(16.0) - (3 - k as i32) * chip_w - (2 - k as i32) * self.s(8.0),
+                c1.right()
+                    - self.s(16.0)
+                    - (3 - k as i32) * chip_w
+                    - (2 - k as i32) * self.s(8.0),
                 row3_y + self.s(2.0),
                 chip_w,
-                self.s(30.0),
+                self.s(28.0),
             );
             self.push_hit(HitId::D2Swatch(tid), cr);
             let active = self.veil_cfg.glass_tint_index == tid;
             let hov = self.hover_hit == Some(HitId::D2Swatch(tid));
-            if let Some(p) = GraphicsPath::round_rect(cr, self.s(8.0)) {
+            if let Some(p) = GraphicsPath::round_rect(cr, self.s(7.0)) {
                 let b = SolidBrush::new(if active {
-                    Color::argb(55, 245, 169, 66)
+                    pal.accent_soft
                 } else if hov {
-                    Color::argb(32, 255, 255, 255)
+                    pal.control_hover
                 } else {
-                    Color::argb(20, 255, 255, 255)
+                    pal.control_bg
                 });
                 let pen = Pen::new(
                     if active {
-                        Color::rgb(245, 169, 66)
+                        pal.accent
                     } else {
-                        Color::argb(55, 210, 195, 255)
+                        pal.control_border
                     },
-                    if active { 1.4 } else { 1.0 },
+                    if active { 1.3 } else { 1.0 },
                 );
                 g.fill_path(&b, &p);
                 g.draw_path(&pen, &p);
             }
             let dot = SolidBrush::new(col);
-            let dsz = self.s(12.0);
+            let dsz = self.s(11.0);
             g.fill_ellipse_i(
                 &dot,
                 RectI::new(cr.x + self.s(9.0), cr.y + (cr.height - dsz) / 2, dsz, dsz),
             );
-            let f_sm = Font::new("Segoe UI Semibold", 8.0);
-            let tb = SolidBrush::new(Color::WHITE);
+            let f_sm = Font::new("Segoe UI Semibold", 7.9);
+            let tb = SolidBrush::new(pal.text_primary);
             g.draw_string(
                 name,
                 &f_sm,
                 &tb,
                 RectF::new(
-                    (cr.x + self.s(26.0)) as f32,
+                    (cr.x + self.s(25.0)) as f32,
                     cr.y as f32,
-                    (cr.width - self.s(28.0)) as f32,
+                    (cr.width - self.s(27.0)) as f32,
                     cr.height as f32,
                 ),
                 &sf_l,
@@ -1270,27 +1537,31 @@ impl LauncherApp {
         }
 
         // Behavior toggles card
-        y += c1.height + self.s(12.0);
-        let c2 = RectI::new(r.x, y, r.width, self.s(92.0));
-        self.draw_glass_card(g, c2, self.s(14.0));
+        y += c1.height + self.s(16.0);
+        self.draw_group_label(g, r.x, y, "ПОВЕДІНКА");
+        y += self.s(20.0);
+
+        let c2 = RectI::new(r.x, y, r.width, self.s(86.0));
+        self.draw_panel_card(g, c2, self.s(10.0));
         self.draw_toggle_row(
             g,
             RectI::new(
-                c2.x + self.s(16.0),
-                c2.y + self.s(8.0),
-                c2.width - self.s(32.0),
+                c2.x + self.s(10.0),
+                c2.y + self.s(4.0),
+                c2.width - self.s(20.0),
                 self.s(36.0),
             ),
             "▔  Показувати верхню сенсорну плашку на чистому робочому столі",
             self.veil_cfg.top_edge_trigger_enabled,
             HitId::D2ToggleTopBar,
         );
+        self.draw_hairline(g, c2.x + self.s(14.0), c2.y + self.s(43.0), c2.width - self.s(28.0));
         self.draw_toggle_row(
             g,
             RectI::new(
-                c2.x + self.s(16.0),
-                c2.y + self.s(48.0),
-                c2.width - self.s(32.0),
+                c2.x + self.s(10.0),
+                c2.y + self.s(46.0),
+                c2.width - self.s(20.0),
                 self.s(36.0),
             ),
             "◉  Відкривати іконки та папки одним кліком миші",
@@ -1299,11 +1570,11 @@ impl LauncherApp {
         );
 
         // Layout action buttons
-        y += c2.height + self.s(14.0);
+        y += c2.height + self.s(16.0);
         let bw = (r.width - self.s(20.0)) / 3;
         self.draw_pill_button(
             g,
-            RectI::new(r.x, y, bw, self.s(36.0)),
+            RectI::new(r.x, y, bw, self.s(34.0)),
             HitId::D2RestoreBaseline,
             "↩  Базові місця",
             true,
@@ -1311,7 +1582,7 @@ impl LauncherApp {
         );
         self.draw_pill_button(
             g,
-            RectI::new(r.x + bw + self.s(10.0), y, bw, self.s(36.0)),
+            RectI::new(r.x + bw + self.s(10.0), y, bw, self.s(34.0)),
             HitId::D2SaveBaseline,
             "◈  Запам'ятати",
             false,
@@ -1323,14 +1594,14 @@ impl LauncherApp {
                 r.x + (bw + self.s(10.0)) * 2,
                 y,
                 r.width - (bw + self.s(10.0)) * 2,
-                self.s(36.0),
+                self.s(34.0),
             ),
             HitId::D2ResyncExplorer,
             "↻  Оновити з ОС",
             false,
             false,
         );
-        (y + self.s(36.0) - r.y) + self.s(20.0)
+        (y + self.s(34.0) - r.y) + self.s(20.0)
     }
 
     // --- Tab 2: Media Widget Settings ---
@@ -1340,13 +1611,14 @@ impl LauncherApp {
             g,
             r.x,
             r.y,
-            "Налаштування Aether Media Widget",
+            r.width,
+            "Aether Media Widget",
             "Liquid Glass плеєр автоматично підхоплює Spotify, YouTube Music, браузери й Telegram.",
         );
 
         let mut y = r.y + self.s(54.0);
-        let c1 = RectI::new(r.x, y, r.width, self.s(172.0));
-        self.draw_glass_card(g, c1, self.s(14.0));
+        let c1 = RectI::new(r.x, y, r.width, self.s(164.0));
+        self.draw_panel_card(g, c1, self.s(10.0));
 
         let pct = ((((self.widget_cfg.card_alpha - 30) as f64 / 200.0) * 100.0).round() as i32)
             .clamp(0, 100);
@@ -1356,7 +1628,7 @@ impl LauncherApp {
                 c1.x + self.s(16.0),
                 c1.y + self.s(12.0),
                 c1.width - self.s(32.0),
-                self.s(52.0),
+                self.s(48.0),
             ),
             "Щільність скла музичної картки",
             pct,
@@ -1365,25 +1637,28 @@ impl LauncherApp {
         if matches!(self.drag_slider, DragSlider::WidgetDensity(_)) {
             self.drag_slider = DragSlider::WidgetDensity(track);
         }
+        self.draw_hairline(g, c1.x + self.s(14.0), c1.y + self.s(68.0), c1.width - self.s(28.0));
 
         self.draw_toggle_row(
             g,
             RectI::new(
-                c1.x + self.s(16.0),
-                c1.y + self.s(76.0),
-                c1.width - self.s(32.0),
+                c1.x + self.s(10.0),
+                c1.y + self.s(74.0),
+                c1.width - self.s(20.0),
                 self.s(38.0),
             ),
             "▤  Компактний міні-режим плеєра",
             self.widget_cfg.compact_mode,
             HitId::WidToggleCompact,
         );
+        self.draw_hairline(g, c1.x + self.s(14.0), c1.y + self.s(116.0), c1.width - self.s(28.0));
+
         self.draw_toggle_row(
             g,
             RectI::new(
-                c1.x + self.s(16.0),
-                c1.y + self.s(118.0),
-                c1.width - self.s(32.0),
+                c1.x + self.s(10.0),
+                c1.y + self.s(120.0),
+                c1.width - self.s(20.0),
                 self.s(38.0),
             ),
             "◈  Закріпити поверх усіх вікон (інакше — тільки на чистому столі)",
@@ -1395,7 +1670,7 @@ impl LauncherApp {
         let half_w = (r.width - self.s(12.0)) / 2;
         self.draw_pill_button(
             g,
-            RectI::new(r.x, y, half_w, self.s(38.0)),
+            RectI::new(r.x, y, half_w, self.s(34.0)),
             HitId::WidResetPos,
             "⌖  Скинути позицію в правий кут",
             true,
@@ -1403,24 +1678,27 @@ impl LauncherApp {
         );
         self.draw_pill_button(
             g,
-            RectI::new(r.x + half_w + self.s(12.0), y, half_w, self.s(38.0)),
+            RectI::new(r.x + half_w + self.s(12.0), y, half_w, self.s(34.0)),
             HitId::WidToggleShow,
             "◎  Показати / Сховати",
             false,
             false,
         );
-        (y + self.s(38.0) - r.y) + self.s(20.0)
+        (y + self.s(34.0) - r.y) + self.s(20.0)
     }
 
     // --- Tab 3: Control Center & Visual Themes ---
 
     fn draw_tab_dashboard(&mut self, g: &Graphics, r: RectI) -> i32 {
+        let pal = self.palette();
+        let lang = self.lang();
         self.draw_section_heading(
             g,
             r.x,
             r.y,
-            "Control Center та Оформлення системи",
-            "Обери живу тему панелі керування (Alt + S) або застосуй фірмовий стиль для VS Code.",
+            r.width,
+            "Control Center та Оформлення",
+            "Обери живу тему для всієї екосистеми Aether Suite або застосуй фірмовий пресет VS Code.",
         );
 
         let (auto_swatch1, auto_swatch2) = self.cached_auto_swatches;
@@ -1463,9 +1741,11 @@ impl LauncherApp {
         let col_w = (r.width - gap) / 2;
         let row_h = self.s(56.0);
 
-        let f_t = Font::new("Segoe UI Semibold", 9.0);
+        let f_t = Font::new("Segoe UI Semibold", 8.9);
         let f_s = Font::new("Segoe UI", 7.6);
+        let f_chk = Font::new("Segoe UI Semibold", 8.5);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
         for (i, &(name, desc, swatch)) in themes.iter().enumerate() {
             let col = (i % 2) as i32;
@@ -1481,45 +1761,29 @@ impl LauncherApp {
             let active = self.dash_cfg.theme_index == i;
             let hov = self.hover_hit == Some(HitId::DashSelectTheme(i));
 
-            if let Some(p) = GraphicsPath::round_rect(tr, self.s(12.0)) {
-                if active && i == 0 {
-                    let bg = LinearGradientBrush::new_i(
-                        PointI::new(tr.x, tr.y),
-                        PointI::new(tr.right(), tr.bottom()),
-                        SuiteTheme::with_alpha(auto_swatch1, 56),
-                        SuiteTheme::with_alpha(auto_swatch2, 42),
-                    );
-                    let pen_g = LinearGradientBrush::new_i(
-                        PointI::new(tr.x, tr.y),
-                        PointI::new(tr.right(), tr.bottom()),
-                        auto_swatch1,
-                        auto_swatch2,
-                    );
-                    let pen = Pen::from_brush(&pen_g, 1.6);
-                    g.fill_path(&bg, &p);
-                    g.draw_path(&pen, &p);
+            if let Some(p) = GraphicsPath::round_rect(tr, self.s(10.0)) {
+                let bg = SolidBrush::new(if active {
+                    Color::argb(28, swatch.r(), swatch.g(), swatch.b())
+                } else if hov {
+                    pal.control_bg
                 } else {
-                    let bg = SolidBrush::new(if active {
-                        Color::argb(46, swatch.r(), swatch.g(), swatch.b())
+                    pal.card_bg
+                });
+                let pen = Pen::new(
+                    if active {
+                        swatch
                     } else if hov {
-                        Color::argb(30, 255, 255, 255)
+                        pal.control_border
                     } else {
-                        Color::argb(18, 210, 198, 255)
-                    });
-                    let pen = Pen::new(
-                        if active {
-                            swatch
-                        } else {
-                            Color::argb(48, 210, 198, 255)
-                        },
-                        if active { 1.6 } else { 1.0 },
-                    );
-                    g.fill_path(&bg, &p);
-                    g.draw_path(&pen, &p);
-                }
+                        pal.card_border
+                    },
+                    if active { 1.5 } else { 1.0 },
+                );
+                g.fill_path(&bg, &p);
+                g.draw_path(&pen, &p);
             }
 
-            let orb_d = self.s(22.0);
+            let orb_d = self.s(20.0);
             let orb_r = RectI::new(
                 tr.x + self.s(14.0),
                 tr.y + (tr.height - orb_d) / 2,
@@ -1538,19 +1802,20 @@ impl LauncherApp {
                 let ob = SolidBrush::new(swatch);
                 g.fill_ellipse_i(&ob, orb_r);
             }
-            let open = Pen::new(Color::argb(180, 255, 255, 255), 1.2);
+            let open = Pen::new(Color::argb(120, 255, 255, 255), 1.0);
             g.draw_ellipse_i(&open, orb_r);
 
-            let tb = SolidBrush::new(Color::WHITE);
-            let sb = SolidBrush::new(Color::rgb(175, 168, 204));
+            let tb = SolidBrush::new(pal.text_primary);
+            let sb = SolidBrush::new(pal.text_secondary);
+            let text_w = tr.width - self.s(74.0);
             g.draw_string(
                 name,
                 &f_t,
                 &tb,
                 RectF::new(
                     (orb_r.right() + self.s(11.0)) as f32,
-                    (tr.y + self.s(7.0)) as f32,
-                    (tr.width - self.s(54.0)) as f32,
+                    (tr.y + self.s(8.0)) as f32,
+                    text_w as f32,
                     self.s(20.0) as f32,
                 ),
                 &sf_l,
@@ -1562,27 +1827,51 @@ impl LauncherApp {
                 RectF::new(
                     (orb_r.right() + self.s(11.0)) as f32,
                     (tr.y + self.s(28.0)) as f32,
-                    (tr.width - self.s(54.0)) as f32,
+                    text_w as f32,
                     self.s(18.0) as f32,
                 ),
                 &sf_l,
             );
+
+            if active {
+                let chk_d = self.s(18.0);
+                let chk_r = RectI::new(
+                    tr.right() - self.s(12.0) - chk_d,
+                    tr.y + (tr.height - chk_d) / 2,
+                    chk_d,
+                    chk_d,
+                );
+                let cb = SolidBrush::new(swatch);
+                g.fill_ellipse_i(&cb, chk_r);
+                let luma = 0.299 * (swatch.r() as f32)
+                    + 0.587 * (swatch.g() as f32)
+                    + 0.114 * (swatch.b() as f32);
+                let ct = SolidBrush::new(if luma > 152.0 {
+                    Color::rgb(15, 17, 22)
+                } else {
+                    Color::WHITE
+                });
+                g.draw_string("✓", &f_chk, &ct, RectF::from_rect(chk_r), &sf_c);
+            }
         }
 
         // Weather city selector card (Open-Meteo)
-        y += 3 * (row_h + gap) + self.s(6.0);
+        y += 3 * (row_h + gap) + self.s(10.0);
+        self.draw_group_label(g, r.x, y, "ПОГОДА ТА ІНТЕГРАЦІЇ");
+        y += self.s(20.0);
+
         let w_r = RectI::new(r.x, y, r.width, self.s(82.0));
-        self.draw_glass_card(g, w_r, self.s(13.0));
-        let lbl_b = SolidBrush::new(Color::rgb(228, 224, 244));
+        self.draw_panel_card(g, w_r, self.s(10.0));
+        let lbl_b = SolidBrush::new(pal.text_secondary);
         g.draw_string(
             "Місто для погоди Open-Meteo (залиш порожнім для автовизначення по IP):",
             &f_s,
             &lbl_b,
             RectF::new(
                 (w_r.x + self.s(14.0)) as f32,
-                (w_r.y + self.s(8.0)) as f32,
+                (w_r.y + self.s(10.0)) as f32,
                 (w_r.width - self.s(28.0)) as f32,
-                self.s(20.0) as f32,
+                self.s(18.0) as f32,
             ),
             &sf_l,
         );
@@ -1591,24 +1880,20 @@ impl LauncherApp {
         let inp_w = w_r.width - self.s(44.0) - btn_save_w - btn_auto_w;
         let inp_r = RectI::new(w_r.x + self.s(14.0), w_r.y + self.s(36.0), inp_w, self.s(32.0));
         self.push_hit(HitId::DashEditCity, inp_r);
-        if let Some(ip) = GraphicsPath::round_rect(inp_r, self.s(8.0)) {
-            let ib = SolidBrush::new(if self.editing_city {
-                Color::argb(235, 16, 14, 28)
-            } else {
-                Color::argb(175, 10, 9, 18)
-            });
+        if let Some(ip) = GraphicsPath::round_rect(inp_r, self.s(7.0)) {
+            let ib = SolidBrush::new(pal.input_bg);
             let ipen = Pen::new(
                 if self.editing_city {
-                    Color::rgb(245, 179, 82)
+                    pal.accent
                 } else {
-                    Color::argb(72, 210, 198, 255)
+                    pal.control_border
                 },
                 if self.editing_city { 1.5 } else { 1.0 },
             );
             g.fill_path(&ib, &ip);
             g.draw_path(&ipen, &ip);
         }
-        let f_inp = Font::new("Segoe UI", 8.8);
+        let f_inp = Font::new("Segoe UI", 8.6);
         let shown_city = if self.editing_city {
             format!("{}│", self.city_input_buf)
         } else if self.dash_cfg.weather_city.is_empty() {
@@ -1618,9 +1903,9 @@ impl LauncherApp {
         };
         let inp_col = SolidBrush::new(
             if self.editing_city || !self.dash_cfg.weather_city.is_empty() {
-                Color::WHITE
+                pal.text_primary
             } else {
-                Color::rgb(148, 142, 176)
+                pal.text_muted
             },
         );
         g.draw_string(
@@ -1660,7 +1945,7 @@ impl LauncherApp {
         // VS Code & Wallpaper extras card
         y += w_r.height + self.s(10.0);
         let ex_r = RectI::new(r.x, y, r.width, self.s(108.0));
-        self.draw_glass_card(g, ex_r, self.s(13.0));
+        self.draw_panel_card(g, ex_r, self.s(10.0));
 
         g.draw_string(
             "Швидке застосування пресетів VS Code (з автобекапом settings.json):",
@@ -1668,18 +1953,18 @@ impl LauncherApp {
             &lbl_b,
             RectF::new(
                 (ex_r.x + self.s(14.0)) as f32,
-                (ex_r.y + self.s(8.0)) as f32,
+                (ex_r.y + self.s(10.0)) as f32,
                 (ex_r.width - self.s(28.0)) as f32,
-                self.s(20.0) as f32,
+                self.s(18.0) as f32,
             ),
             &sf_l,
         );
 
         let bw = (ex_r.width - self.s(44.0)) / 3;
-        let by = ex_r.y + self.s(32.0);
+        let by = ex_r.y + self.s(34.0);
         self.draw_pill_button(
             g,
-            RectI::new(ex_r.x + self.s(14.0), by, bw, self.s(30.0)),
+            RectI::new(ex_r.x + self.s(14.0), by, bw, self.s(29.0)),
             HitId::ApplyVsCode("aether_eclipse"),
             "Aether Eclipse",
             true,
@@ -1687,7 +1972,7 @@ impl LauncherApp {
         );
         self.draw_pill_button(
             g,
-            RectI::new(ex_r.x + self.s(22.0) + bw, by, bw, self.s(30.0)),
+            RectI::new(ex_r.x + self.s(22.0) + bw, by, bw, self.s(29.0)),
             HitId::ApplyVsCode("tokyo_night"),
             "Tokyo Night",
             false,
@@ -1695,7 +1980,7 @@ impl LauncherApp {
         );
         self.draw_pill_button(
             g,
-            RectI::new(ex_r.x + self.s(30.0) + bw * 2, by, bw, self.s(30.0)),
+            RectI::new(ex_r.x + self.s(30.0) + bw * 2, by, bw, self.s(29.0)),
             HitId::ApplyVsCode("catppuccin_mocha"),
             "Catppuccin",
             false,
@@ -1706,13 +1991,13 @@ impl LauncherApp {
             g,
             RectI::new(
                 ex_r.x + self.s(14.0),
-                ex_r.y + self.s(69.0),
+                ex_r.y + self.s(70.0),
                 ex_r.width - self.s(28.0),
-                self.s(29.0),
+                self.s(28.0),
             ),
             HitId::OpenWallpaperFolder,
             tr(
-                self.lang(),
+                lang,
                 "▤  Відкрити папку інтерактивних WebGL-шпалер Aether Nocturne",
                 "▤  Open Aether Nocturne WebGL Wallpaper Folder",
             ),
@@ -1721,105 +2006,158 @@ impl LauncherApp {
         );
 
         // Ecosystem Palette Synchronisation card
-        let lang = self.lang();
-        y += ex_r.height + self.s(10.0);
-        let eco_r = RectI::new(r.x, y, r.width, self.s(146.0));
-        self.draw_glass_card(g, eco_r, self.s(13.0));
-        let f_hdr = Font::new("Segoe UI Semibold", 8.8);
-        let hb = SolidBrush::new(Color::rgb(236, 232, 248));
-        g.draw_string(
-            tr(
-                lang,
-                "Повна синхронізація палітри зі шпалерами Wallpaper Engine:",
-                "Full Ecosystem Palette Synchronisation with Wallpaper Engine:",
-            ),
-            &f_hdr,
-            &hb,
-            RectF::new(
-                (eco_r.x + self.s(14.0)) as f32,
-                (eco_r.y + self.s(8.0)) as f32,
-                (eco_r.width - self.s(28.0)) as f32,
-                self.s(20.0) as f32,
-            ),
-            &sf_l,
+        y += ex_r.height + self.s(16.0);
+        self.draw_group_label(
+            g,
+            r.x,
+            y,
+            tr(lang, "СИНХРОНІЗАЦІЯ ЕКОСИСТЕМИ", "ECOSYSTEM SYNC"),
         );
+        y += self.s(20.0);
+
+        let eco_r = RectI::new(r.x, y, r.width, self.s(124.0));
+        self.draw_panel_card(g, eco_r, self.s(10.0));
         self.draw_toggle_row(
             g,
-            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(32.0), eco_r.width - self.s(28.0), self.s(34.0)),
-            tr(lang, "Системний акцентний колір Windows 11 (DWM)", "Windows 11 System Accent Colour (DWM)"),
+            RectI::new(
+                eco_r.x + self.s(10.0),
+                eco_r.y + self.s(4.0),
+                eco_r.width - self.s(20.0),
+                self.s(36.0),
+            ),
+            tr(
+                lang,
+                "Системний акцентний колір Windows 11 (DWM)",
+                "Windows 11 System Accent Colour (DWM)",
+            ),
             self.suite_cfg.sync_windows_accent,
             HitId::ToggleSyncWinAccent,
         );
+        self.draw_hairline(g, eco_r.x + self.s(14.0), eco_r.y + self.s(42.0), eco_r.width - self.s(28.0));
         self.draw_toggle_row(
             g,
-            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(68.0), eco_r.width - self.s(28.0), self.s(34.0)),
-            tr(lang, "Кольорова схема Windows Terminal (Aether Sync)", "Windows Terminal Colour Scheme (Aether Sync)"),
+            RectI::new(
+                eco_r.x + self.s(10.0),
+                eco_r.y + self.s(44.0),
+                eco_r.width - self.s(20.0),
+                self.s(36.0),
+            ),
+            tr(
+                lang,
+                "Кольорова схема Windows Terminal (Aether Sync)",
+                "Windows Terminal Colour Scheme (Aether Sync)",
+            ),
             self.suite_cfg.sync_terminal_palette,
             HitId::ToggleSyncTerminal,
         );
+        self.draw_hairline(g, eco_r.x + self.s(14.0), eco_r.y + self.s(82.0), eco_r.width - self.s(28.0));
         self.draw_toggle_row(
             g,
-            RectI::new(eco_r.x + self.s(14.0), eco_r.y + self.s(104.0), eco_r.width - self.s(28.0), self.s(34.0)),
-            tr(lang, "Акцентна підсвітка VS Code (workbench.colorCustomizations)", "VS Code Accent Highlights (workbench.colorCustomizations)"),
+            RectI::new(
+                eco_r.x + self.s(10.0),
+                eco_r.y + self.s(84.0),
+                eco_r.width - self.s(20.0),
+                self.s(36.0),
+            ),
+            tr(
+                lang,
+                "Акцентна підсвітка VS Code (workbench.colorCustomizations)",
+                "VS Code Accent Highlights (workbench.colorCustomizations)",
+            ),
             self.suite_cfg.sync_vscode_palette,
             HitId::ToggleSyncVsCode,
         );
 
-        // Control Center Block Builder card (toggle visibility & reorder ↑/↓)
-        y += eco_r.height + self.s(10.0);
-        let blk_count = self.dash_cfg.blocks.len() as i32;
-        let row_h_b = self.s(32.0);
-        let bld_h = self.s(76.0) + blk_count * row_h_b;
-        let bld_r = RectI::new(r.x, y, r.width, bld_h);
-        self.draw_glass_card(g, bld_r, self.s(13.0));
-        g.draw_string(
-            tr(
-                lang,
-                "Конструктор блоків Control Center (порядок ↑/↓ та видимість):",
-                "Control Centre Block Builder (order ↑/↓ & visibility):",
-            ),
-            &f_hdr,
-            &hb,
-            RectF::new(
-                (bld_r.x + self.s(14.0)) as f32,
-                (bld_r.y + self.s(8.0)) as f32,
-                (bld_r.width - self.s(28.0)) as f32,
-                self.s(20.0) as f32,
-            ),
-            &sf_l,
+        // Control Center Block Builder card
+        y += eco_r.height + self.s(16.0);
+        self.draw_group_label(
+            g,
+            r.x,
+            y,
+            tr(lang, "КОНСТРУКТОР БЛОКІВ CONTROL CENTER", "CONTROL CENTRE LAYOUT"),
         );
+        y += self.s(20.0);
+
+        let blk_count = self.dash_cfg.blocks.len() as i32;
+        let row_h_b = self.s(34.0);
+        let bld_h = self.s(50.0) + blk_count * row_h_b;
+        let bld_r = RectI::new(r.x, y, r.width, bld_h);
+        self.draw_panel_card(g, bld_r, self.s(10.0));
+
         self.draw_toggle_row(
             g,
-            RectI::new(bld_r.x + self.s(14.0), bld_r.y + self.s(32.0), bld_r.width - self.s(28.0), self.s(34.0)),
+            RectI::new(
+                bld_r.x + self.s(10.0),
+                bld_r.y + self.s(4.0),
+                bld_r.width - self.s(20.0),
+                self.s(36.0),
+            ),
             tr(lang, "Погода в заголовку панелі (Open-Meteo)", "Header Weather Pill (Open-Meteo)"),
             self.dash_cfg.show_weather_pill,
             HitId::DashToggleWeatherPill,
         );
+        self.draw_hairline(g, bld_r.x + self.s(14.0), bld_r.y + self.s(44.0), bld_r.width - self.s(28.0));
 
         let f_blk = Font::new("Segoe UI", 8.6);
-        let blk_tb = SolidBrush::new(Color::rgb(232, 228, 246));
-        let mut by_row = bld_r.y + self.s(70.0);
+        let blk_tb = SolidBrush::new(pal.text_primary);
+        let idx_tb = SolidBrush::new(pal.text_muted);
+        let mut by_row = bld_r.y + self.s(48.0);
         let blocks_snap = self.dash_cfg.blocks.clone();
         for (i, blk) in blocks_snap.iter().enumerate() {
-            let rr = RectI::new(bld_r.x + self.s(14.0), by_row, bld_r.width - self.s(28.0), row_h_b - self.s(3.0));
+            if i > 0 {
+                self.draw_hairline(g, bld_r.x + self.s(14.0), by_row - self.s(1.0), bld_r.width - self.s(28.0));
+            }
+            let rr = RectI::new(
+                bld_r.x + self.s(14.0),
+                by_row,
+                bld_r.width - self.s(28.0),
+                row_h_b - self.s(2.0),
+            );
             let title = dash_block_title(lang, &blk.id);
             g.draw_string(
-                &format!("{}.  {}", i + 1, title),
+                &format!("{:02}", i + 1),
                 &f_blk,
-                &blk_tb,
+                &idx_tb,
                 RectF::new(
-                    (rr.x + self.s(8.0)) as f32,
+                    (rr.x + self.s(4.0)) as f32,
                     rr.y as f32,
-                    (rr.width - self.s(128.0)) as f32,
+                    self.s(22.0) as f32,
                     rr.height as f32,
                 ),
                 &sf_l,
             );
-            let up_r = RectI::new(rr.right() - self.s(112.0), rr.y + self.s(2.0), self.s(26.0), rr.height - self.s(4.0));
-            let dn_r = RectI::new(rr.right() - self.s(82.0), rr.y + self.s(2.0), self.s(26.0), rr.height - self.s(4.0));
+            g.draw_string(
+                title,
+                &f_blk,
+                &blk_tb,
+                RectF::new(
+                    (rr.x + self.s(28.0)) as f32,
+                    rr.y as f32,
+                    (rr.width - self.s(148.0)) as f32,
+                    rr.height as f32,
+                ),
+                &sf_l,
+            );
+            let up_r = RectI::new(
+                rr.right() - self.s(112.0),
+                rr.y + self.s(4.0),
+                self.s(26.0),
+                rr.height - self.s(8.0),
+            );
+            let dn_r = RectI::new(
+                rr.right() - self.s(82.0),
+                rr.y + self.s(4.0),
+                self.s(26.0),
+                rr.height - self.s(8.0),
+            );
             self.draw_pill_button(g, up_r, HitId::DashMoveBlock(i, -1), "↑", false, false);
             self.draw_pill_button(g, dn_r, HitId::DashMoveBlock(i, 1), "↓", false, false);
-            let sw_r = RectI::new(rr.right() - self.s(44.0), rr.y + (rr.height - self.s(18.0)) / 2, self.s(36.0), self.s(18.0));
+            let sw_r = RectI::new(
+                rr.right() - self.s(44.0),
+                rr.y + (rr.height - self.s(18.0)) / 2,
+                self.s(36.0),
+                self.s(18.0),
+            );
             self.draw_switch(g, sw_r, HitId::DashToggleBlock(i), blk.enabled);
             by_row += row_h_b;
         }
@@ -1827,19 +2165,28 @@ impl LauncherApp {
         (bld_r.bottom() - r.y) + self.s(24.0)
     }
 
-    // --- Reusable UI Components ---
+    // --- Reusable Discord / Antigravity UI Components ---
 
-    fn draw_section_heading(&self, g: &Graphics, x: i32, y: i32, title: &str, subtitle: &str) {
-        let f_h = Font::new("Segoe UI Semibold", 12.0);
+    fn draw_section_heading(
+        &self,
+        g: &Graphics,
+        x: i32,
+        y: i32,
+        w: i32,
+        title: &str,
+        subtitle: &str,
+    ) {
+        let pal = self.palette();
+        let f_h = Font::new("Segoe UI Semibold", 13.0);
         let f_s = Font::new("Segoe UI", 8.3);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
-        let tb = SolidBrush::new(Color::WHITE);
-        let sb = SolidBrush::new(Color::rgb(172, 165, 202));
+        let tb = SolidBrush::new(pal.text_primary);
+        let sb = SolidBrush::new(pal.text_secondary);
         g.draw_string(
             title,
             &f_h,
             &tb,
-            RectF::new(x as f32, y as f32, self.s(500.0) as f32, self.s(24.0) as f32),
+            RectF::new(x as f32, y as f32, w as f32, self.s(24.0) as f32),
             &sf_l,
         );
         g.draw_string(
@@ -1848,26 +2195,151 @@ impl LauncherApp {
             &sb,
             RectF::new(
                 x as f32,
-                (y + self.s(24.0)) as f32,
-                self.s(510.0) as f32,
+                (y + self.s(25.0)) as f32,
+                w as f32,
                 self.s(18.0) as f32,
             ),
             &sf_l,
         );
     }
 
-    fn draw_glass_card(&self, g: &Graphics, r: RectI, rad: i32) {
+    fn draw_group_label(&self, g: &Graphics, x: i32, y: i32, label: &str) {
+        let pal = self.palette();
+        let f = Font::new("Segoe UI Semibold", 7.2);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let b = SolidBrush::new(pal.text_muted);
+        g.draw_string(
+            label,
+            &f,
+            &b,
+            RectF::new(
+                (x + self.s(2.0)) as f32,
+                y as f32,
+                self.s(420.0) as f32,
+                self.s(16.0) as f32,
+            ),
+            &sf_l,
+        );
+    }
+
+    fn draw_hairline(&self, g: &Graphics, x: i32, y: i32, w: i32) {
+        let pal = self.palette();
+        let pen = Pen::new(pal.divider, 1.0);
+        g.draw_line(&pen, x as f32, y as f32, (x + w) as f32, y as f32);
+    }
+
+    fn draw_panel_card(&self, g: &Graphics, r: RectI, rad: i32) {
+        let pal = self.palette();
         if let Some(p) = GraphicsPath::round_rect(r, rad) {
-            let bg = LinearGradientBrush::new_i(
-                PointI::new(r.x, r.y),
-                PointI::new(r.x, r.bottom()),
-                SuiteTheme::with_alpha(self.theme.sub_top, 36),
-                SuiteTheme::with_alpha(self.theme.sub_bot, 16),
-            );
-            let pen = Pen::new(SuiteTheme::with_alpha(self.theme.sub_rim, 58), 1.0);
+            let bg = SolidBrush::new(pal.card_bg);
+            let pen = Pen::new(pal.card_border, 1.0);
             g.fill_path(&bg, &p);
             g.draw_path(&pen, &p);
         }
+    }
+
+    /// Draws a recessed Discord/Antigravity `<kbd>` keycap badge and returns its width.
+    fn draw_kbd_chip(&self, g: &Graphics, x: i32, y: i32, h: i32, text: &str) -> i32 {
+        let pal = self.palette();
+        let chars = text.chars().count() as i32;
+        let w = (self.s(14.0) + chars * self.s(5.4)).max(self.s(42.0));
+        let kr = RectI::new(x, y, w, h);
+        if let Some(p) = GraphicsPath::round_rect(kr, self.s(4.5)) {
+            let bg = SolidBrush::new(pal.input_bg);
+            let pen = Pen::new(pal.control_border, 1.0);
+            g.fill_path(&bg, &p);
+            g.draw_path(&pen, &p);
+        }
+        let f = Font::new("Segoe UI Semibold", 7.2);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+        let tb = SolidBrush::new(pal.text_secondary);
+        g.draw_string(text, &f, &tb, RectF::from_rect(kr), &sf_c);
+        w
+    }
+
+    /// Draws a keybind row card: module label on the left, recessed `<kbd>` pill on the right.
+    fn draw_hotkey_cell(
+        &mut self,
+        g: &Graphics,
+        r: RectI,
+        id: HitId,
+        label: &str,
+        key_text: &str,
+        recording: bool,
+    ) {
+        self.push_hit(id, r);
+        let pal = self.palette();
+        let hov = self.hover_hit == Some(id);
+
+        if let Some(p) = GraphicsPath::round_rect(r, self.s(8.0)) {
+            let bg = SolidBrush::new(if recording {
+                pal.accent_soft
+            } else if hov {
+                pal.control_hover
+            } else {
+                pal.control_bg
+            });
+            let pen = Pen::new(
+                if recording {
+                    pal.accent
+                } else {
+                    pal.control_border
+                },
+                if recording { 1.4 } else { 1.0 },
+            );
+            g.fill_path(&bg, &p);
+            g.draw_path(&pen, &p);
+        }
+
+        let f_lbl = Font::new("Segoe UI Semibold", 8.3);
+        let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
+
+        if recording {
+            let tb = SolidBrush::new(pal.accent);
+            g.draw_string(
+                tr(self.lang(), "Натисни клавішу…", "Press a key…"),
+                &f_lbl,
+                &tb,
+                RectF::from_rect(r),
+                &sf_c,
+            );
+            return;
+        }
+
+        let chars = key_text.chars().count() as i32;
+        let kbd_w = (self.s(16.0) + chars * self.s(5.5)).max(self.s(54.0));
+        let kbd_h = self.s(22.0);
+        let kbd_r = RectI::new(
+            r.right() - self.s(8.0) - kbd_w,
+            r.y + (r.height - kbd_h) / 2,
+            kbd_w,
+            kbd_h,
+        );
+
+        let tb = SolidBrush::new(pal.text_primary);
+        g.draw_string(
+            label,
+            &f_lbl,
+            &tb,
+            RectF::new(
+                (r.x + self.s(11.0)) as f32,
+                r.y as f32,
+                (r.width - kbd_w - self.s(24.0)) as f32,
+                r.height as f32,
+            ),
+            &sf_l,
+        );
+
+        if let Some(kp) = GraphicsPath::round_rect(kbd_r, self.s(5.0)) {
+            let kb = SolidBrush::new(pal.input_bg);
+            let kpen = Pen::new(pal.control_border, 1.0);
+            g.fill_path(&kb, &kp);
+            g.draw_path(&kpen, &kp);
+        }
+        let f_k = Font::new("Segoe UI Semibold", 7.6);
+        let ktb = SolidBrush::new(pal.text_primary);
+        g.draw_string(key_text, &f_k, &ktb, RectF::from_rect(kbd_r), &sf_c);
     }
 
     fn draw_pill_button(
@@ -1880,83 +2352,90 @@ impl LauncherApp {
         danger: bool,
     ) {
         self.push_hit(id, r);
+        let pal = self.palette();
         let hov = self.hover_hit == Some(id);
 
-        if let Some(p) = GraphicsPath::round_rect(r, self.s(9.0)) {
+        if let Some(p) = GraphicsPath::round_rect(r, self.s(7.0)) {
             let bg_col = if danger {
                 if hov {
-                    Color::argb(72, 244, 63, 94)
+                    pal.danger_hover
                 } else {
-                    Color::argb(32, 244, 63, 94)
+                    pal.danger_bg
                 }
             } else if accent {
-                SuiteTheme::with_alpha(self.theme.accent1, if hov { 95 } else { 58 })
+                if hov {
+                    pal.accent_hover
+                } else {
+                    pal.accent
+                }
             } else if hov {
-                Color::argb(46, 255, 255, 255)
+                pal.control_hover
             } else {
-                SuiteTheme::with_alpha(self.theme.sub_top, 26)
-            };
-
-            let rim_col = if danger {
-                Color::argb(135, 251, 113, 133)
-            } else if accent {
-                SuiteTheme::with_alpha(self.theme.accent1, 170)
-            } else {
-                SuiteTheme::with_alpha(self.theme.sub_rim, 72)
+                pal.control_bg
             };
 
             let b = SolidBrush::new(bg_col);
-            let pen = Pen::new(rim_col, 1.0);
             g.fill_path(&b, &p);
-            g.draw_path(&pen, &p);
+
+            if !accent {
+                let rim_col = if danger {
+                    pal.danger_border
+                } else {
+                    pal.control_border
+                };
+                let pen = Pen::new(rim_col, 1.0);
+                g.draw_path(&pen, &p);
+            }
         }
 
-        let f = Font::new("Segoe UI Semibold", 8.4);
+        let f = Font::new("Segoe UI Semibold", 8.3);
         let sf = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, true);
         let txt_col = if danger {
-            Color::rgb(253, 164, 175)
+            pal.danger_fg
         } else if accent {
-            self.theme.accent2
+            pal.accent_fg
         } else {
-            self.theme.text_main
+            pal.text_primary
         };
         let tb = SolidBrush::new(txt_col);
         g.draw_string(label, &f, &tb, RectF::from_rect(r), &sf);
     }
 
-    fn draw_switch(&mut self, g: &Graphics, r: RectI, id: HitId, on: bool) {
-        self.push_hit(id, r);
+    fn draw_switch_visual(&mut self, g: &Graphics, r: RectI, id: HitId, on: bool) {
+        let pal = self.palette();
         let t = self.anim.toggle_progress(id, on);
-        let off_track = SuiteTheme::with_alpha(self.theme.sub_rim, 62);
-        let track_col = lerp_color(off_track, self.theme.accent1, t);
+        let track_col = lerp_color(pal.switch_off, pal.accent, t);
         if let Some(p) = GraphicsPath::round_rect(r, r.height / 2) {
             let b = SolidBrush::new(track_col);
             g.fill_path(&b, &p);
         }
-        let kd = r.height - self.s(4.0);
-        let x_off = (r.x + self.s(2.0)) as f32;
-        let x_on = (r.right() - kd - self.s(2.0)) as f32;
+        let pad = self.s(3.0).max(2);
+        let kd = (r.height - pad * 2).max(8);
+        let x_off = (r.x + pad) as f32;
+        let x_on = (r.right() - kd - pad) as f32;
         let kx = (x_off + (x_on - x_off) * t).round() as i32;
-        let knob_col = lerp_color(
-            self.theme.text_main,
-            SuiteTheme::with_alpha(self.theme.bg_bot, 255),
-            t,
-        );
+        let knob_col = lerp_color(Color::rgb(235, 238, 245), Color::WHITE, t);
         let kb = SolidBrush::new(knob_col);
-        g.fill_ellipse_i(&kb, RectI::new(kx, r.y + self.s(2.0), kd, kd));
+        g.fill_ellipse_i(&kb, RectI::new(kx, r.y + pad, kd, kd));
+    }
+
+    fn draw_switch(&mut self, g: &Graphics, r: RectI, id: HitId, on: bool) {
+        self.push_hit(id, r);
+        self.draw_switch_visual(g, r, id, on);
     }
 
     fn draw_toggle_row(&mut self, g: &Graphics, r: RectI, label: &str, on: bool, id: HitId) {
         self.push_hit(id, r);
+        let pal = self.palette();
         if self.hover_hit == Some(id) {
-            if let Some(hp) = GraphicsPath::round_rect(r, self.s(8.0)) {
-                let hb = SolidBrush::new(Color::argb(18, 255, 255, 255));
+            if let Some(hp) = GraphicsPath::round_rect(r, self.s(7.0)) {
+                let hb = SolidBrush::new(Color::argb(12, 255, 255, 255));
                 g.fill_path(&hb, &hp);
             }
         }
-        let f = Font::new("Segoe UI", 8.9);
+        let f = Font::new("Segoe UI", 8.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
-        let tb = SolidBrush::new(Color::rgb(235, 232, 246));
+        let tb = SolidBrush::new(pal.text_primary);
         g.draw_string(
             label,
             &f,
@@ -1964,38 +2443,21 @@ impl LauncherApp {
             RectF::new(
                 (r.x + self.s(8.0)) as f32,
                 r.y as f32,
-                (r.width - self.s(62.0)) as f32,
+                (r.width - self.s(64.0)) as f32,
                 r.height as f32,
             ),
             &sf_l,
         );
 
-        let sw_w = self.s(36.0);
-        let sw_h = self.s(19.0);
+        let sw_w = self.s(38.0);
+        let sw_h = self.s(20.0);
         let sw_r = RectI::new(
             r.right() - self.s(8.0) - sw_w,
             r.y + (r.height - sw_h) / 2,
             sw_w,
             sw_h,
         );
-        let t = self.anim.toggle_progress(id, on);
-        let off_track = SuiteTheme::with_alpha(self.theme.sub_rim, 62);
-        let track_col = lerp_color(off_track, self.theme.accent1, t);
-        if let Some(p) = GraphicsPath::round_rect(sw_r, sw_h / 2) {
-            let b = SolidBrush::new(track_col);
-            g.fill_path(&b, &p);
-        }
-        let kd = sw_h - self.s(4.0);
-        let x_off = (sw_r.x + self.s(2.0)) as f32;
-        let x_on = (sw_r.right() - kd - self.s(2.0)) as f32;
-        let kx = (x_off + (x_on - x_off) * t).round() as i32;
-        let knob_col = lerp_color(
-            self.theme.text_main,
-            SuiteTheme::with_alpha(self.theme.bg_bot, 255),
-            t,
-        );
-        let kb = SolidBrush::new(knob_col);
-        g.fill_ellipse_i(&kb, RectI::new(kx, sw_r.y + self.s(2.0), kd, kd));
+        self.draw_switch_visual(g, sw_r, id, on);
     }
 
     fn draw_labeled_slider(
@@ -2006,13 +2468,13 @@ impl LauncherApp {
         pct: i32,
         id: HitId,
     ) -> RectI {
-        let f_b = Font::new("Segoe UI Semibold", 9.0);
-        let f_v = Font::new("Segoe UI Semibold", 8.2);
+        let pal = self.palette();
+        let f_b = Font::new("Segoe UI Semibold", 8.8);
+        let f_v = Font::new("Segoe UI Semibold", 7.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
-        let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
+        let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
-        let tb = SolidBrush::new(self.theme.text_main);
-        let vb = SolidBrush::new(self.theme.accent2);
+        let tb = SolidBrush::new(pal.text_primary);
         g.draw_string(
             label,
             &f_b,
@@ -2020,25 +2482,26 @@ impl LauncherApp {
             RectF::new(
                 r.x as f32,
                 r.y as f32,
-                (r.width - self.s(64.0)) as f32,
+                (r.width - self.s(58.0)) as f32,
                 self.s(20.0) as f32,
             ),
             &sf_l,
         );
-        g.draw_string(
-            &format!("{}%", pct),
-            &f_v,
-            &vb,
-            RectF::new(
-                (r.right() - self.s(56.0)) as f32,
-                r.y as f32,
-                self.s(56.0) as f32,
-                self.s(20.0) as f32,
-            ),
-            &sf_r,
-        );
 
-        let th = self.s(7.0);
+        // Recessed numeric percentage pill
+        let val_w = self.s(44.0);
+        let val_h = self.s(20.0);
+        let val_r = RectI::new(r.right() - val_w, r.y, val_w, val_h);
+        if let Some(vp) = GraphicsPath::round_rect(val_r, self.s(5.0)) {
+            let vbg = SolidBrush::new(pal.input_bg);
+            let vpen = Pen::new(pal.control_border, 1.0);
+            g.fill_path(&vbg, &vp);
+            g.draw_path(&vpen, &vp);
+        }
+        let vb = SolidBrush::new(pal.text_primary);
+        g.draw_string(&format!("{}%", pct), &f_v, &vb, RectF::from_rect(val_r), &sf_c);
+
+        let th = self.s(5.0).max(4);
         let ty = r.y + self.s(32.0);
         let track = RectI::new(r.x, ty, r.width, th);
         let hit_rect = RectI::new(
@@ -2050,26 +2513,21 @@ impl LauncherApp {
         self.push_hit(id, hit_rect);
 
         if let Some(tp) = GraphicsPath::round_rect(track, th / 2) {
-            let tr_b = SolidBrush::new(Color::argb(50, 210, 195, 255));
+            let tr_b = SolidBrush::new(pal.input_bg);
             g.fill_path(&tr_b, &tp);
         }
 
         let fw = ((track.width as f64 * (pct as f64 / 100.0)).round() as i32).max(th);
         if let Some(fp) = GraphicsPath::round_rect(RectI::new(track.x, ty, fw, th), th / 2) {
-            let fb = LinearGradientBrush::new_i(
-                PointI::new(track.x, ty),
-                PointI::new(track.right(), ty),
-                self.theme.accent1,
-                self.theme.accent2,
-            );
+            let fb = SolidBrush::new(pal.accent);
             g.fill_path(&fb, &fp);
         }
 
-        let td = self.s(15.0);
+        let td = self.s(14.0);
         let tx = track.x + (((track.width - td) as f64 * (pct as f64 / 100.0)).round() as i32);
         let thumb = RectI::new(tx, ty + (th - td) / 2, td, td);
         let th_b = SolidBrush::new(Color::WHITE);
-        let th_p = Pen::new(self.theme.accent1, 1.8);
+        let th_p = Pen::new(pal.accent, 1.6);
         g.fill_ellipse_i(&th_b, thumb);
         g.draw_ellipse_i(&th_p, thumb);
 

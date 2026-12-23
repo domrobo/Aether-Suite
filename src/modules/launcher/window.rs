@@ -332,7 +332,7 @@ impl LauncherApp {
             self.vm.state.suite_cfg.acrylic_blur_enabled,
             true,
             self.vm.state.suite_cfg.acrylic_blur_opacity,
-            Some((card, self.s(22.0))),
+            Some((card, self.s(14.0))),
         );
     }
 
@@ -1249,8 +1249,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.handle_click(id, rect, pt);
                     return;
                 }
-                // Dragging from header area
-                let header_bottom = app.pad + app.s(58.0);
+                // Dragging from top bar / sidebar brand area
+                let header_bottom = app.pad + app.s(46.0);
                 if pt.y >= app.pad && pt.y <= header_bottom {
                     app.dragging_win = true;
                     app.drag_start_cursor = cursor_pos();
@@ -1324,9 +1324,9 @@ unsafe extern "system" fn launcher_wnd_proc(
         WM_DPICHANGED => {
             with_app(|app| {
                 app.dpi = get_window_dpi_scale(hwnd);
-                app.pad = app.s(18.0);
-                app.card_w = app.s(756.0);
-                app.card_h = app.s(554.0);
+                app.pad = app.s(16.0);
+                app.card_w = app.s(784.0);
+                app.card_h = app.s(564.0);
                 app.width = app.card_w + app.pad * 2;
                 app.height = app.card_h + app.pad * 2;
                 app.surface = None;
@@ -1433,9 +1433,9 @@ pub fn run_launcher(start_minimized: bool) {
     let dpi = get_system_dpi_scale();
     let wa = primary_working_area();
 
-    let pad = scale(18.0, dpi);
-    let card_w = scale(756.0, dpi);
-    let card_h = scale(554.0, dpi);
+    let pad = scale(16.0, dpi);
+    let card_w = scale(784.0, dpi);
+    let card_h = scale(564.0, dpi);
     let width = card_w + pad * 2;
     let height = card_h + pad * 2;
     let left = wa.left() + (wa.width - width) / 2;
