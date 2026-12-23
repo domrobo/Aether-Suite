@@ -29,14 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
 use crate::core::media_hub::{MediaHub, MediaSubGuard};
-use crate::core::render_cache::StaticLayerCache;
+use crate::core::render_cache::PixelLayerCache;
 use crate::ecosystem::{
     connect_wifi_network, disconnect_wifi, list_bluetooth_devices, list_wifi_networks,
     toggle_bt_device_audio,
 };
 use crate::gdip::{
-    set_layered_bitmap, set_layered_bitmap_alpha, Bitmap, Color, Graphics, PointI, RectI,
-    SolidBrush,
+    set_layered_bitmap, Bitmap, Color, Graphics, LayeredSurface, PointI, RectI, SolidBrush,
 };
 use crate::modules::dashboard::model::{
     DashHitMap, DashShellKey, DashboardState, LiveSample, WorkerCmd,
@@ -64,7 +63,7 @@ use crate::win_utils::{
     acquire_single_instance, any_mouse_button_down, apply_window_blur_clipped, cursor_pos, exe_dir,
     get_window_dpi_scale, is_fullscreen_game_or_video_active, register_window_message,
     resolve_target_monitor, set_dpi_aware, shell_open_uri, spawn_dir_watcher, to_wide,
-    FrostedBackdrop, LocalClock,
+    FrostedBackdrop, HiResTimerGuard, LocalClock,
 };
 
 const HOTKEY_ID: i32 = 9077;
@@ -107,8 +106,9 @@ pub(super) struct DashApp {
     pub _tray: Option<TrayIcon>,
 
     pub anim_start: Instant,
-    pub back_buffer: Option<Bitmap>,
-    pub shell_cache: StaticLayerCache<DashShellKey>,
+    pub surface: Option<LayeredSurface>,
+    pub shell_cache: PixelLayerCache<DashShellKey>,
+    pub hires_timer: HiResTimerGuard,
     pub backdrop_rev: u64,
     pub cover_bmp: Option<Bitmap>,
     pub _media_sub: Option<MediaSubGuard>,
@@ -233,7 +233,7 @@ impl DashApp {
         CARD_T_ATOMIC.store(st.top_y + st.pad, Ordering::Relaxed);
         CARD_R_ATOMIC.store(st.open_x + st.pad + st.card_w, Ordering::Relaxed);
         CARD_B_ATOMIC.store(st.top_y + st.pad + st.card_h, Ordering::Relaxed);
-        self.back_buffer = None;
+        self.surface = None;
         self.apply_blur_now();
     }
 
@@ -415,8 +415,12 @@ impl DashApp {
         }
         self.refresh_monitor_layout();
         if !self.vm.state.is_open {
-            self.backdrop.capture_monitor(self.vm.state.mon_bounds);
-            self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            if self.vm.state.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(self.vm.state.mon_bounds);
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            } else {
+                self.backdrop.clear();
+            }
         }
         if self.vm.state.cover_dirty {
             let tb = self.vm.state.media.thumb_bytes.clone();
@@ -432,21 +436,20 @@ impl DashApp {
         self.vm.state.disp_bat = 0.0;
         self.request_live_sample();
 
-        let (cx, ty, w, h) = (
+        let (ox, cx, ty, w, h) = (
+            self.vm.state.open_x,
             self.vm.state.closed_x,
             self.vm.state.top_y,
             self.vm.state.width,
             self.vm.state.height,
         );
-        self.render_dashboard(cx);
-        if let Some(ref bmp) = self.back_buffer {
-            set_layered_bitmap_alpha(self.hwnd, bmp, cx, ty, 1);
-        }
+        self.render_dashboard_at(ox, cx, 1);
+        self.hires_timer.acquire();
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, cx, ty, w, h, SWP_SHOWWINDOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(self.hwnd);
-            let _ = SetTimer(self.hwnd, TIMER_ANIM, 7, None);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
             let _ = SetTimer(self.hwnd, TIMER_LIVE, 950, None);
         }
 
@@ -469,10 +472,11 @@ impl DashApp {
         self.vm.state.drag_slider = 0;
         self.vm.state.hover_id = 0;
         self.remove_outside_click_hook();
+        self.hires_timer.acquire();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_LIVE);
             let _ = KillTimer(self.hwnd, TIMER_GAUGE_ANIM);
-            let _ = SetTimer(self.hwnd, TIMER_ANIM, 7, None);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
         }
         self.anim_start = Instant::now();
         self.vm.state.is_animating = true;
@@ -548,8 +552,8 @@ impl DashApp {
             (x, a)
         };
 
-        if let Some(ref bmp) = self.back_buffer {
-            set_layered_bitmap_alpha(self.hwnd, bmp, cur_x, ty, const_alpha);
+        if let Some(ref surf) = self.surface {
+            surf.present_pos_alpha(self.hwnd, cur_x, ty, const_alpha);
         } else {
             unsafe {
                 let _ = SetWindowPos(
@@ -568,15 +572,18 @@ impl DashApp {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_ANIM);
             }
+            self.hires_timer.release();
             self.vm.state.is_animating = false;
             if !opening {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
-                self.back_buffer = None;
+                self.surface = None;
+                self.shell_cache.clear();
+                self.backdrop.clear();
             } else {
-                if let Some(ref bmp) = self.back_buffer {
-                    set_layered_bitmap_alpha(self.hwnd, bmp, ox, ty, 255);
+                if let Some(ref surf) = self.surface {
+                    surf.present_pos_alpha(self.hwnd, ox, ty, 255);
                 }
                 self.sync_gauge_anim_timer();
             }
@@ -1411,8 +1418,9 @@ pub fn run() {
             },
             _tray: tray,
             anim_start: Instant::now(),
-            back_buffer: None,
-            shell_cache: StaticLayerCache::new(),
+            surface: None,
+            shell_cache: PixelLayerCache::new(),
+            hires_timer: HiResTimerGuard::new(),
             backdrop_rev: 0,
             cover_bmp: None,
             _media_sub: Some(media_sub),
@@ -1437,7 +1445,9 @@ pub fn run() {
         });
 
         let _ = SetTimer(hwnd, TIMER_WEATHER, 20 * 60 * 1000, None);
-        let _ = SetTimer(hwnd, TIMER_WE_POLL, 1200, None);
+        if we_dir.is_some() {
+            let _ = SetTimer(hwnd, TIMER_WE_POLL, 5000, None);
+        }
         if let Some(d) = we_dir {
             spawn_dir_watcher(d, hwnd.0 as isize, WM_APP_WE_FS_EVENT, true);
         }

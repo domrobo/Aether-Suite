@@ -573,6 +573,7 @@ impl LauncherApp {
             );
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(self.hwnd);
+            let _ = SetTimer(self.hwnd, TIMER_STATUS_POLL, 1500, None);
         }
         self.render();
         self.sync_anim_timer();
@@ -615,9 +616,14 @@ impl LauncherApp {
         self.anim.win_alpha_target = 0.0;
         self.sync_anim_timer();
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_STATUS_POLL);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.surface = None;
+        self.shell_pixels = None;
+        self.shell_pixels_key = None;
+        self.shell_cache.clear();
+        self.backdrop.clear();
     }
 
     fn toggle_window(&mut self) {
@@ -1497,11 +1503,13 @@ unsafe extern "system" fn launcher_wnd_proc(
             let kind = wparam.0 as u32;
             with_app(|app| {
                 if kind == SIZE_MINIMIZED {
+                    let _ = KillTimer(hwnd, TIMER_STATUS_POLL);
                     app.hover_hit = None;
                     app.drag_slider = DragSlider::None;
                     app.dragging_win = false;
                     app.sync_anim_timer();
                 } else if kind == SIZE_RESTORED && app.is_visible {
+                    let _ = SetTimer(hwnd, TIMER_STATUS_POLL, 1500, None);
                     app.anim.hiding_pending = false;
                     app.anim.win_alpha = 1.0;
                     app.anim.win_alpha_target = 1.0;
@@ -1772,8 +1780,6 @@ pub fn run_launcher(start_minimized: bool) {
         } else {
             with_app(|a| a.show_window());
         }
-
-        let _ = SetTimer(hwnd, TIMER_STATUS_POLL, 900, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

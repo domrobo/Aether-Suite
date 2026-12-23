@@ -38,6 +38,19 @@ pub struct CachedLayoutFile {
     pub items: Vec<CachedLayoutItem>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct D2BgKey {
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub blur_enabled: bool,
+    pub blur_opacity: u8,
+    pub backdrop_alpha: i32,
+    pub glass_tint_index: i32,
+    pub bg_top: u32,
+    pub bg_bot: u32,
+    pub backdrop_rev: u64,
+}
+
 pub struct SpatialDesktopItem {
     pub key: String,
     pub display_name: String,
@@ -47,6 +60,9 @@ pub struct SpatialDesktopItem {
     pub icon_png_name: String,
     pub icon_bitmap: Option<Bitmap>,
     pub hit_rect: RectI,
+    /// Cached pre-rendered icon + drop-shadow + text tile (rebuilt only on DPI change).
+    pub tile_bmp: Option<Bitmap>,
+    pub tile_dpi_bits: u32,
 }
 
 /// Pure Win32-free projection of a desktop item used by `Desktop2ViewModel` and `grid.rs`.

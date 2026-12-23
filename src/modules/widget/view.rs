@@ -3,7 +3,7 @@
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 use crate::gdip::{
-    set_layered_bitmap, set_layered_bitmap_alpha, Bitmap, Color, Font, Graphics, GraphicsPath,
+    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LayeredSurface,
     LinearGradientBrush, PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush,
     StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER,
     STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
@@ -199,12 +199,12 @@ impl WidgetApp {
                 st.dpi,
             )
         };
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != w || b.height() != h,
+        let need_new = match &self.surface {
+            Some(s) => s.width() != w || s.height() != h,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(w, h);
+            self.surface = LayeredSurface::new(w, h);
         }
 
         let card = RectI::new(shadow_pad, shadow_pad, card_w, card_h);
@@ -244,7 +244,7 @@ impl WidgetApp {
         let acc = self.vm.state.cover_accent;
         let backdrop_ref = &mut self.backdrop;
 
-        let shell_bmp = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
+        let shell_surf = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
             for i in (1..=4).rev() {
                 let sp = scale(i as f32 * 2.5, dpi);
                 let sr = RectI::new(
@@ -388,15 +388,18 @@ impl WidgetApp {
             }
         });
 
-        let Some(bmp) = self.back_buffer.take() else {
+        let Some(mut surf) = self.surface.take() else {
             return;
         };
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
-            g.clear_transparent_and_setup();
-            if let Some(shell) = shell_bmp {
-                g.draw_image_rect(shell, RectI::new(0, 0, w, h));
-            }
+        if let Some(shell) = shell_surf {
+            surf.copy_from_surface(shell);
+        } else {
+            surf.clear_transparent();
+        }
+
+        if let Some(g) = surf.graphics() {
+            g.setup_ui_no_clear();
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
@@ -478,8 +481,8 @@ impl WidgetApp {
         }
 
         let alpha = (self.vm.state.win_alpha * 255.0).round().clamp(1.0, 255.0) as u8;
-        set_layered_bitmap_alpha(self.hwnd, &bmp, left, top, alpha);
-        self.back_buffer = Some(bmp);
+        surf.present(self.hwnd, left, top, alpha);
+        self.surface = Some(surf);
     }
 
     fn draw_full_content(&mut self, g: &Graphics, card: RectI) {

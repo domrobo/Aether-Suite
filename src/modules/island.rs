@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
 use crate::ecosystem::list_bluetooth_devices;
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
-    PointI, RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
+    Bitmap, Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointI,
+    RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
     STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
@@ -87,7 +87,7 @@ struct IslandApp {
     btn_play: RectI,
     btn_next: RectI,
     hover_btn: i32,
-    back_buffer: Option<Bitmap>,
+    surface: Option<LayeredSurface>,
     backdrop: FrostedBackdrop,
     pending_event: Arc<Mutex<Option<IslandPayload>>>,
     _media_sub: Option<MediaSubGuard>,
@@ -176,7 +176,11 @@ impl IslandApp {
         self.dpi = mon.dpi_scale;
 
         if !self.visible {
-            self.backdrop.capture_monitor(self.mon_bounds);
+            if self.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(self.mon_bounds);
+            } else {
+                self.backdrop.clear();
+            }
             self.anim_t = 0.0;
             self.hovered = false;
         }
@@ -194,7 +198,8 @@ impl IslandApp {
         self.visible = false;
         self.hovered = false;
         self.anim_t = 0.0;
-        self.back_buffer = None;
+        self.surface = None;
+        self.backdrop.clear();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
             let _ = KillTimer(self.hwnd, TIMER_ANIM);
@@ -218,14 +223,14 @@ impl IslandApp {
         let left = self.mon_bounds.x + (self.mon_bounds.width - win_w) / 2;
         let top = self.mon_bounds.y + self.s(10.0) - pad;
 
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != win_w || b.height() != win_h,
+        let need_new = match &self.surface {
+            Some(s) => s.width() != win_w || s.height() != win_h,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(win_w, win_h);
+            self.surface = LayeredSurface::new(win_w, win_h);
         }
-        let Some(bmp) = self.back_buffer.take() else {
+        let Some(surf) = self.surface.take() else {
             return;
         };
 
@@ -233,7 +238,7 @@ impl IslandApp {
         self.btn_play = RectI::empty();
         self.btn_next = RectI::empty();
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
+        if let Some(g) = surf.graphics() {
             g.clear_transparent_and_setup();
             let card = RectI::new(pad, pad, cw, ch);
             let rad = (ch / 2).min(self.s(24.0));
@@ -402,7 +407,7 @@ impl IslandApp {
             }
         }
 
-        set_layered_bitmap(self.hwnd, &bmp, left, top);
+        surf.present(self.hwnd, left, top, 255);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -414,7 +419,7 @@ impl IslandApp {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        self.back_buffer = Some(bmp);
+        self.surface = Some(surf);
     }
 
     fn hit_btn(&self, pt: PointI) -> i32 {
@@ -749,7 +754,7 @@ pub fn run() {
                 .collect();
 
             loop {
-                std::thread::sleep(Duration::from_secs(4));
+                std::thread::sleep(Duration::from_secs(8));
                 if ISLAND_HWND_ATOMIC.load(Ordering::Relaxed) == 0 {
                     break;
                 }
@@ -803,7 +808,7 @@ pub fn run() {
             btn_play: RectI::empty(),
             btn_next: RectI::empty(),
             hover_btn: 0,
-            back_buffer: None,
+            surface: None,
             backdrop: FrostedBackdrop::new(),
             pending_event,
             _media_sub: Some(media_sub),

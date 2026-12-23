@@ -27,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
 use crate::core::media_hub::{MediaCmd, MediaHub, MediaSubGuard};
-use crate::core::render_cache::StaticLayerCache;
+use crate::core::render_cache::PixelLayerCache;
 use crate::ecosystem::{fetch_synced_lyrics, LyricsTrack};
-use crate::gdip::{Bitmap, Graphics, PointI, RectI};
+use crate::gdip::{Bitmap, Graphics, LayeredSurface, PointI, RectI};
 use crate::modules::widget::model::{
     WidgetHitMap, WidgetMenuAct, WidgetMenuRow, WidgetShellKey, WidgetState,
 };
@@ -88,8 +88,9 @@ pub(super) struct WidgetApp {
     pub vm: WidgetViewModel,
     pub hits: WidgetHitMap,
 
-    pub back_buffer: Option<Bitmap>,
-    pub shell_cache: StaticLayerCache<WidgetShellKey>,
+    pub surface: Option<LayeredSurface>,
+    pub shell_cache: PixelLayerCache<WidgetShellKey>,
+    pub anim_interval_ms: u32,
     pub backdrop: FrostedBackdrop,
     pub backdrop_rev: u64,
     pub was_visible_on_screen: bool,
@@ -152,15 +153,7 @@ impl WidgetApp {
                     self.cfg_repo.save(&self.vm.state.cfg);
                 }
                 WidgetEffect::SetAnimTimer(on) => {
-                    if !self.hwnd.0.is_null() {
-                        unsafe {
-                            if on {
-                                let _ = SetTimer(self.hwnd, TIMER_ANIM, 55, None);
-                            } else {
-                                let _ = KillTimer(self.hwnd, TIMER_ANIM);
-                            }
-                        }
-                    }
+                    self.sync_anim_timer_cadence(on);
                 }
                 WidgetEffect::UpdateCoverBitmap => {
                     let bytes = self.vm.state.snap.thumb_bytes.clone();
@@ -206,7 +199,7 @@ impl WidgetApp {
                     let _ = SetTimer(self.hwnd, TIMER_VOL_OSD, 1200, None);
                 },
                 WidgetEffect::UpdateDimensions => {
-                    self.back_buffer = None;
+                    self.surface = None;
                     self.apply_blur_now();
                 }
                 WidgetEffect::ApplyBlur => {
@@ -216,11 +209,36 @@ impl WidgetApp {
                     self.update_desktop_visibility_now();
                 }
                 WidgetEffect::Render => {
+                    if self.vm.state.anim_timer_on {
+                        self.sync_anim_timer_cadence(true);
+                    }
                     self.render_widget();
                 }
                 WidgetEffect::RedrawMenu => {
                     self.render_menu();
                 }
+            }
+        }
+    }
+
+    fn sync_anim_timer_cadence(&mut self, on: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !on {
+                if self.anim_interval_ms != 0 {
+                    let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                    self.anim_interval_ms = 0;
+                }
+                return;
+            }
+            let st = &self.vm.state;
+            let fast = self.vm.has_pending_ui_anim() || st.cover_fade < 1.0 || st.has_prev_cover;
+            let want_ms = if fast { 16 } else { 65 };
+            if self.anim_interval_ms != want_ms {
+                let _ = SetTimer(self.hwnd, TIMER_ANIM, want_ms, None);
+                self.anim_interval_ms = want_ms;
             }
         }
     }
@@ -260,7 +278,10 @@ impl WidgetApp {
         self.vm.state.mon_bounds = mon.bounds;
         self.vm.state.work_area = mon.work_area;
         self.vm.state.dpi = mon.dpi_scale;
-        self.back_buffer = None;
+        self.surface = None;
+        if !sc.acrylic_blur_enabled {
+            self.backdrop.clear();
+        }
         self.dispatch_cmd(WidgetCmd::ApplySuiteConfig(sc));
     }
 
@@ -272,14 +293,21 @@ impl WidgetApp {
             if self.vm.state.cfg.is_hidden {
                 self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.surface = None;
+                self.shell_cache.clear();
+                self.backdrop.clear();
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(false));
                 return;
             }
             if self.vm.state.cfg.always_on_top {
                 let becoming_visible = !self.was_visible_on_screen;
-                if becoming_visible || !self.backdrop.has_capture() {
-                    self.backdrop.capture_monitor(self.vm.state.mon_bounds);
-                    self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                if self.vm.state.suite_cfg.acrylic_blur_enabled {
+                    if becoming_visible || !self.backdrop.has_capture() {
+                        self.backdrop.capture_monitor(self.vm.state.mon_bounds);
+                        self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                    }
+                } else {
+                    self.backdrop.clear();
                 }
                 if becoming_visible {
                     self.vm.state.win_alpha = 0.0;
@@ -314,9 +342,13 @@ impl WidgetApp {
             let was_hidden = self.vm.state.is_auto_hidden_by_app;
             if clear {
                 let becoming_visible = !self.was_visible_on_screen || was_hidden;
-                if becoming_visible || !self.backdrop.has_capture() {
-                    self.backdrop.capture_monitor(self.vm.state.mon_bounds);
-                    self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                if self.vm.state.suite_cfg.acrylic_blur_enabled {
+                    if becoming_visible || !self.backdrop.has_capture() {
+                        self.backdrop.capture_monitor(self.vm.state.mon_bounds);
+                        self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                    }
+                } else {
+                    self.backdrop.clear();
                 }
                 if becoming_visible {
                     self.vm.state.win_alpha = 0.0;
@@ -340,6 +372,9 @@ impl WidgetApp {
             } else {
                 self.was_visible_on_screen = false;
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.surface = None;
+                self.shell_cache.clear();
+                self.backdrop.clear();
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(true));
             }
         }
@@ -684,7 +719,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 app.vm.state.work_area = mon.work_area;
                 app.vm.recalc_dimensions();
                 app.vm.recalc_position();
-                app.back_buffer = None;
+                app.surface = None;
                 app.apply_blur_now();
                 app.update_desktop_visibility_now();
             });
@@ -1248,8 +1283,9 @@ pub fn run() {
             cfg_repo,
             vm,
             hits: WidgetHitMap::default(),
-            back_buffer: None,
-            shell_cache: StaticLayerCache::new(),
+            surface: None,
+            shell_cache: PixelLayerCache::new(),
+            anim_interval_ms: 0,
             backdrop: FrostedBackdrop::new(),
             backdrop_rev: 0,
             was_visible_on_screen: false,

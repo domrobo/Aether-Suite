@@ -144,7 +144,7 @@ impl LauncherApp {
         if let Some(ref surf) = self.surface {
             let win_alpha = self.anim.window_const_alpha().max(1);
             let win_y_off = self.anim.window_y_offset(self.dpi);
-            surf.present(self.hwnd, self.left, self.top + win_y_off, win_alpha);
+            surf.present_pos_alpha(self.hwnd, self.left, self.top + win_y_off, win_alpha);
         }
     }
 

@@ -3,8 +3,8 @@
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Graphics, GraphicsPath, LinearGradientBrush,
-    PathGradientBrush, Pen, PointI, RectI, SolidBrush, COMBINE_MODE_REPLACE,
+    Bitmap, Color, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, PathGradientBrush,
+    Pen, PointI, RectI, SolidBrush, COMBINE_MODE_REPLACE,
 };
 use crate::modules::dashboard::model::DashShellKey;
 use crate::modules::dashboard::sections::{
@@ -64,6 +64,10 @@ pub fn sample_accent(bmp: &Bitmap) -> Color {
 
 impl DashApp {
     pub(super) fn render_dashboard(&mut self, win_x: i32) {
+        self.render_dashboard_at(win_x, win_x, 255);
+    }
+
+    pub(super) fn render_dashboard_at(&mut self, blur_win_x: i32, present_x: i32, const_alpha: u8) {
         if self.hwnd.0.is_null() {
             return;
         }
@@ -71,12 +75,12 @@ impl DashApp {
             let st = &self.vm.state;
             (st.width, st.height, st.pad, st.card_w, st.card_h, st.top_y, st.dpi)
         };
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != w || b.height() != h,
+        let need_new = match &self.surface {
+            Some(s) => s.width() != w || s.height() != h,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(w, h);
+            self.surface = LayeredSurface::new(w, h);
         }
 
         let card = RectI::new(pad, pad, card_w, card_h);
@@ -84,7 +88,7 @@ impl DashApp {
         let th = self.vm.state.current_theme();
         let blur_on = self.vm.state.suite_cfg.acrylic_blur_enabled;
         let blur_op = self.vm.state.suite_cfg.acrylic_blur_opacity;
-        let blur_x = if blur_on { win_x + pad } else { 0 };
+        let blur_x = if blur_on { blur_win_x + pad } else { 0 };
         let blur_y = if blur_on { top_y + pad } else { 0 };
 
         let shell_key = DashShellKey {
@@ -108,7 +112,7 @@ impl DashApp {
         let backdrop_ref = &mut self.backdrop;
         let th_s = th.clone();
 
-        let shell_bmp = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
+        let shell_surf = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
             for i in (1..=4).rev() {
                 let sp = scale(i as f32 * 2.8, dpi);
                 let sr = RectI::new(
@@ -220,15 +224,18 @@ impl DashApp {
             }
         });
 
-        let Some(bmp) = self.back_buffer.take() else {
+        let Some(mut surf) = self.surface.take() else {
             return;
         };
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
-            g.clear_transparent_and_setup();
-            if let Some(shell) = shell_bmp {
-                g.draw_image_rect(shell, RectI::new(0, 0, w, h));
-            }
+        if let Some(shell) = shell_surf {
+            surf.copy_from_surface(shell);
+        } else {
+            surf.clear_transparent();
+        }
+
+        if let Some(g) = surf.graphics() {
+            g.setup_ui_no_clear();
 
             if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
                 g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
@@ -271,7 +278,7 @@ impl DashApp {
             }
         }
 
-        set_layered_bitmap(self.hwnd, &bmp, win_x, top_y);
-        self.back_buffer = Some(bmp);
+        surf.present(self.hwnd, present_x, top_y, const_alpha);
+        self.surface = Some(surf);
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -32,15 +32,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
-use crate::gdip::{set_layered_bitmap, Bitmap, Color, PointI, RectI};
+use crate::core::render_cache::PixelLayerCache;
+use crate::gdip::{set_layered_bitmap, Bitmap, Color, LayeredSurface, PointI, RectI};
 use crate::i18n::tr;
 use crate::modules::desktop2::grid::{
     compute_align_all_positions, compute_auto_shift_positions, compute_lasso_rect,
     find_arrow_nav_target, GridMetrics,
 };
 use crate::modules::desktop2::model::{
-    CachedLayoutFile, CachedLayoutItem, MenuAction, MenuState, QuickLookState, SavedIconPos,
-    SensorState, SpatialDesktopItem,
+    CachedLayoutFile, CachedLayoutItem, D2BgKey, MenuAction, MenuState, QuickLookState,
+    SavedIconPos, SensorState, SpatialDesktopItem,
 };
 use crate::modules::desktop2::view::render_sensor_bar;
 use crate::modules::desktop2::viewmodel::compute_renamed_path;
@@ -62,7 +63,7 @@ use crate::win_utils::{
     get_window_dpi_scale, is_clean_desktop_visible, is_ctrl_down, is_shift_down,
     public_desktop_dir, register_window_message, resolve_target_monitor, scale,
     send_to_recycle_bin, set_dpi_aware, shell_launch_item, show_explorer_context_menu,
-    spawn_dir_watcher, to_wide, user_desktop_dir, FrostedBackdrop,
+    spawn_dir_watcher, to_wide, user_desktop_dir, FrostedBackdrop, HiResTimerGuard,
 };
 
 const HOTKEY_ID: i32 = 9002;
@@ -119,8 +120,12 @@ pub(super) struct AppState {
     pub(super) menu_open: bool,
     pub(super) anim_start: Instant,
 
-    pub(super) back_buffer: Option<Bitmap>,
+    pub(super) surface: Option<LayeredSurface>,
+    pub(super) bg_cache: PixelLayerCache<D2BgKey>,
     pub(super) backdrop: FrostedBackdrop,
+    pub(super) backdrop_rev: u64,
+    pub(super) hires_timer: HiResTimerGuard,
+    pub(super) last_drag_redraw: Instant,
     pub(super) items: Vec<SpatialDesktopItem>,
     pub(super) hover_idx: Option<usize>,
     pub(super) selected_idx: Option<usize>,
@@ -230,7 +235,12 @@ impl AppState {
         );
         self.refresh_monitor_layout();
         if !self.is_open {
-            self.backdrop.capture_monitor(self.mon_bounds);
+            if self.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(self.mon_bounds);
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            } else {
+                self.backdrop.clear();
+            }
         }
     }
 
@@ -519,6 +529,8 @@ impl AppState {
                 icon_png_name: ci.icon_png_name,
                 icon_bitmap: bmp,
                 hit_rect,
+                tile_bmp: None,
+                tile_dpi_bits: 0,
             });
         }
         !self.items.is_empty()
@@ -580,6 +592,8 @@ impl AppState {
                 icon_png_name: r.icon_png_name,
                 icon_bitmap: r.icon_bitmap,
                 hit_rect: RectI::empty(),
+                tile_bmp: None,
+                tile_dpi_bits: 0,
             })
             .collect();
         if snap.min_x < 300 {
@@ -792,7 +806,12 @@ impl AppState {
         }
         self.refresh_monitor_layout();
         if !self.is_open {
-            self.backdrop.capture_monitor(self.mon_bounds);
+            if self.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(self.mon_bounds);
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            } else {
+                self.backdrop.clear();
+            }
         }
 
         self.type_buffer.clear();
@@ -807,16 +826,8 @@ impl AppState {
         self.hover_idx = None;
         self.quick_look = None;
 
-        self.redraw_layered_surface(-self.screen_h);
-        if let Some(ref bmp) = self.back_buffer {
-            crate::gdip::set_layered_bitmap_alpha(
-                self.veil_hwnd,
-                bmp,
-                self.mon_work_x,
-                self.mon_work_y - self.screen_h,
-                1,
-            );
-        }
+        self.redraw_layered_surface_with_alpha(-self.screen_h, 1);
+        self.hires_timer.acquire();
         unsafe {
             let _ = SetWindowPos(
                 self.veil_hwnd,
@@ -829,7 +840,7 @@ impl AppState {
             );
             let _ = SetForegroundWindow(self.veil_hwnd);
             let _ = SetFocus(self.veil_hwnd);
-            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 7, None);
+            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 8, None);
         }
 
         self.is_open = true;
@@ -1311,8 +1322,9 @@ impl AppState {
 
         self.anim_start = Instant::now();
         self.is_animating = true;
+        self.hires_timer.acquire();
         unsafe {
-            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 7, None);
+            let _ = SetTimer(self.veil_hwnd, TIMER_ANIM, 8, None);
         }
     }
 
@@ -1333,10 +1345,9 @@ impl AppState {
             (y, a)
         };
 
-        if let Some(ref bmp) = self.back_buffer {
-            crate::gdip::set_layered_bitmap_alpha(
+        if let Some(ref surf) = self.surface {
+            surf.present_pos_alpha(
                 self.veil_hwnd,
-                bmp,
                 self.mon_work_x,
                 self.mon_work_y + target_y,
                 const_alpha,
@@ -1359,21 +1370,18 @@ impl AppState {
             unsafe {
                 let _ = KillTimer(self.veil_hwnd, TIMER_ANIM);
             }
+            self.hires_timer.release();
             self.is_animating = false;
             if !self.anim_opening {
                 unsafe {
                     let _ = ShowWindow(self.veil_hwnd, SW_HIDE);
                 }
-                self.back_buffer = None;
+                self.surface = None;
+                self.bg_cache.clear();
+                self.backdrop.clear();
                 self.update_sensor_visibility_now();
-            } else if let Some(ref bmp) = self.back_buffer {
-                crate::gdip::set_layered_bitmap_alpha(
-                    self.veil_hwnd,
-                    bmp,
-                    self.mon_work_x,
-                    self.mon_work_y,
-                    255,
-                );
+            } else if let Some(ref surf) = self.surface {
+                surf.present_pos_alpha(self.veil_hwnd, self.mon_work_x, self.mon_work_y, 255);
             }
         }
     }
@@ -1557,7 +1565,10 @@ unsafe extern "system" fn veil_wnd_proc(
                                 }
                             }
                         }
-                        app.redraw_layered_surface(0);
+                        if app.last_drag_redraw.elapsed() >= Duration::from_millis(12) {
+                            app.last_drag_redraw = Instant::now();
+                            app.redraw_layered_surface(0);
+                        }
                     }
                     return;
                 }
@@ -1573,7 +1584,10 @@ unsafe extern "system" fn veil_wnd_proc(
                             let hh = app.items[d_idx].hit_rect.height;
                             app.drag_cur_x = (app.drag_orig_x + dx).clamp(0, app.screen_w - hw);
                             app.drag_cur_y = (app.drag_orig_y + dy).clamp(0, app.screen_h - hh);
-                            app.redraw_layered_surface(0);
+                            if app.last_drag_redraw.elapsed() >= Duration::from_millis(12) {
+                                app.last_drag_redraw = Instant::now();
+                                app.redraw_layered_surface(0);
+                            }
                         }
                         return;
                     }
@@ -2574,8 +2588,12 @@ pub fn run() {
             anim_opening: false,
             menu_open: false,
             anim_start: Instant::now(),
-            back_buffer: None,
+            surface: None,
+            bg_cache: PixelLayerCache::new(),
             backdrop: FrostedBackdrop::new(),
+            backdrop_rev: 0,
+            hires_timer: HiResTimerGuard::new(),
+            last_drag_redraw: Instant::now(),
             items: Vec::new(),
             hover_idx: None,
             selected_idx: None,

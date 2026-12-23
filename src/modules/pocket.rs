@@ -37,8 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
-    PointI, RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER,
+    Bitmap, Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointI,
+    RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER,
     STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
@@ -97,7 +97,7 @@ struct PocketApp {
     drag_arm: Option<(i32, PointI)>, // (0=all, 1+idx=single)
     edge_drag_since: Option<Instant>,
     tracking_mouse: bool,
-    back_buffer: Option<Bitmap>,
+    surface: Option<LayeredSurface>,
     backdrop: FrostedBackdrop,
 }
 
@@ -182,7 +182,11 @@ impl PocketApp {
         self.work_area = mon.work_area;
         self.dpi = mon.dpi_scale;
         if !self.is_open {
-            self.backdrop.capture_monitor(self.mon_bounds);
+            if self.suite_cfg.acrylic_blur_enabled {
+                self.backdrop.capture_monitor(self.mon_bounds);
+            } else {
+                self.backdrop.clear();
+            }
         }
         self.is_open = true;
         self.render();
@@ -191,7 +195,8 @@ impl PocketApp {
     fn close_shelf(&mut self) {
         self.is_open = false;
         self.drag_arm = None;
-        self.back_buffer = None;
+        self.surface = None;
+        self.backdrop.clear();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -342,14 +347,14 @@ impl PocketApp {
         let left = self.work_area.left() + self.s(12.0) - pad;
         let top = self.work_area.top() + (self.work_area.height - win_h) / 2;
 
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != win_w || b.height() != win_h,
+        let need_new = match &self.surface {
+            Some(s) => s.width() != win_w || s.height() != win_h,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(win_w, win_h);
+            self.surface = LayeredSurface::new(win_w, win_h);
         }
-        let Some(bmp) = self.back_buffer.take() else {
+        let Some(surf) = self.surface.take() else {
             return;
         };
 
@@ -357,7 +362,7 @@ impl PocketApp {
         self.r_drag_all = RectI::empty();
         self.r_clear = RectI::empty();
 
-        if let Some(g) = Graphics::from_bitmap(&bmp) {
+        if let Some(g) = surf.graphics() {
             g.clear_transparent_and_setup();
             let card = RectI::new(pad, pad, cw, ch);
             let rad = self.s(20.0);
@@ -620,7 +625,7 @@ impl PocketApp {
             }
         }
 
-        set_layered_bitmap(self.hwnd, &bmp, left, top);
+        surf.present(self.hwnd, left, top, 255);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -632,7 +637,7 @@ impl PocketApp {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        self.back_buffer = Some(bmp);
+        self.surface = Some(surf);
     }
 
     fn hit_test(&self, pt: PointI) -> i32 {
@@ -686,10 +691,9 @@ unsafe extern "system" fn pocket_wnd_proc(
                         return;
                     }
                     let cur = cursor_pos();
-                    let mon = resolve_target_monitor(app.suite_cfg.target_monitor);
-                    let near_left = cur.x <= mon.bounds.x + 8
-                        && cur.y >= mon.work_area.top() + 80
-                        && cur.y <= mon.work_area.bottom() - 80;
+                    let near_left = cur.x <= app.mon_bounds.x + 8
+                        && cur.y >= app.work_area.top() + 80
+                        && cur.y <= app.work_area.bottom() - 80;
                     if near_left {
                         match app.edge_drag_since {
                             Some(ts) if ts.elapsed().as_millis() >= 220 => {
@@ -980,12 +984,12 @@ pub fn run() {
             drag_arm: None,
             edge_drag_since: None,
             tracking_mouse: false,
-            back_buffer: None,
+            surface: None,
             backdrop: FrostedBackdrop::new(),
         };
 
         APP.with(|c| *c.borrow_mut() = Some(app));
-        let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 90, None);
+        let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 130, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

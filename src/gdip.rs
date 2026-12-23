@@ -1793,6 +1793,20 @@ impl LayeredSurface {
         }
     }
 
+    /// Raw `memcpy` directly from another same-sized `LayeredSurface` DIBSection (zero intermediate allocation).
+    pub fn copy_from_surface(&mut self, src: &LayeredSurface) {
+        if self.width == src.width
+            && self.height == src.height
+            && !self.bits.is_null()
+            && !src.bits.is_null()
+        {
+            let bytes = (self.width as usize) * (self.height as usize) * 4;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.bits, self.bits, bytes);
+            }
+        }
+    }
+
     pub fn clear_transparent(&mut self) {
         if !self.bits.is_null() {
             let bytes = (self.width as usize) * (self.height as usize) * 4;
@@ -1811,6 +1825,42 @@ impl LayeredSurface {
                 Some(Graphics { ptr })
             } else {
                 None
+            }
+        }
+    }
+
+    /// GPU-composited move + uniform constant alpha update via `UpdateLayeredWindow` with `hdcSrc = NULL`.
+    /// Zero pixel re-upload and zero GDI allocations (~0.01ms); falls back to `present` if DWM rejects it.
+    pub fn present_pos_alpha(&self, hwnd: HWND, left: i32, top: i32, const_alpha: u8) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::{COLORREF, POINT};
+            use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+            use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+            let pt_dst = POINT { x: left, y: top };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: const_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let ok = UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                Some(&pt_dst),
+                None,
+                HDC::default(),
+                None,
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok();
+            if !ok {
+                self.present(hwnd, left, top, const_alpha);
             }
         }
     }

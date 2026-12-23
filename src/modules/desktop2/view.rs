@@ -1,10 +1,10 @@
 //! Curtain, spatial desktop icons, pinned favorites dock, lasso & HUD renderer for Desktop 2.0.
 
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen,
-    PointI, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
+    Bitmap, Color, Font, Graphics, GraphicsPath, LayeredSurface, LinearGradientBrush, Pen, PointI,
+    RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
-use crate::modules::desktop2::model::SpatialDesktopItem;
+use crate::modules::desktop2::model::{D2BgKey, SpatialDesktopItem};
 use crate::modules::desktop2::window::AppState;
 use crate::theme::SuiteTheme;
 use crate::win_utils::scale;
@@ -21,46 +21,51 @@ pub(super) fn render_sensor_bar(w: i32, h: i32, line_col: Color, line_w: i32) ->
 
 impl AppState {
     pub(super) fn redraw_layered_surface(&mut self, current_top_y: i32) {
+        self.redraw_layered_surface_with_alpha(current_top_y, 255);
+    }
+
+    pub(super) fn redraw_layered_surface_with_alpha(
+        &mut self,
+        present_top_y: i32,
+        const_alpha: u8,
+    ) {
         if self.veil_hwnd.0.is_null() {
             return;
         }
-        let need_new = match &self.back_buffer {
-            Some(b) => b.width() != self.screen_w || b.height() != self.screen_h,
+        let w = self.screen_w;
+        let h = self.screen_h;
+        let need_new = match &self.surface {
+            Some(s) => s.width() != w || s.height() != h,
             None => true,
         };
         if need_new {
-            self.back_buffer = Bitmap::new(self.screen_w, self.screen_h);
-        }
-        let Some(bmp) = self.back_buffer.take() else {
-            return;
-        };
-        let Some(g) = Graphics::from_bitmap(&bmp) else {
-            self.back_buffer = Some(bmp);
-            return;
-        };
-        g.clear_transparent_and_setup();
-
-        // 0. World-locked Frosted Glass backdrop blur when enabled
-        if self.suite_cfg.acrylic_blur_enabled {
-            let screen_rect = RectI::new(
-                self.mon_work_x,
-                self.mon_work_y + current_top_y,
-                self.screen_w,
-                self.screen_h,
-            );
-            let _ = self.backdrop.draw_aligned(
-                &g,
-                RectI::new(0, 0, self.screen_w, self.screen_h),
-                screen_rect,
-                self.suite_cfg.acrylic_blur_opacity,
-            );
+            self.surface = LayeredSurface::new(w, h);
         }
 
-        // 1. Translucent smoked-glass gradient backdrop (synchronized with active SuiteTheme)
+        // 0 & 1. Static full-screen frosted backdrop + smoked-glass gradient cached in `PixelLayerCache`.
+        // Always aligned to the veil's resting work-area position so blur is crisp during slide-down too!
         let a_top = self.cfg.backdrop_alpha.clamp(2, 245) as u8;
         let a_bot = (((a_top as f64) * 1.14).round() as i32).clamp(2, 252) as u8;
         let th = self.theme.clone();
-        let (c_top, c_bot) = match self.cfg.glass_tint_index {
+        let blur_on = self.suite_cfg.acrylic_blur_enabled;
+        let blur_op = self.suite_cfg.acrylic_blur_opacity;
+        let glass_tint = self.cfg.glass_tint_index;
+        let mon_wx = self.mon_work_x;
+        let mon_wy = self.mon_work_y;
+
+        let bg_key = D2BgKey {
+            screen_w: w,
+            screen_h: h,
+            blur_enabled: blur_on,
+            blur_opacity: blur_op,
+            backdrop_alpha: self.cfg.backdrop_alpha,
+            glass_tint_index: glass_tint,
+            bg_top: th.bg_top.0,
+            bg_bot: th.bg_bot.0,
+            backdrop_rev: self.backdrop_rev,
+        };
+
+        let (c_top, c_bot) = match glass_tint {
             2 => (
                 Color::argb(a_top, 22, 13, 26),
                 Color::argb(a_bot, 11, 8, 17),
@@ -71,13 +76,31 @@ impl AppState {
                 SuiteTheme::with_alpha(th.bg_bot, a_bot),
             ),
         };
-        let bg = LinearGradientBrush::new_i(
-            PointI::new(0, 0),
-            PointI::new(0, self.screen_h),
-            c_top,
-            c_bot,
-        );
-        g.fill_rect_i(&bg, RectI::new(0, 0, self.screen_w, self.screen_h));
+
+        let backdrop_ref = &mut self.backdrop;
+        let bg_surf = self.bg_cache.get_or_rebuild(bg_key, w, h, |bg_g| {
+            if blur_on {
+                let screen_rect = RectI::new(mon_wx, mon_wy, w, h);
+                let _ = backdrop_ref.draw_aligned(bg_g, RectI::new(0, 0, w, h), screen_rect, blur_op);
+            }
+            let bg = LinearGradientBrush::new_i(PointI::new(0, 0), PointI::new(0, h), c_top, c_bot);
+            bg_g.fill_rect_i(&bg, RectI::new(0, 0, w, h));
+        });
+
+        let Some(mut surf) = self.surface.take() else {
+            return;
+        };
+        if let Some(bg_s) = bg_surf {
+            surf.copy_from_surface(bg_s);
+        } else {
+            surf.clear_transparent();
+        }
+
+        let Some(g) = surf.graphics() else {
+            self.surface = Some(surf);
+            return;
+        };
+        g.setup_ui_no_clear();
 
         // 2. Grid ghost preview when dragging in Grid Mode
         if self.is_dragging && self.drag_idx.is_some() && self.cfg.grid_snap_mode {
@@ -99,13 +122,12 @@ impl AppState {
             }
         }
 
-        // 3. Draw all Desktop Icons & Clean Unboxed White Labels
+        // 3. Draw all Desktop Icons using cached pre-rendered icon+label tiles (zero GdipDrawString per frame!)
         let icon_px = self.s(44.0);
         let font = Font::new("Segoe UI", 8.75);
         let sf = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_NEAR, false, true);
         let white_brush = SolidBrush::new(Color::WHITE);
         let shadow_brush = SolidBrush::new(Color::argb(220, 0, 0, 0));
-        let dim_white = SolidBrush::new(Color::argb(48, 255, 255, 255));
         let hover_brush = SolidBrush::new(Color::argb(24, 255, 255, 255));
         let match_brush = SolidBrush::new(Color::argb(46, 255, 255, 255));
 
@@ -117,8 +139,9 @@ impl AppState {
                 .map_or(false, |d| self.selected_set.len() > 1 && self.selected_set.contains(&d));
         let group_dx = self.drag_cur_x - self.drag_orig_x;
         let group_dy = self.drag_cur_y - self.drag_orig_y;
+        let dpi = self.dpi;
 
-        for (idx, it) in self.items.iter().enumerate() {
+        for (idx, it) in self.items.iter_mut().enumerate() {
             if self.is_dragging
                 && (self.drag_idx == Some(idx) || (group_drag && self.selected_set.contains(&idx)))
             {
@@ -129,18 +152,18 @@ impl AppState {
                 || self.selected_idx == Some(idx)
                 || self.rename_idx == Some(idx);
             let is_hov = !self.is_dragging && !self.lasso_active && self.hover_idx == Some(idx);
+            let rect = it.hit_rect;
 
             Self::draw_single_item(
                 &g,
-                self.dpi,
+                dpi,
                 it,
-                it.hit_rect,
+                rect,
                 icon_px,
                 &font,
                 &sf,
                 &white_brush,
                 &shadow_brush,
-                &dim_white,
                 &hover_brush,
                 &match_brush,
                 dim,
@@ -152,7 +175,7 @@ impl AppState {
         if self.is_dragging {
             if group_drag {
                 for &idx in &self.selected_set {
-                    if let Some(it) = self.items.get(idx) {
+                    if let Some(it) = self.items.get_mut(idx) {
                         let drag_rect = RectI::new(
                             (it.hit_rect.x + group_dx).clamp(0, self.screen_w - it.hit_rect.width),
                             (it.hit_rect.y + group_dy).clamp(0, self.screen_h - it.hit_rect.height),
@@ -161,7 +184,7 @@ impl AppState {
                         );
                         Self::draw_single_item(
                             &g,
-                            self.dpi,
+                            dpi,
                             it,
                             drag_rect,
                             icon_px,
@@ -169,7 +192,6 @@ impl AppState {
                             &sf,
                             &white_brush,
                             &shadow_brush,
-                            &dim_white,
                             &hover_brush,
                             &match_brush,
                             false,
@@ -179,7 +201,7 @@ impl AppState {
                     }
                 }
             } else if let Some(d_idx) = self.drag_idx {
-                if let Some(it) = self.items.get(d_idx) {
+                if let Some(it) = self.items.get_mut(d_idx) {
                     let drag_rect = RectI::new(
                         self.drag_cur_x,
                         self.drag_cur_y,
@@ -188,7 +210,7 @@ impl AppState {
                     );
                     Self::draw_single_item(
                         &g,
-                        self.dpi,
+                        dpi,
                         it,
                         drag_rect,
                         icon_px,
@@ -196,7 +218,6 @@ impl AppState {
                         &sf,
                         &white_brush,
                         &shadow_brush,
-                        &dim_white,
                         &hover_brush,
                         &match_brush,
                         false,
@@ -222,8 +243,7 @@ impl AppState {
         self.pin_hit_rects.clear();
         let mut pinned_indices: Vec<usize> = Vec::new();
         for pk in &self.cfg.pinned_keys {
-            let pkl = pk.to_lowercase();
-            if let Some(idx) = self.items.iter().position(|it| it.key.to_lowercase() == pkl) {
+            if let Some(idx) = self.items.iter().position(|it| it.key.eq_ignore_ascii_case(pk)) {
                 pinned_indices.push(idx);
             }
         }
@@ -345,27 +365,26 @@ impl AppState {
         }
 
         drop(g);
-        set_layered_bitmap(
+        surf.present(
             self.veil_hwnd,
-            &bmp,
             self.mon_work_x,
-            self.mon_work_y + current_top_y,
+            self.mon_work_y + present_top_y,
+            const_alpha,
         );
-        self.back_buffer = Some(bmp);
+        self.surface = Some(surf);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_single_item(
         g: &Graphics,
         dpi: f32,
-        it: &SpatialDesktopItem,
+        it: &mut SpatialDesktopItem,
         rect: RectI,
         icon_px: i32,
         font: &Font,
         sf: &StringFormat,
         white_brush: &SolidBrush,
         shadow_brush: &SolidBrush,
-        dim_white: &SolidBrush,
         hover_brush: &SolidBrush,
         match_brush: &SolidBrush,
         dim: bool,
@@ -382,42 +401,50 @@ impl AppState {
             }
         }
 
-        let icon_x = rect.x + (rect.width - icon_px) / 2;
-        let icon_y = rect.y + scale(4.0, dpi);
-        let dst = RectI::new(icon_x, icon_y, icon_px, icon_px);
+        let extra_w = scale(6.0, dpi);
+        let top_pad = scale(4.0, dpi);
+        let text_h = scale(36.0, dpi);
+        let tile_w = (rect.width + extra_w * 2 + 2).max(1);
+        let tile_h = (top_pad + icon_px + top_pad + text_h + 2).max(rect.height).max(1);
+        let dpi_bits = dpi.to_bits();
 
-        if let Some(ref bmp) = it.icon_bitmap {
-            if dim {
-                g.draw_image_with_alpha(bmp, dst, 0.2);
-            } else {
-                g.draw_image_rect(bmp, dst);
+        if it.tile_bmp.is_none() || it.tile_dpi_bits != dpi_bits {
+            if let Some(tbmp) = Bitmap::new(tile_w, tile_h) {
+                if let Some(tg) = Graphics::from_bitmap(&tbmp) {
+                    tg.clear_transparent_and_setup();
+                    let icon_x = extra_w + (rect.width - icon_px) / 2;
+                    let icon_y = top_pad;
+                    if let Some(ref bmp) = it.icon_bitmap {
+                        tg.draw_image_rect(bmp, RectI::new(icon_x, icon_y, icon_px, icon_px));
+                    }
+                    let text_top = icon_y + icon_px + top_pad;
+                    let text_rect = RectF::new(
+                        0.0,
+                        text_top as f32,
+                        (rect.width + extra_w * 2) as f32,
+                        text_h as f32,
+                    );
+                    let shadow_rect = RectF::new(
+                        1.5,
+                        text_rect.y + 1.5,
+                        text_rect.width,
+                        text_rect.height,
+                    );
+                    tg.draw_string(&it.display_name, font, shadow_brush, shadow_rect, sf);
+                    tg.draw_string(&it.display_name, font, white_brush, text_rect, sf);
+                }
+                it.tile_bmp = Some(tbmp);
+                it.tile_dpi_bits = dpi_bits;
             }
         }
 
-        let text_top = icon_y + icon_px + scale(4.0, dpi);
-        let extra_w = scale(6.0, dpi);
-        let text_rect = RectF::new(
-            (rect.x - extra_w) as f32,
-            text_top as f32,
-            (rect.width + extra_w * 2) as f32,
-            scale(36.0, dpi) as f32,
-        );
-        let shadow_rect = RectF::new(
-            text_rect.x + 1.5,
-            text_rect.y + 1.5,
-            text_rect.width,
-            text_rect.height,
-        );
-
-        if !dim {
-            g.draw_string(&it.display_name, font, shadow_brush, shadow_rect, sf);
+        let tile_dst = RectI::new(rect.x - extra_w, rect.y, tile_w, tile_h);
+        if let Some(ref tile) = it.tile_bmp {
+            if dim {
+                g.draw_image_with_alpha(tile, tile_dst, 0.2);
+            } else {
+                g.draw_image_rect(tile, tile_dst);
+            }
         }
-        g.draw_string(
-            &it.display_name,
-            font,
-            if dim { dim_white } else { white_brush },
-            text_rect,
-            sf,
-        );
     }
 }
