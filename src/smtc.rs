@@ -50,10 +50,16 @@ pub struct MediaSnapshot {
 
 impl MediaSnapshot {
     pub fn default_widget() -> Self {
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
         Self {
             has_session: false,
-            title: "Немає активного треку".to_string(),
-            artist: "Запусти Spotify або музику в браузері".to_string(),
+            title: crate::i18n::tr(lang, "Немає активного треку", "No active track").to_string(),
+            artist: crate::i18n::tr(
+                lang,
+                "Запусти Spotify або музику в браузері",
+                "Play Spotify or music in your browser",
+            )
+            .to_string(),
             source_app: "AETHER PLAYER".to_string(),
             is_playing: false,
             position_sec: 0.0,
@@ -67,10 +73,11 @@ impl MediaSnapshot {
     }
 
     pub fn default_dashboard() -> Self {
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
         Self {
             has_session: false,
-            title: "Немає активного треку".to_string(),
-            artist: "Spotify або браузер".to_string(),
+            title: crate::i18n::tr(lang, "Немає активного треку", "No active track").to_string(),
+            artist: crate::i18n::tr(lang, "Spotify або браузер", "Spotify or browser").to_string(),
             source_app: "MEDIA".to_string(),
             is_playing: false,
             position_sec: 0.0,
@@ -398,7 +405,8 @@ impl SmtcBridge {
                     artist = snap.source_app.clone();
                 }
                 if title.is_empty() {
-                    title = "Без назви".to_string();
+                    let lang = crate::suite_ipc::SuiteConfig::load().lang();
+                    title = crate::i18n::tr(lang, "Без назви", "Untitled").to_string();
                 }
 
                 snap.title = title.clone();

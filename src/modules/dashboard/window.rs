@@ -34,7 +34,10 @@ use crate::ecosystem::{
     connect_wifi_network, disconnect_wifi, list_bluetooth_devices, list_wifi_networks,
     toggle_bt_device_audio,
 };
-use crate::gdip::{set_layered_bitmap, Bitmap, Color, Graphics, PointI, RectI, SolidBrush};
+use crate::gdip::{
+    set_layered_bitmap, set_layered_bitmap_alpha, Bitmap, Color, Graphics, PointI, RectI,
+    SolidBrush,
+};
 use crate::modules::dashboard::model::{
     DashHitMap, DashShellKey, DashboardState, LiveSample, WorkerCmd,
 };
@@ -72,6 +75,7 @@ const TIMER_LIVE: usize = 2;
 const TIMER_WEATHER: usize = 3;
 const TIMER_WE_POLL: usize = 4;
 const TIMER_WP_DEBOUNCE: usize = 5;
+const TIMER_GAUGE_ANIM: usize = 6;
 const TIMER_CORNER_DWELL: usize = 10;
 
 const WM_APP_TRAY: u32 = WM_APP + 40;
@@ -419,6 +423,9 @@ impl DashApp {
         let (v, m) = get_master_volume();
         self.vm.state.vol_pct = v;
         self.vm.state.vol_muted = m;
+        self.vm.state.disp_cpu = 0.0;
+        self.vm.state.disp_ram = 0.0;
+        self.vm.state.disp_bat = 0.0;
         self.request_live_sample();
 
         let (cx, ty, w, h) = (
@@ -428,6 +435,9 @@ impl DashApp {
             self.vm.state.height,
         );
         self.render_dashboard(cx);
+        if let Some(ref bmp) = self.back_buffer {
+            set_layered_bitmap_alpha(self.hwnd, bmp, cx, ty, 1);
+        }
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, cx, ty, w, h, SWP_SHOWWINDOW);
             let _ = SetForegroundWindow(self.hwnd);
@@ -457,36 +467,97 @@ impl DashApp {
         self.remove_outside_click_hook();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_LIVE);
+            let _ = KillTimer(self.hwnd, TIMER_GAUGE_ANIM);
             let _ = SetTimer(self.hwnd, TIMER_ANIM, 7, None);
         }
         self.anim_start = Instant::now();
         self.vm.state.is_animating = true;
     }
 
+    fn sync_gauge_anim_timer(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let st = &self.vm.state;
+        let need = st.is_open
+            && !st.is_animating
+            && ((st.disp_cpu - st.cpu_pct as f32).abs() > 0.25
+                || (st.disp_ram - st.ram_pct as f32).abs() > 0.25
+                || (st.disp_bat - st.bat_pct as f32).abs() > 0.25);
+        unsafe {
+            if need {
+                let _ = SetTimer(self.hwnd, TIMER_GAUGE_ANIM, 16, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_GAUGE_ANIM);
+            }
+        }
+    }
+
+    fn step_gauge_anim(&mut self) {
+        let st = &mut self.vm.state;
+        if !st.is_open || st.is_animating {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_GAUGE_ANIM);
+            }
+            return;
+        }
+        let step = |cur: &mut f32, target: i32| -> bool {
+            let tgt = target as f32;
+            let diff = tgt - *cur;
+            if diff.abs() <= 0.25 {
+                if (*cur - tgt).abs() > 0.001 {
+                    *cur = tgt;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                *cur += diff * 0.24;
+                true
+            }
+        };
+        let c1 = step(&mut st.disp_cpu, st.cpu_pct);
+        let c2 = step(&mut st.disp_ram, st.ram_pct);
+        let c3 = step(&mut st.disp_bat, st.bat_pct);
+        if c1 || c2 || c3 {
+            let ox = st.open_x;
+            self.render_dashboard(ox);
+        }
+        self.sync_gauge_anim_timer();
+    }
+
     fn on_anim_tick(&mut self) {
         let opening = self.vm.state.anim_opening;
-        let dur = if opening { 165.0 } else { 125.0 };
+        let dur = if opening { 180.0 } else { 135.0 };
         let t = ((self.anim_start.elapsed().as_secs_f64() * 1000.0) / dur).min(1.0);
         let (ox, cx, ty) = (self.vm.state.open_x, self.vm.state.closed_x, self.vm.state.top_y);
-        let cur_x = if opening {
+        let (cur_x, const_alpha) = if opening {
             let inv = 1.0 - t;
             let eased = 1.0 - (inv * inv * inv * inv);
-            (cx as f64 + ((ox - cx) as f64) * eased).round() as i32
+            let x = (cx as f64 + ((ox - cx) as f64) * eased).round() as i32;
+            let a = (eased * 255.0).round().clamp(1.0, 255.0) as u8;
+            (x, a)
         } else {
             let eased = t * t * t;
-            (ox as f64 + ((cx - ox) as f64) * eased).round() as i32
+            let x = (ox as f64 + ((cx - ox) as f64) * eased).round() as i32;
+            let a = ((1.0 - eased) * 255.0).round().clamp(1.0, 255.0) as u8;
+            (x, a)
         };
 
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND::default(),
-                cur_x,
-                ty,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        if let Some(ref bmp) = self.back_buffer {
+            set_layered_bitmap_alpha(self.hwnd, bmp, cur_x, ty, const_alpha);
+        } else {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    cur_x,
+                    ty,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
 
         if t >= 1.0 {
@@ -499,6 +570,11 @@ impl DashApp {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.back_buffer = None;
+            } else {
+                if let Some(ref bmp) = self.back_buffer {
+                    set_layered_bitmap_alpha(self.hwnd, bmp, ox, ty, 255);
+                }
+                self.sync_gauge_anim_timer();
             }
         }
     }
@@ -684,6 +760,7 @@ unsafe extern "system" fn dash_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_WP_DEBOUNCE);
                     app.spawn_wallpaper_sync();
                 }
+                TIMER_GAUGE_ANIM => app.step_gauge_anim(),
                 _ => {}
             });
             return LRESULT(0);
@@ -697,6 +774,7 @@ unsafe extern "system" fn dash_wnd_proc(
             with_app(|app| {
                 if let Some(sample) = app.latest_live.lock().ok().and_then(|mut g| g.take()) {
                     app.dispatch_cmd(DashCmd::ApplyLiveSample(sample));
+                    app.sync_gauge_anim_timer();
                 }
             });
             return LRESULT(0);
@@ -736,37 +814,60 @@ unsafe extern "system" fn dash_wnd_proc(
             } else if ev == WM_RBUTTONUP {
                 let mut entries = Vec::new();
                 with_app(|app| {
+                    let lang = app.vm.state.lang();
                     entries.push(TrayMenuEntry::Item {
                         id: 1,
-                        label: "Відкрити панель (Alt + S)".to_string(),
+                        label: crate::i18n::tr(
+                            lang,
+                            "Відкрити панель (Alt + S)",
+                            "Open panel (Alt + S)",
+                        )
+                        .to_string(),
                         checked: false,
                     });
                     let mut theme_items = Vec::new();
                     for (i, th) in app.vm.state.themes.iter().enumerate() {
+                        let tname = if i == 0 {
+                            crate::i18n::tr(lang, "Авто (шпалери)", "Auto (Wallpaper)").to_string()
+                        } else {
+                            th.name.to_string()
+                        };
                         theme_items.push((
                             100 + i as u32,
-                            th.name.to_string(),
+                            tname,
                             app.vm.state.cfg.theme_index == i,
                         ));
                     }
                     entries.push(TrayMenuEntry::SubMenu {
-                        label: "Тема оформлення".to_string(),
+                        label: crate::i18n::tr(lang, "Тема оформлення", "Appearance theme")
+                            .to_string(),
                         items: theme_items,
                     });
                     entries.push(TrayMenuEntry::Item {
                         id: 2,
-                        label: "Автозапуск із Windows".to_string(),
+                        label: crate::i18n::tr(
+                            lang,
+                            "Автозапуск із Windows",
+                            "Launch with Windows",
+                        )
+                        .to_string(),
                         checked: is_suite_autostart_enabled(),
                     });
                     entries.push(TrayMenuEntry::Item {
                         id: 4,
-                        label: "Лаунчер і налаштування Suite".to_string(),
+                        label: crate::i18n::tr(
+                            lang,
+                            "Лаунчер і налаштування Suite",
+                            "Suite Launcher & Settings",
+                        )
+                        .to_string(),
                         checked: false,
                     });
                     entries.push(TrayMenuEntry::Separator);
                     entries.push(TrayMenuEntry::Item {
                         id: 3,
-                        label: "Вийти з панелі".to_string(),
+                        label: crate::i18n::tr(lang, "Вийти з панелі", "Quit Control Centre")
+                            .to_string(),
                         checked: false,
                     });
                 });
@@ -1143,13 +1244,18 @@ pub fn run() {
             }
         }
 
+        let init_lang = SuiteConfig::load().lang();
         let tray = if !is_mutex_alive(MUTEX_LAUNCHER) {
             make_tray_icon().map(|hic| {
                 TrayIcon::new(
                     hwnd,
                     1,
                     WM_APP_TRAY,
-                    "Aether Control Center (Правий верхній кут / Alt + S)",
+                    crate::i18n::tr(
+                        init_lang,
+                        "Aether Control Center (Правий верхній кут / Alt + S)",
+                        "Aether Control Centre (Top-right corner / Alt + S)",
+                    ),
                     hic,
                 )
             })

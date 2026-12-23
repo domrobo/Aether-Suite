@@ -39,6 +39,7 @@ impl AppState {
 
     pub(super) fn show_custom_context_menu(&mut self, hit: Option<usize>, screen_pt: PointI) {
         self.close_context_menu();
+        let lang = self.suite_cfg.lang();
         let mut rows: Vec<AetherMenuRow> = Vec::new();
 
         if let Some(idx) = hit {
@@ -55,7 +56,7 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "▶",
-                text: "Відкрити".to_string(),
+                text: crate::i18n::tr(lang, "Відкрити", "Open").to_string(),
                 is_accent: true,
                 action: Some(MenuAction::OpenItem),
                 ..AetherMenuRow::simple("action")
@@ -63,7 +64,12 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "✦",
-                text: "Запустити від адміністратора".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Запустити від адміністратора",
+                    "Run as administrator",
+                )
+                .to_string(),
                 action: Some(MenuAction::OpenItemAdmin),
                 ..AetherMenuRow::simple("action")
             });
@@ -71,9 +77,10 @@ impl AppState {
                 kind: "action",
                 icon_glyph: if pinned { "☆" } else { "★" },
                 text: if pinned {
-                    "Прибрати з Обраних".to_string()
+                    crate::i18n::tr(lang, "Прибрати з Обраних", "Remove from Favourites")
+                        .to_string()
                 } else {
-                    "Закріпити в Обраних".to_string()
+                    crate::i18n::tr(lang, "Закріпити в Обраних", "Pin to Favourites").to_string()
                 },
                 is_accent: !pinned,
                 action: Some(MenuAction::TogglePinFavorite),
@@ -84,21 +91,27 @@ impl AppState {
                 rows.push(AetherMenuRow {
                     kind: "action",
                     icon_glyph: "✎",
-                    text: "Перейменувати (F2)".to_string(),
+                    text: crate::i18n::tr(lang, "Перейменувати (F2)", "Rename (F2)").to_string(),
                     action: Some(MenuAction::RenameItem),
                     ..AetherMenuRow::simple("action")
                 });
                 rows.push(AetherMenuRow {
                     kind: "action",
                     icon_glyph: "❐",
-                    text: "Показати в Провіднику".to_string(),
+                    text: crate::i18n::tr(lang, "Показати в Провіднику", "Show in Explorer")
+                        .to_string(),
                     action: Some(MenuAction::ShowInExplorer),
                     ..AetherMenuRow::simple("action")
                 });
                 rows.push(AetherMenuRow {
                     kind: "action",
                     icon_glyph: "☰",
-                    text: "Меню Windows (Shift+ПКМ)".to_string(),
+                    text: crate::i18n::tr(
+                        lang,
+                        "Меню Windows (Shift+ПКМ)",
+                        "Windows menu (Shift+Right-click)",
+                    )
+                    .to_string(),
                     action: Some(MenuAction::NativeExplorerMenu),
                     ..AetherMenuRow::simple("action")
                 });
@@ -106,7 +119,12 @@ impl AppState {
                 rows.push(AetherMenuRow {
                     kind: "action",
                     icon_glyph: "✕",
-                    text: "Видалити в Кошик (Del)".to_string(),
+                    text: crate::i18n::tr(
+                        lang,
+                        "Видалити в Кошик (Del)",
+                        "Move to Recycle Bin (Del)",
+                    )
+                    .to_string(),
                     is_danger: true,
                     action: Some(MenuAction::DeleteItem),
                     ..AetherMenuRow::simple("action")
@@ -122,7 +140,12 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "↩",
-                text: "Повернути іконки на початкові місця".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Повернути іконки на початкові місця",
+                    "Restore icons to baseline layout",
+                )
+                .to_string(),
                 is_accent: true,
                 action: Some(MenuAction::RestoreBaseline),
                 ..AetherMenuRow::simple("action")
@@ -130,7 +153,12 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "◈",
-                text: "Запам'ятати поточну розкладку".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Запам'ятати поточну розкладку",
+                    "Save current layout as baseline",
+                )
+                .to_string(),
                 action: Some(MenuAction::SaveBaseline),
                 ..AetherMenuRow::simple("action")
             });
@@ -139,21 +167,32 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "toggle",
                 icon_glyph: "◉",
-                text: "Відкривати одним кліком".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Відкривати одним кліком",
+                    "Single-click to open",
+                )
+                .to_string(),
                 action: Some(MenuAction::ToggleSingleClick),
                 ..AetherMenuRow::simple("toggle")
             });
             rows.push(AetherMenuRow {
                 kind: "toggle",
                 icon_glyph: "▔",
-                text: "Верхня плашка на столі".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Верхня плашка на столі",
+                    "Top edge sensor bar",
+                )
+                .to_string(),
                 action: Some(MenuAction::ToggleTopEdge),
                 ..AetherMenuRow::simple("toggle")
             });
             rows.push(AetherMenuRow {
                 kind: "toggle",
                 icon_glyph: "⚡",
-                text: "Автозапуск із Windows".to_string(),
+                text: crate::i18n::tr(lang, "Автозапуск із Windows", "Launch with Windows")
+                    .to_string(),
                 action: Some(MenuAction::ToggleStartup),
                 ..AetherMenuRow::simple("toggle")
             });
@@ -162,21 +201,32 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "+",
-                text: "Створити папку на столі".to_string(),
+                text: crate::i18n::tr(lang, "Створити папку на столі", "Create folder on Desktop")
+                    .to_string(),
                 action: Some(MenuAction::CreateNewFolder),
                 ..AetherMenuRow::simple("action")
             });
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "↻",
-                text: "Оновити іконки з Windows".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Оновити іконки з Windows",
+                    "Resync icons with Windows",
+                )
+                .to_string(),
                 action: Some(MenuAction::ResyncExplorer),
                 ..AetherMenuRow::simple("action")
             });
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "⊞",
-                text: "Показати/сховати іконки Windows".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Показати/сховати іконки Windows",
+                    "Show / hide Windows icons",
+                )
+                .to_string(),
                 action: Some(MenuAction::ToggleClassicIcons),
                 ..AetherMenuRow::simple("action")
             });
@@ -184,7 +234,12 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "⚙",
-                text: "Лаунчер і налаштування Suite".to_string(),
+                text: crate::i18n::tr(
+                    lang,
+                    "Лаунчер і налаштування Suite",
+                    "Suite Launcher & Settings",
+                )
+                .to_string(),
                 is_accent: true,
                 action: Some(MenuAction::OpenLauncher),
                 ..AetherMenuRow::simple("action")
@@ -192,7 +247,7 @@ impl AppState {
             rows.push(AetherMenuRow {
                 kind: "action",
                 icon_glyph: "✕",
-                text: "Вийти з Desktop 2.0".to_string(),
+                text: crate::i18n::tr(lang, "Вийти з Desktop 2.0", "Quit Desktop 2.0").to_string(),
                 is_danger: true,
                 action: Some(MenuAction::ExitApp),
                 ..AetherMenuRow::simple("action")
@@ -364,7 +419,13 @@ impl AppState {
             }
             MenuAction::SaveBaseline => {
                 self.save_current_as_baseline();
-                self.toast_text = "Розкладку збережено як базову".to_string();
+                let lang = self.suite_cfg.lang();
+                self.toast_text = crate::i18n::tr(
+                    lang,
+                    "Розкладку збережено як базову",
+                    "Layout saved as baseline",
+                )
+                .to_string();
                 unsafe {
                     let _ = KillTimer(self.veil_hwnd, TIMER_TOAST);
                     let _ = SetTimer(self.veil_hwnd, TIMER_TOAST, 1500, None);
@@ -388,10 +449,11 @@ impl AppState {
             }
             MenuAction::CreateNewFolder => {
                 if let Some(desk) = user_desktop_dir() {
-                    let mut target = desk.join("Нова папка");
+                    let base = crate::i18n::tr(self.suite_cfg.lang(), "Нова папка", "New Folder");
+                    let mut target = desk.join(base);
                     let mut n = 2;
                     while target.exists() {
-                        target = desk.join(format!("Нова папка ({})", n));
+                        target = desk.join(format!("{} ({})", base, n));
                         n += 1;
                     }
                     let _ = std::fs::create_dir_all(target);
@@ -418,6 +480,7 @@ impl AppState {
 
     pub(super) fn render_menu(&mut self) {
         let dpi = self.dpi;
+        let lang = self.suite_cfg.lang();
         let is_grid = self.cfg.grid_snap_mode;
         let cur_alpha = self.cfg.backdrop_alpha;
         let cur_tint = self.cfg.glass_tint_index;
@@ -555,7 +618,7 @@ impl AppState {
                         &g,
                         dpi,
                         m.seg_left_rect,
-                        "▦  Сітка",
+                        crate::i18n::tr(lang, "▦  Сітка", "▦  Grid"),
                         is_grid,
                         is_hov && m.hover_sub == 0,
                         &f_bold,
@@ -565,7 +628,7 @@ impl AppState {
                         &g,
                         dpi,
                         m.seg_right_rect,
-                        "✦  Вільно",
+                        crate::i18n::tr(lang, "✦  Вільно", "✦  Free"),
                         !is_grid,
                         is_hov && m.hover_sub == 1,
                         &f_bold,
@@ -577,7 +640,7 @@ impl AppState {
                         .clamp(0, 100);
                     let tb = SolidBrush::new(Color::rgb(228, 224, 240));
                     g.draw_string(
-                        "Прозорість фону",
+                        crate::i18n::tr(lang, "Прозорість фону", "Backdrop transparency"),
                         &f_bold,
                         &tb,
                         RectF::new(
@@ -660,7 +723,7 @@ impl AppState {
                 "swatches" => {
                     let tb = SolidBrush::new(Color::rgb(215, 210, 232));
                     g.draw_string(
-                        "Відтінок скла",
+                        crate::i18n::tr(lang, "Відтінок скла", "Glass tint"),
                         &f_main,
                         &tb,
                         RectF::new(

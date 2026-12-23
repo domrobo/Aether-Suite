@@ -204,6 +204,9 @@ pub struct DashboardState {
     pub cpu_pct: i32,
     pub ram_pct: i32,
     pub bat_pct: i32,
+    pub disp_cpu: f32,
+    pub disp_ram: f32,
+    pub disp_bat: f32,
     pub bat_charging: bool,
     pub vol_pct: i32,
     pub vol_muted: bool,
@@ -240,6 +243,7 @@ impl DashboardState {
         cal_year: i32,
         cal_month: i32,
     ) -> Self {
+        let lang = suite_cfg.lang();
         Self {
             cfg,
             suite_cfg,
@@ -266,15 +270,18 @@ impl DashboardState {
             cpu_pct: 0,
             ram_pct: 0,
             bat_pct: 100,
+            disp_cpu: 0.0,
+            disp_ram: 0.0,
+            disp_bat: 100.0,
             bat_charging: false,
             vol_pct: 50,
             vol_muted: false,
             bright_pct: 75,
             radios: RadioSnapshot::default(),
-            audio_device: "Аудіо".to_string(),
+            audio_device: crate::i18n::tr(lang, "Аудіо", "Audio").to_string(),
             weather: WeatherReport {
                 emoji: "☁".to_string(),
-                summary: "Завантаження...".to_string(),
+                summary: crate::i18n::tr(lang, "Завантаження...", "Loading...").to_string(),
                 city: String::new(),
                 forecast: Vec::new(),
             },

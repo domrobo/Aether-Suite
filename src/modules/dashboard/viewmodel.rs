@@ -116,7 +116,9 @@ impl DashboardViewModel {
             }
             DashCmd::ToggleForecast => {
                 if self.state.weather.forecast.is_empty() {
-                    self.state.weather.summary = "Оновлення...".to_string();
+                    self.state.weather.summary =
+                        crate::i18n::tr(self.state.lang(), "Оновлення...", "Updating...")
+                            .to_string();
                     if can_draw {
                         effects.push(DashEffect::Render);
                     }
@@ -289,8 +291,14 @@ impl DashboardViewModel {
             DashCmd::ApplyWeather(opt_rep) => {
                 if let Some(rep) = opt_rep {
                     self.state.weather = rep;
-                } else if self.state.weather.summary == "Завантаження..." {
-                    self.state.weather.summary = "Погода офлайн".to_string();
+                } else if self.state.weather.summary == "Завантаження..."
+                    || self.state.weather.summary == "Loading..."
+                    || self.state.weather.summary == "Оновлення..."
+                    || self.state.weather.summary == "Updating..."
+                {
+                    self.state.weather.summary =
+                        crate::i18n::tr(self.state.lang(), "Погода офлайн", "Weather offline")
+                            .to_string();
                 }
                 if can_draw {
                     effects.push(DashEffect::ResizeAndRedraw);
@@ -332,7 +340,9 @@ impl DashboardViewModel {
                 cfg.theme_index = cfg.theme_index.min(max_i);
                 self.state.cfg = cfg;
                 if self.state.cfg.weather_city != prev_city {
-                    self.state.weather.summary = "Оновлення...".to_string();
+                    self.state.weather.summary =
+                        crate::i18n::tr(self.state.lang(), "Оновлення...", "Updating...")
+                            .to_string();
                     effects.push(DashEffect::FetchWeather);
                 }
                 if can_draw {

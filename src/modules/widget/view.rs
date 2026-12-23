@@ -3,10 +3,10 @@
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 use crate::gdip::{
-    set_layered_bitmap, Bitmap, Color, Font, Graphics, GraphicsPath, LinearGradientBrush,
-    PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush, StringFormat,
-    COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
-    STRING_ALIGN_NEAR,
+    set_layered_bitmap, set_layered_bitmap_alpha, Bitmap, Color, Font, Graphics, GraphicsPath,
+    LinearGradientBrush, PathGradientBrush, Pen, PointF, PointI, RectF, RectI, SolidBrush,
+    StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE, STRING_ALIGN_CENTER,
+    STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
 use crate::modules::widget::model::{WidgetMenuAct, WidgetShellKey};
@@ -470,7 +470,8 @@ impl WidgetApp {
             }
         }
 
-        set_layered_bitmap(self.hwnd, &bmp, left, top);
+        let alpha = (self.vm.state.win_alpha * 255.0).round().clamp(1.0, 255.0) as u8;
+        set_layered_bitmap_alpha(self.hwnd, &bmp, left, top, alpha);
         self.back_buffer = Some(bmp);
     }
 
@@ -615,7 +616,22 @@ impl WidgetApp {
             info_w as f32,
             self.s(22.0) as f32,
         );
-        let title_str = self.vm.state.snap.title.clone();
+        let lang = self.vm.state.suite_cfg.lang();
+        let title_str = if self.vm.state.snap.has_session {
+            self.vm.state.snap.title.clone()
+        } else {
+            tr(lang, "Немає активного треку", "No active track").to_string()
+        };
+        let artist_str = if self.vm.state.snap.has_session {
+            self.vm.state.snap.artist.clone()
+        } else {
+            tr(
+                lang,
+                "Запусти Spotify або музику в браузері",
+                "Play Spotify or music in your browser",
+            )
+            .to_string()
+        };
         self.draw_marquee_text(g, &title_str, &f_title, Color::WHITE, title_clip);
 
         let artist_r = RectF::new(
@@ -626,14 +642,14 @@ impl WidgetApp {
         );
         let sh = SolidBrush::new(Color::argb(115, 5, 10, 18));
         g.draw_string(
-            &self.vm.state.snap.artist,
+            &artist_str,
             &f_artist,
             &sh,
             RectF::new(artist_r.x, artist_r.y + 1.2, artist_r.width, artist_r.height),
             &sf_l,
         );
         let ab = SolidBrush::new(Color::argb(220, 234, 244, 255));
-        g.draw_string(&self.vm.state.snap.artist, &f_artist, &ab, artist_r, &sf_l);
+        g.draw_string(&artist_str, &f_artist, &ab, artist_r, &sf_l);
 
         let ctrl_y = card.y + self.s(73.0);
         let btn_sz = self.s(26.0);
@@ -761,7 +777,22 @@ impl WidgetApp {
         let f_artist = Font::new("Segoe UI", 7.8);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
 
-        let title_str = self.vm.state.snap.title.clone();
+        let lang = self.vm.state.suite_cfg.lang();
+        let title_str = if self.vm.state.snap.has_session {
+            self.vm.state.snap.title.clone()
+        } else {
+            tr(lang, "Немає активного треку", "No active track").to_string()
+        };
+        let artist_str = if self.vm.state.snap.has_session {
+            self.vm.state.snap.artist.clone()
+        } else {
+            tr(
+                lang,
+                "Запусти Spotify або музику в браузері",
+                "Play Spotify or music in your browser",
+            )
+            .to_string()
+        };
         self.draw_marquee_text(
             g,
             &title_str,
@@ -776,7 +807,7 @@ impl WidgetApp {
         );
         let ab = SolidBrush::new(Color::rgb(176, 168, 206));
         g.draw_string(
-            &self.vm.state.snap.artist,
+            &artist_str,
             &f_artist,
             &ab,
             RectF::new(
@@ -847,11 +878,13 @@ impl WidgetApp {
     }
 
     fn draw_control_buttons(&self, g: &Graphics) {
-        let hover_btn = self.vm.state.hover_btn;
+        let h_prev = self.vm.state.btn_hover_t[1];
+        let h_play = self.vm.state.btn_hover_t[2];
+        let h_next = self.vm.state.btn_hover_t[3];
         let dpi = self.vm.state.dpi;
-        if hover_btn == 1 {
-            let hb = SolidBrush::new(Color::argb(52, 255, 255, 255));
-            let hp = Pen::new(Color::argb(145, 255, 255, 255), 1.0);
+        if h_prev > 0.01 {
+            let hb = SolidBrush::new(Color::argb((54.0 * h_prev).round() as u8, 255, 255, 255));
+            let hp = Pen::new(Color::argb((148.0 * h_prev).round() as u8, 255, 255, 255), 1.0);
             g.fill_ellipse_i(&hb, self.hits.btn_prev);
             g.draw_ellipse_i(&hp, self.hits.btn_prev);
         }
@@ -859,26 +892,23 @@ impl WidgetApp {
             g,
             self.hits.btn_prev,
             false,
-            if hover_btn == 1 {
-                Color::WHITE
-            } else {
-                Color::rgb(232, 242, 255)
-            },
+            Color::rgb(
+                (232.0 + 23.0 * h_prev).round() as u8,
+                (242.0 + 13.0 * h_prev).round() as u8,
+                255,
+            ),
         );
 
         let orb_bg = LinearGradientBrush::new_i(
             PointI::new(self.hits.btn_play.x, self.hits.btn_play.y),
             PointI::new(self.hits.btn_play.x, self.hits.btn_play.bottom()),
-            if hover_btn == 2 {
-                Color::argb(128, 255, 255, 255)
-            } else {
-                Color::argb(92, 255, 255, 255)
-            },
-            if hover_btn == 2 {
-                Color::argb(58, 220, 242, 255)
-            } else {
-                Color::argb(36, 200, 228, 255)
-            },
+            Color::argb((92.0 + 38.0 * h_play).round() as u8, 255, 255, 255),
+            Color::argb(
+                (36.0 + 24.0 * h_play).round() as u8,
+                (200.0 + 20.0 * h_play).round() as u8,
+                (228.0 + 14.0 * h_play).round() as u8,
+                255,
+            ),
         );
         g.fill_ellipse_i(&orb_bg, self.hits.btn_play);
 
@@ -925,9 +955,9 @@ impl WidgetApp {
             g.fill_polygon(&gb, &tri);
         }
 
-        if hover_btn == 3 {
-            let hb = SolidBrush::new(Color::argb(52, 255, 255, 255));
-            let hp = Pen::new(Color::argb(145, 255, 255, 255), 1.0);
+        if h_next > 0.01 {
+            let hb = SolidBrush::new(Color::argb((54.0 * h_next).round() as u8, 255, 255, 255));
+            let hp = Pen::new(Color::argb((148.0 * h_next).round() as u8, 255, 255, 255), 1.0);
             g.fill_ellipse_i(&hb, self.hits.btn_next);
             g.draw_ellipse_i(&hp, self.hits.btn_next);
         }
@@ -935,11 +965,11 @@ impl WidgetApp {
             g,
             self.hits.btn_next,
             true,
-            if hover_btn == 3 {
-                Color::WHITE
-            } else {
-                Color::rgb(232, 242, 255)
-            },
+            Color::rgb(
+                (232.0 + 23.0 * h_next).round() as u8,
+                (242.0 + 13.0 * h_next).round() as u8,
+                255,
+            ),
         );
     }
 
@@ -1069,17 +1099,24 @@ impl WidgetApp {
                 g.fill_path(&fb, &fp);
             }
         }
-        if (st.seeking || st.hover_btn == 6) && st.snap.duration_sec > 1.0 {
-            let kd = self.s(8.0).max(6);
+        let knob_t = if st.seeking {
+            1.0
+        } else {
+            st.btn_hover_t[6]
+        };
+        if knob_t > 0.02 && st.snap.duration_sec > 1.0 {
+            let max_kd = self.s(8.0).max(6) as f32;
+            let kd = (max_kd * (0.4 + 0.6 * knob_t)).round() as i32;
             let kx = bar.x + ((bar.width as f64 * clamped_frac).round() as i32) - kd / 2;
             let ky = bar.y + (bar.height - kd) / 2;
-            let kb = SolidBrush::new(Color::WHITE);
+            let kb = SolidBrush::new(Color::argb((255.0 * knob_t).round() as u8, 255, 255, 255));
             g.fill_ellipse_i(&kb, RectI::new(kx, ky, kd, kd));
         }
     }
 
     pub(super) fn render_menu(&mut self) {
         let dpi = self.vm.state.dpi;
+        let lang = self.vm.state.suite_cfg.lang();
         let alpha = self.vm.state.cfg.card_alpha;
         let chk_compact = self.vm.state.cfg.compact_mode;
         let chk_top = self.vm.state.cfg.always_on_top;
@@ -1175,7 +1212,7 @@ impl WidgetApp {
                         ((((alpha - 30) as f64 / 200.0) * 100.0).round() as i32).clamp(0, 100);
                     let tb = SolidBrush::new(Color::rgb(242, 246, 255));
                     g.draw_string(
-                        "Щільність скла",
+                        tr(lang, "Щільність скла", "Glass density"),
                         &f_bold,
                         &tb,
                         RectF::new(

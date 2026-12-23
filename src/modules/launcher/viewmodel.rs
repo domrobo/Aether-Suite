@@ -172,7 +172,12 @@ impl LauncherViewModel {
         let is_fn_key = (VK_F1_CODE..=VK_F12_CODE).contains(&vk);
         if mods == 0 && !is_fn_key {
             return HotkeyValidation::Rejected(
-                "Додай модифікатор (Alt / Ctrl / Shift / Win) або F1–F12".to_string(),
+                tr(
+                    self.state.lang(),
+                    "Додай модифікатор (Alt / Ctrl / Shift / Win) або F1–F12",
+                    "Add a modifier (Alt / Ctrl / Shift / Win) or use F1–F12",
+                )
+                .to_string(),
             );
         }
 
@@ -191,7 +196,12 @@ impl LauncherViewModel {
             .any(|(i, &b)| i != slot && b == candidate)
         {
             return HotkeyValidation::Rejected(
-                "Ця комбінація вже використовується іншим модулем Suite".to_string(),
+                tr(
+                    self.state.lang(),
+                    "Ця комбінація вже використовується іншим модулем Suite",
+                    "This shortcut is already used by another Suite module",
+                )
+                .to_string(),
             );
         }
 
@@ -268,7 +278,12 @@ impl LauncherViewModel {
             LauncherEffect::ApplyBlurNow,
             LauncherEffect::BroadcastSuiteReloadAll,
             LauncherEffect::ShowToast {
-                msg: "Профіль імпортовано та застосовано!".to_string(),
+                msg: tr(
+                    self.state.lang(),
+                    "Профіль імпортовано та застосовано!",
+                    "Profile imported and applied!",
+                )
+                .to_string(),
                 is_err: false,
             },
         ]
@@ -370,10 +385,19 @@ impl LauncherViewModel {
             LauncherCmd::ToggleAcrylicBlur => {
                 self.state.suite_cfg.acrylic_blur_enabled =
                     !self.state.suite_cfg.acrylic_blur_enabled;
+                let lang = self.state.lang();
                 let msg = if self.state.suite_cfg.acrylic_blur_enabled {
-                    "Апаратне розмиття фону (DWM Acrylic) увімкнено"
+                    tr(
+                        lang,
+                        "Розмиття фону (Frosted Glass Blur) увімкнено",
+                        "Frosted Glass Blur enabled",
+                    )
                 } else {
-                    "Апаратне розмиття фону вимкнено"
+                    tr(
+                        lang,
+                        "Розмиття фону вимкнено",
+                        "Frosted Glass Blur disabled",
+                    )
                 }
                 .to_string();
                 vec![
@@ -407,10 +431,20 @@ impl LauncherViewModel {
                     -1
                 };
                 self.state.suite_cfg.target_monitor = next;
+                let lang = self.state.lang();
                 let msg = if next < 0 {
-                    "Монітор: автоматично за активним курсором".to_string()
+                    tr(
+                        lang,
+                        "Монітор: автоматично за активним курсором",
+                        "Display: automatically follow active cursor",
+                    )
+                    .to_string()
                 } else {
-                    format!("Цільовий монітор: Монітор {}", next + 1)
+                    format!(
+                        "{} {}",
+                        tr(lang, "Цільовий монітор: Монітор", "Target display: Monitor"),
+                        next + 1
+                    )
                 };
                 vec![
                     LauncherEffect::SaveSuiteConfig,
@@ -549,10 +583,20 @@ impl LauncherViewModel {
                 };
                 self.state.editing_city = false;
                 self.state.dash_cfg.weather_city = city.clone();
+                let lang = self.state.lang();
                 let msg = if city.is_empty() {
-                    "Погода: автовизначення за IP".to_string()
+                    tr(
+                        lang,
+                        "Погода: автовизначення за IP",
+                        "Weather: automatic IP location",
+                    )
+                    .to_string()
                 } else {
-                    format!("Місто погоди збережено: {}", city)
+                    format!(
+                        "{}: {}",
+                        tr(lang, "Місто погоди збережено", "Weather city saved"),
+                        city
+                    )
                 };
                 vec![
                     LauncherEffect::SaveDashboardConfig,
@@ -568,7 +612,12 @@ impl LauncherViewModel {
                     LauncherEffect::SaveDashboardConfig,
                     LauncherEffect::BroadcastDashboardReload,
                     LauncherEffect::ShowToast {
-                        msg: "Погода перемкнута на автовизначення за IP".to_string(),
+                        msg: tr(
+                            self.state.lang(),
+                            "Погода перемкнута на автовизначення за IP",
+                            "Weather switched to automatic IP location",
+                        )
+                        .to_string(),
                         is_err: false,
                     },
                 ]

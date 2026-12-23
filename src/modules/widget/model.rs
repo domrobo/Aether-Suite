@@ -125,6 +125,8 @@ pub struct WidgetState {
 
     pub snap: MediaSnapshot,
     pub hover_btn: i32,
+    pub win_alpha: f32,
+    pub btn_hover_t: [f32; 8],
 
     pub lyrics_open: bool,
     pub lyrics_loading: bool,
@@ -172,6 +174,8 @@ impl WidgetState {
             last_thumb_hash: 0,
             snap: MediaSnapshot::default_widget(),
             hover_btn: 0,
+            win_alpha: 1.0,
+            btn_hover_t: [0.0; 8],
             lyrics_open: false,
             lyrics_loading: false,
             lyrics_track: None,

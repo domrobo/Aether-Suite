@@ -15,9 +15,11 @@ use windows::core::{GUID, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -747,6 +749,100 @@ fn parse_https_url(url: &str) -> Option<(String, String)> {
     Some((rest[..slash].to_string(), rest[slash..].to_string()))
 }
 
+/// Sends a lightweight HTTPS HEAD/GET probe without following redirects and returns
+/// `(http_status_code, optional_location_header)`. Used to query GitHub web release redirects
+/// and verify release assets with zero REST API rate-limit consumption.
+fn https_probe_no_redirect(host_str: &str, path_str: &str, verb_str: &str) -> Option<(u32, Option<String>)> {
+    unsafe {
+        let ua = to_wide("AetherSuite/3.0 (Windows 11; Rust)");
+        let h_session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(h_session, 5000, 5000, 8000, 10000);
+        let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let _ = WinHttpSetOption(
+            Some(h_session),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redir.to_ne_bytes()),
+        );
+
+        let host = to_wide(host_str);
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host.as_ptr()), 443, 0);
+        if h_connect.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+
+        let verb = to_wide(verb_str);
+        let path = to_wide(path_str);
+        let h_req = WinHttpOpenRequest(
+            h_connect,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if h_req.is_null() {
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+
+        let mut result = None;
+        if WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(h_req, null_mut()).is_ok()
+        {
+            let mut status: u32 = 0;
+            let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+            let got_status = WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut c_void),
+                &mut status_len,
+                null_mut(),
+            )
+            .is_ok();
+
+            let mut loc_buf = vec![0u16; 1024];
+            let mut loc_bytes: u32 = (loc_buf.len() * 2) as u32;
+            let loc = if WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_LOCATION,
+                PCWSTR::null(),
+                Some(loc_buf.as_mut_ptr() as *mut c_void),
+                &mut loc_bytes,
+                null_mut(),
+            )
+            .is_ok()
+            {
+                let s = from_wide_nul(&loc_buf);
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            };
+
+            if got_status {
+                result = Some((status, loc));
+            }
+        }
+
+        let _ = WinHttpCloseHandle(h_req);
+        let _ = WinHttpCloseHandle(h_connect);
+        let _ = WinHttpCloseHandle(h_session);
+        result
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LyricLine {
     pub time_sec: f64,
@@ -904,18 +1000,100 @@ fn parse_semver(tag: &str) -> (u32, u32, u32) {
     (a, b, c)
 }
 
+fn extract_tag_from_redirect_url(location: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = location.find(marker)?;
+    let rest = &location[idx + marker.len()..];
+    let tag = rest.split(['/', '?', '#', '"', '\'']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn extract_tag_from_releases_atom(xml: &str) -> Option<String> {
+    let entry_start = xml.find("<entry>")?;
+    let entry = &xml[entry_start..];
+    if let Some(tag) = extract_tag_from_redirect_url(entry) {
+        return Some(tag);
+    }
+    let t_start = entry.find("<title>")?;
+    let after = &entry[t_start + 7..];
+    let t_end = after.find("</title>")?;
+    let title = after[..t_end].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+fn verify_release_exe_asset(tag: &str) -> Option<String> {
+    let dl_path = format!("/domrobo/Widgets/releases/download/{}/AetherSuite.exe", tag);
+    if let Some((status, _)) = https_probe_no_redirect("github.com", &dl_path, "HEAD") {
+        if matches!(status, 200 | 301 | 302 | 303 | 307 | 308) {
+            return Some(format!("https://github.com{}", dl_path));
+        }
+    }
+    None
+}
+
+pub fn cleanup_old_update_binary() {
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let old_exe = cur_exe.with_extension("exe.old");
+        if old_exe.exists() {
+            let _ = std::fs::remove_file(old_exe);
+        }
+    }
+}
+
 pub fn check_github_release() -> Result<ReleaseInfo, String> {
+    // 1. Primary (zero GitHub REST API rate-limit): inspect HTTP 302 redirect on /releases/latest
+    let mut found_tag: Option<String> = None;
+    if let Some((_, Some(loc))) =
+        https_probe_no_redirect("github.com", "/domrobo/Widgets/releases/latest", "HEAD")
+    {
+        found_tag = extract_tag_from_redirect_url(&loc);
+    }
+
+    // 2. Secondary (also zero API rate-limit, includes pre-releases if no /latest exists): releases.atom
+    if found_tag.is_none() {
+        if let Some(atom_bytes) =
+            https_get_bytes("github.com", "/domrobo/Widgets/releases.atom", None, 256 * 1024)
+        {
+            let xml = String::from_utf8_lossy(&atom_bytes);
+            found_tag = extract_tag_from_releases_atom(&xml);
+        }
+    }
+
+    if let Some(tag) = found_tag {
+        let html_url = format!("https://github.com/domrobo/Widgets/releases/tag/{}", tag);
+        let exe_url = verify_release_exe_asset(&tag);
+        let is_newer = parse_semver(&tag) > parse_semver(APP_VERSION);
+        return Ok(ReleaseInfo {
+            tag_name: tag,
+            html_url,
+            exe_download_url: exe_url,
+            is_newer,
+        });
+    }
+
+    // 3. Tertiary fallback: GitHub REST API (if web/atom were unreachable)
     let bytes = https_get_bytes(
         "api.github.com",
         "/repos/domrobo/Widgets/releases/latest",
         Some("Accept: application/vnd.github+json\r\n"),
         256 * 1024,
     )
-    .ok_or_else(|| "GitHub API unavailable".to_string())?;
+    .ok_or_else(|| "GitHub unavailable".to_string())?;
 
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let Some(tag) = v.get("tag_name").and_then(|x| x.as_str()) else {
         if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
+            if msg.to_ascii_lowercase().contains("rate limit") {
+                return Err("No releases published yet".to_string());
+            }
             return Err(msg.to_string());
         }
         return Err("No releases published yet".to_string());
@@ -971,11 +1149,44 @@ pub fn download_and_apply_update(download_url: &str) -> Result<(), String> {
     }
 
     broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = std::process::Command::new(&cur_exe)
         .current_dir(exe_dir())
         .spawn();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn parses_tag_from_redirect_location() {
+        assert_eq!(
+            extract_tag_from_redirect_url("https://github.com/domrobo/Widgets/releases/tag/v3.1.2"),
+            Some("v3.1.2".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_redirect_url("https://github.com/domrobo/Widgets/releases"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_tag_from_atom_feed() {
+        let xml = r#"<feed><entry><link rel="alternate" href="https://github.com/domrobo/Widgets/releases/tag/v3.0.1"/><title>v3.0.1</title></entry></feed>"#;
+        assert_eq!(extract_tag_from_releases_atom(xml), Some("v3.0.1".to_string()));
+        let empty = r#"<feed><title>Release notes</title></feed>"#;
+        assert_eq!(extract_tag_from_releases_atom(empty), None);
+    }
+
+    #[test]
+    fn compares_semver_tags() {
+        assert!(parse_semver("v3.0.1") > parse_semver("3.0.0"));
+        assert!(parse_semver("v3.1.0") > parse_semver("3.0.9"));
+        assert!(!(parse_semver("v1") > parse_semver("3.0.0")));
+        assert!(!(parse_semver("v3.0.0") > parse_semver("3.0.0")));
+    }
 }
 
 // ============================================================================

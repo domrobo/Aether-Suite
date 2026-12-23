@@ -10,8 +10,6 @@ pub enum HitId {
     WinMinimize,
     WinCloseToTray,
     NavTab(usize),
-    StartAllModules,
-    StopAllModules,
     QuitEntireSuite,
 
     // Tab 0: Modules & System

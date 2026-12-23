@@ -90,10 +90,27 @@ impl WidgetViewModel {
         !self.state.cfg.is_hidden && !self.state.is_auto_hidden_by_app
     }
 
+    pub fn has_pending_ui_anim(&self) -> bool {
+        if self.state.win_alpha < 0.995 {
+            return true;
+        }
+        for i in 1..self.state.btn_hover_t.len() {
+            let tgt = if self.state.hover_btn == i as i32 {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.state.btn_hover_t[i] - tgt).abs() > 0.015 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn should_run_anim_timer(&self) -> bool {
         let visible = self.is_visible();
         let fading = self.state.cover_fade < 1.0 || self.state.has_prev_cover;
-        visible && (self.state.snap.is_playing || fading)
+        visible && (self.state.snap.is_playing || fading || self.has_pending_ui_anim())
     }
 
     pub fn recalc_dimensions(&mut self) {
@@ -234,6 +251,30 @@ impl WidgetViewModel {
             WidgetCmd::AnimTick => {
                 if self.is_visible() {
                     let fading = self.step_crossfade(&mut effects);
+                    let mut ui_anim = false;
+                    if self.state.win_alpha < 1.0 {
+                        let next = self.state.win_alpha + (1.0 - self.state.win_alpha) * 0.24;
+                        self.state.win_alpha = if next >= 0.992 { 1.0 } else { next };
+                        ui_anim = true;
+                    }
+                    for i in 1..self.state.btn_hover_t.len() {
+                        let v = &mut self.state.btn_hover_t[i];
+                        let tgt = if self.state.hover_btn == i as i32 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let diff = tgt - *v;
+                        if diff.abs() <= 0.015 {
+                            if (*v - tgt).abs() > 0.0005 {
+                                *v = tgt;
+                                ui_anim = true;
+                            }
+                        } else {
+                            *v += diff * 0.34;
+                            ui_anim = true;
+                        }
+                    }
                     if self.state.snap.is_playing {
                         self.state.eq_phase += 0.28;
                         if self.state.marquee_wait > 0 {
@@ -242,7 +283,7 @@ impl WidgetViewModel {
                             self.state.marquee_offset += 1.3;
                         }
                     }
-                    if self.state.snap.is_playing || fading {
+                    if self.state.snap.is_playing || fading || ui_anim {
                         effects.push(WidgetEffect::Render);
                     }
                 }

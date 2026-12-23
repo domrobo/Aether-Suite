@@ -792,7 +792,12 @@ pub fn create_desktop_shortcut() -> bool {
         };
         let exe_w = to_wide(&exe);
         let dir_w = to_wide(&work_dir);
-        let desc_w = to_wide("Aether Suite — Лаунчер та налаштування віджетів Windows 11");
+        let lang = SuiteConfig::load().lang();
+        let desc_w = to_wide(crate::i18n::tr(
+            lang,
+            "Aether Suite — Лаунчер та налаштування віджетів Windows 11",
+            "Aether Suite — Windows 11 Widget Launcher & Settings",
+        ));
         let _ = link.SetPath(PCWSTR(exe_w.as_ptr()));
         let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
         let _ = link.SetDescription(PCWSTR(desc_w.as_ptr()));
@@ -823,15 +828,28 @@ pub fn find_repo_asset_dir(sub: &str) -> Option<PathBuf> {
 }
 
 pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
+    let lang = SuiteConfig::load().lang();
     let Some(presets_dir) = find_repo_asset_dir("vscode\\presets") else {
-        return Err("Папку vscode\\presets не знайдено".to_string());
+        return Err(crate::i18n::tr(
+            lang,
+            "Папку vscode\\presets не знайдено",
+            "vscode\\presets folder not found",
+        )
+        .to_string());
     };
     let preset_file = presets_dir.join(format!("{}.settings.json", preset_id));
     if !preset_file.is_file() {
-        return Err(format!("Пресет {} не знайдено", preset_id));
+        return Err(format!(
+            "{} {} {}",
+            crate::i18n::tr(lang, "Пресет", "Preset"),
+            preset_id,
+            crate::i18n::tr(lang, "не знайдено", "not found")
+        ));
     }
     let Ok(appdata) = std::env::var("APPDATA") else {
-        return Err("Не знайдено %APPDATA%".to_string());
+        return Err(
+            crate::i18n::tr(lang, "Не знайдено %APPDATA%", "%APPDATA% not found").to_string(),
+        );
     };
     let vsc_user = PathBuf::from(appdata).join("Code").join("User");
     let _ = std::fs::create_dir_all(&vsc_user);
@@ -841,9 +859,20 @@ pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
         let bak = vsc_user.join(format!("settings.backup_{}.json", unix_millis_stamp()));
         let _ = std::fs::copy(&settings_path, &bak);
     }
-    std::fs::copy(&preset_file, &settings_path).map_err(|e| format!("Помилка запису: {}", e))?;
+    std::fs::copy(&preset_file, &settings_path).map_err(|e| {
+        format!(
+            "{}: {}",
+            crate::i18n::tr(lang, "Помилка запису", "Write error"),
+            e
+        )
+    })?;
 
-    Ok(format!("Стиль VS Code '{}' застосовано!", preset_id))
+    Ok(format!(
+        "{} '{}' {}",
+        crate::i18n::tr(lang, "Стиль VS Code", "VS Code preset"),
+        preset_id,
+        crate::i18n::tr(lang, "застосовано!", "applied!")
+    ))
 }
 
 #[cfg(test)]

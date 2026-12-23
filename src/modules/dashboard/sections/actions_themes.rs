@@ -121,8 +121,14 @@ impl DashboardSection for ThemesSection {
         let f = Font::new("Segoe UI Semibold", 7.8);
         let tb = SolidBrush::new(th.text_sub);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
+        let lang = st.lang();
+        let theme_name = if st.cfg.theme_index == 0 {
+            tr(lang, "Авто (шпалери)", "Auto (Wallpaper)")
+        } else {
+            th.name
+        };
         g.draw_string(
-            &format!("{}: {}", tr(st.lang(), "Тема", "Theme"), th.name),
+            &format!("{}: {}", tr(lang, "Тема", "Theme"), theme_name),
             &f,
             &tb,
             RectF::new((r.x + s(4.0)) as f32, r.y as f32, s(175.0) as f32, r.height as f32),

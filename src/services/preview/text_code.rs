@@ -160,8 +160,12 @@ pub fn read_text_preview(path: &Path, force_text: bool) -> Option<(Vec<String>, 
     raw.truncate(n);
 
     if raw.is_empty() {
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
         return if force_text {
-            Some((vec!["(Порожній файл)".to_string()], false))
+            Some((
+                vec![crate::i18n::tr(lang, "(Порожній файл)", "(Empty file)").to_string()],
+                false,
+            ))
         } else {
             None
         };

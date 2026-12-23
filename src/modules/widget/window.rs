@@ -276,9 +276,13 @@ impl WidgetApp {
                 return;
             }
             if self.vm.state.cfg.always_on_top {
-                if !self.was_visible_on_screen || !self.backdrop.has_capture() {
+                let becoming_visible = !self.was_visible_on_screen;
+                if becoming_visible || !self.backdrop.has_capture() {
                     self.backdrop.capture_monitor(self.vm.state.mon_bounds);
                     self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                }
+                if becoming_visible {
+                    self.vm.state.win_alpha = 0.0;
                 }
                 self.was_visible_on_screen = true;
                 let st = &self.vm.state;
@@ -292,6 +296,9 @@ impl WidgetApp {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(false));
+                let mut fx = Vec::new();
+                self.vm.sync_anim_timer_effect(&mut fx);
+                self.execute_effects(fx);
                 self.render_widget();
                 return;
             }
@@ -306,9 +313,13 @@ impl WidgetApp {
             let clear = is_widget_area_clear(self.hwnd, card_screen);
             let was_hidden = self.vm.state.is_auto_hidden_by_app;
             if clear {
-                if !self.was_visible_on_screen || was_hidden || !self.backdrop.has_capture() {
+                let becoming_visible = !self.was_visible_on_screen || was_hidden;
+                if becoming_visible || !self.backdrop.has_capture() {
                     self.backdrop.capture_monitor(self.vm.state.mon_bounds);
                     self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+                }
+                if becoming_visible {
+                    self.vm.state.win_alpha = 0.0;
                 }
                 self.was_visible_on_screen = true;
                 let st = &self.vm.state;
@@ -322,6 +333,9 @@ impl WidgetApp {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(false));
+                let mut fx = Vec::new();
+                self.vm.sync_anim_timer_effect(&mut fx);
+                self.execute_effects(fx);
                 self.render_widget();
             } else {
                 self.was_visible_on_screen = false;
@@ -403,7 +417,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "toggle",
                 glyph: "▤",
-                text: "Компактний режим",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Компактний режим",
+                    "Compact mode",
+                ),
                 is_danger: false,
                 act: Some(WidgetMenuAct::ToggleCompact),
                 bounds: RectI::empty(),
@@ -411,7 +429,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "toggle",
                 glyph: "◈",
-                text: "Поверх усіх вікон",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Поверх усіх вікон",
+                    "Always on top",
+                ),
                 is_danger: false,
                 act: Some(WidgetMenuAct::ToggleAlwaysOnTop),
                 bounds: RectI::empty(),
@@ -419,7 +441,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "toggle",
                 glyph: "⚡",
-                text: "Автозапуск із Windows",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Автозапуск із Windows",
+                    "Launch with Windows",
+                ),
                 is_danger: false,
                 act: Some(WidgetMenuAct::ToggleStartup),
                 bounds: RectI::empty(),
@@ -435,7 +461,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "action",
                 glyph: "⚙",
-                text: "Лаунчер і налаштування",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Лаунчер і налаштування",
+                    "Launcher & Settings",
+                ),
                 is_danger: false,
                 act: Some(WidgetMenuAct::OpenLauncher),
                 bounds: RectI::empty(),
@@ -443,7 +473,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "action",
                 glyph: "—",
-                text: "Сховати в трей (Alt + M)",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Сховати в трей (Alt + M)",
+                    "Hide to tray (Alt + M)",
+                ),
                 is_danger: false,
                 act: Some(WidgetMenuAct::HideToTray),
                 bounds: RectI::empty(),
@@ -451,7 +485,11 @@ impl WidgetApp {
             WidgetMenuRow {
                 kind: "action",
                 glyph: "✕",
-                text: "Закрити віджет",
+                text: crate::i18n::tr(
+                    self.vm.state.suite_cfg.lang(),
+                    "Закрити віджет",
+                    "Quit widget",
+                ),
                 is_danger: true,
                 act: Some(WidgetMenuAct::ExitWidget),
                 bounds: RectI::empty(),
@@ -683,21 +721,33 @@ unsafe extern "system" fn widget_wnd_proc(
             if ev == WM_LBUTTONUP {
                 with_app(|app| app.dispatch_cmd(WidgetCmd::ToggleVisibility));
             } else if ev == WM_RBUTTONUP {
+                let lang = with_app(|app| app.vm.state.suite_cfg.lang())
+                    .unwrap_or_else(|| SuiteConfig::load().lang());
                 let entries = vec![
                     TrayMenuEntry::Item {
                         id: 1,
-                        label: "Показати / Сховати віджет (Alt + M)".to_string(),
+                        label: crate::i18n::tr(
+                            lang,
+                            "Показати / Сховати віджет (Alt + M)",
+                            "Show / Hide widget (Alt + M)",
+                        )
+                        .to_string(),
                         checked: false,
                     },
                     TrayMenuEntry::Item {
                         id: 2,
-                        label: "Скинути позицію (правий нижній кут)".to_string(),
+                        label: crate::i18n::tr(
+                            lang,
+                            "Скинути позицію (правий нижній кут)",
+                            "Reset position (bottom-right corner)",
+                        )
+                        .to_string(),
                         checked: false,
                     },
                     TrayMenuEntry::Separator,
                     TrayMenuEntry::Item {
                         id: 3,
-                        label: "Вийти з віджета".to_string(),
+                        label: crate::i18n::tr(lang, "Вийти з віджета", "Quit widget").to_string(),
                         checked: false,
                     },
                 ];
@@ -771,6 +821,9 @@ unsafe extern "system" fn widget_wnd_proc(
                 USE_HAND_ATOMIC.store(h != 0, Ordering::Relaxed);
                 if h != app.vm.state.hover_btn {
                     app.vm.state.hover_btn = h;
+                    let mut fx = Vec::new();
+                    app.vm.sync_anim_timer_effect(&mut fx);
+                    app.execute_effects(fx);
                     app.render_widget();
                 }
             });
@@ -782,6 +835,9 @@ unsafe extern "system" fn widget_wnd_proc(
                 app.tracking_mouse = false;
                 if !app.dragging && app.vm.state.hover_btn != 0 {
                     app.vm.state.hover_btn = 0;
+                    let mut fx = Vec::new();
+                    app.vm.sync_anim_timer_effect(&mut fx);
+                    app.execute_effects(fx);
                     app.render_widget();
                 }
             });

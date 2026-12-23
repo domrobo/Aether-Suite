@@ -38,7 +38,7 @@ impl DashboardSection for TelemetrySection {
             ctx.th,
             RectI::new(r.x, r.y, cw, r.height),
             "CPU",
-            st.cpu_pct,
+            st.disp_cpu,
             ctx.th.cpu_col,
             dpi,
         );
@@ -47,7 +47,7 @@ impl DashboardSection for TelemetrySection {
             ctx.th,
             RectI::new(r.x + cw + gap, r.y, cw, r.height),
             "RAM",
-            st.ram_pct,
+            st.disp_ram,
             ctx.th.ram_col,
             dpi,
         );
@@ -60,7 +60,7 @@ impl DashboardSection for TelemetrySection {
             } else {
                 tr(st.lang(), "БАТАРЕЯ", "BATTERY")
             },
-            st.bat_pct,
+            st.disp_bat,
             ctx.th.bat_col,
             dpi,
         );
@@ -72,7 +72,7 @@ fn draw_single_gauge(
     th: &DashTheme,
     r: RectI,
     label: &str,
-    pct: i32,
+    pct: f32,
     arc_col: Color,
     dpi: f32,
 ) {
@@ -85,7 +85,8 @@ fn draw_single_gauge(
     let bg_pen = Pen::new(Color::argb(40, 255, 255, 255), stroke_w);
     g.draw_arc(&bg_pen, ring_r, 0.0, 360.0);
 
-    let sweep = ((pct as f32 / 100.0) * 360.0).max(4.0);
+    let clamped = pct.clamp(0.0, 100.0);
+    let sweep = ((clamped / 100.0) * 360.0).max(4.0);
     let fg_pen = Pen::new(arc_col, stroke_w);
     fg_pen.set_round_caps();
     g.draw_arc(&fg_pen, ring_r, -90.0, sweep);
@@ -95,7 +96,7 @@ fn draw_single_gauge(
     let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
     let vb = SolidBrush::new(Color::WHITE);
     g.draw_string(
-        &format!("{}%", pct),
+        &format!("{}%", clamped.round() as i32),
         &f_val,
         &vb,
         RectF::from_rect(ring_r),

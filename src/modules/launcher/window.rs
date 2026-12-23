@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
 use crate::core::render_cache::StaticLayerCache;
 use crate::ecosystem::{
-    check_github_release, download_and_apply_update, ReleaseInfo, APP_VERSION,
+    check_github_release, cleanup_old_update_binary, download_and_apply_update, ReleaseInfo,
+    APP_VERSION,
 };
 use crate::gdip::{
     Bitmap, Color, Graphics, LayeredSurface, LinearGradientBrush, Pen, PointF, PointI, RectI,
@@ -450,10 +451,14 @@ impl LauncherApp {
 
     fn try_record_hotkey(&mut self, vk: u32) {
         let mods = Self::read_async_modifiers();
+        let lang = self.lang();
         match self.vm.validate_hotkey_input(mods, vk) {
             HotkeyValidation::Inactive | HotkeyValidation::IgnorePureModifier => {}
             HotkeyValidation::Cancelled => {
-                self.show_toast("Запис хоткея скасовано", false);
+                self.show_toast(
+                    tr(lang, "Запис хоткея скасовано", "Hotkey recording cancelled"),
+                    false,
+                );
             }
             HotkeyValidation::Rejected(reason) => {
                 self.show_toast(reason, true);
@@ -484,8 +489,14 @@ impl LauncherApp {
                             }
                             self.show_toast(
                                 format!(
-                                    "Комбінація {} зайнята іншою програмою!",
-                                    format_hotkey(candidate.mods, candidate.vk)
+                                    "{} {} {}",
+                                    tr(lang, "Комбінація", "Shortcut"),
+                                    format_hotkey(candidate.mods, candidate.vk),
+                                    tr(
+                                        lang,
+                                        "зайнята іншою програмою!",
+                                        "is already in use by another app!"
+                                    )
                                 ),
                                 true,
                             );
@@ -497,7 +508,8 @@ impl LauncherApp {
                 let mut fx = self.vm.commit_hotkey(slot, candidate);
                 fx.push(LauncherEffect::ShowToast {
                     msg: format!(
-                        "Хоткей збережено: {}",
+                        "{}: {}",
+                        tr(lang, "Хоткей збережено", "Hotkey saved"),
                         format_hotkey(candidate.mods, candidate.vk)
                     ),
                     is_err: false,
@@ -520,6 +532,13 @@ impl LauncherApp {
             self.anim.tab_target = self.vm.state.active_tab as f32;
             self.anim.scroll_cur = self.vm.state.scroll_y as f32;
             self.anim.scroll_target = self.vm.state.scroll_y as f32;
+            let blur_init = if self.vm.state.suite_cfg.acrylic_blur_enabled {
+                1.0
+            } else {
+                0.0
+            };
+            self.anim.blur_expand = blur_init;
+            self.anim.blur_expand_target = blur_init;
             self.anim.begin_open();
         } else if self.anim.hiding_pending {
             self.anim.hiding_pending = false;
@@ -658,42 +677,6 @@ impl LauncherApp {
                 self.dispatch_vm(LauncherCmd::SelectTab(idx));
                 self.sync_anim_timer();
             }
-            HitId::StartAllModules => {
-                self.vm.state.suite_cfg.enable_desktop2 = true;
-                self.vm.state.suite_cfg.enable_widget = true;
-                self.vm.state.suite_cfg.enable_dashboard = true;
-                self.vm.state.suite_cfg.enable_island = true;
-                self.vm.state.suite_cfg.enable_pocket = true;
-                self.suite_store.save(&self.vm.state.suite_cfg);
-                sync_modules_with_config(&self.vm.state.suite_cfg);
-                self.vm.state.mod_alive = [true; 5];
-                self.show_toast(
-                    tr(
-                        self.lang(),
-                        "Усі 5 модулів Aether Suite запущено!",
-                        "All 5 Aether Suite modules started!",
-                    ),
-                    false,
-                );
-            }
-            HitId::StopAllModules => {
-                self.vm.state.suite_cfg.enable_desktop2 = false;
-                self.vm.state.suite_cfg.enable_widget = false;
-                self.vm.state.suite_cfg.enable_dashboard = false;
-                self.vm.state.suite_cfg.enable_island = false;
-                self.vm.state.suite_cfg.enable_pocket = false;
-                self.suite_store.save(&self.vm.state.suite_cfg);
-                stop_all_modules();
-                self.vm.state.mod_alive = [false; 5];
-                self.show_toast(
-                    tr(
-                        self.lang(),
-                        "Фонові модулі зупинено",
-                        "Background modules stopped",
-                    ),
-                    false,
-                );
-            }
             HitId::QuitEntireSuite => {
                 broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
                 unsafe {
@@ -749,11 +732,20 @@ impl LauncherApp {
                 let next = !self.vm.state.autostart_on;
                 set_suite_autostart_enabled(next);
                 self.vm.state.autostart_on = next;
+                let lang = self.lang();
                 self.show_toast(
                     if next {
-                        "Автозапуск із Windows увімкнено"
+                        tr(
+                            lang,
+                            "Автозапуск із Windows увімкнено",
+                            "Launch with Windows enabled",
+                        )
                     } else {
-                        "Автозапуск із Windows вимкнено"
+                        tr(
+                            lang,
+                            "Автозапуск із Windows вимкнено",
+                            "Launch with Windows disabled",
+                        )
                     },
                     false,
                 );
@@ -769,11 +761,20 @@ impl LauncherApp {
                 std::thread::sleep(std::time::Duration::from_millis(160));
                 sync_modules_with_config(&self.vm.state.suite_cfg);
                 let _ = self.refresh_live_states();
+                let lang = self.lang();
                 self.show_toast(
                     if self.vm.state.suite_cfg.single_process_mode {
-                        "Однопроцесний режим увімкнено (усі модулі в одному AetherSuite.exe)"
+                        tr(
+                            lang,
+                            "Однопроцесний режим увімкнено (усі модулі в одному AetherSuite.exe)",
+                            "Single-process mode enabled (all modules inside one AetherSuite.exe)",
+                        )
                     } else {
-                        "Мультипроцесний режим увімкнено (ізольовані процеси модулів)"
+                        tr(
+                            lang,
+                            "Мультипроцесний режим увімкнено (ізольовані процеси модулів)",
+                            "Multi-process mode enabled (isolated module processes)",
+                        )
                     },
                     false,
                 );
@@ -815,16 +816,41 @@ impl LauncherApp {
                     return;
                 };
                 if let Some(url) = info.exe_download_url {
+                    if self.vm.state.update_checking {
+                        return;
+                    }
+                    self.vm.state.update_checking = true;
+                    let lang = self.lang();
+                    self.vm.state.update_status = tr(
+                        lang,
+                        "Завантаження оновлення AetherSuite.exe...",
+                        "Downloading AetherSuite.exe update...",
+                    )
+                    .to_string();
                     self.show_toast(
                         tr(
-                            self.lang(),
+                            lang,
                             "Завантаження оновлення AetherSuite.exe...",
                             "Downloading AetherSuite.exe update...",
                         ),
                         false,
                     );
+                    let slot = Arc::clone(&self.update_slot);
+                    let hwnd_val = self.hwnd.0 as isize;
                     std::thread::spawn(move || {
-                        let _ = download_and_apply_update(&url);
+                        if let Err(err) = download_and_apply_update(&url) {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(Err(err));
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_val as *mut std::ffi::c_void),
+                                    WM_APP_UPDATE_RES,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
                     });
                 } else {
                     shell_open_uri(&info.html_url);
@@ -859,15 +885,27 @@ impl LauncherApp {
                 self.dispatch_vm(LauncherCmd::ResetHotkeys);
             }
             HitId::ExportProfile => {
+                let lang = self.lang();
                 if let Some(path) = pick_save_profile_path(self.hwnd) {
                     let prof = self.vm.capture_profile();
                     match prof.export_to(&path) {
-                        Ok(()) => self.show_toast("Профіль успішно експортовано!", false),
-                        Err(e) => self.show_toast(format!("Помилка експорту: {}", e), true),
+                        Ok(()) => self.show_toast(
+                            tr(
+                                lang,
+                                "Профіль успішно експортовано!",
+                                "Profile exported successfully!",
+                            ),
+                            false,
+                        ),
+                        Err(e) => self.show_toast(
+                            format!("{}: {}", tr(lang, "Помилка експорту", "Export error"), e),
+                            true,
+                        ),
                     }
                 }
             }
             HitId::ImportProfile => {
+                let lang = self.lang();
                 if let Some(path) = pick_open_profile_path(self.hwnd) {
                     match SuiteProfile::import_from(&path) {
                         Ok(_) => {
@@ -875,20 +913,45 @@ impl LauncherApp {
                             let fx = self.vm.import_profile_from_repo(&repo);
                             self.execute_effects(fx);
                         }
-                        Err(e) => self.show_toast(format!("Помилка імпорту: {}", e), true),
+                        Err(e) => self.show_toast(
+                            format!("{}: {}", tr(lang, "Помилка імпорту", "Import error"), e),
+                            true,
+                        ),
                     }
                 }
             }
             HitId::CreateDesktopShortcut => {
+                let lang = self.lang();
                 if create_desktop_shortcut() {
-                    self.show_toast("Ярлик 'Aether Suite' створено на Робочому столі!", false);
+                    self.show_toast(
+                        tr(
+                            lang,
+                            "Ярлик 'Aether Suite' створено на Робочому столі!",
+                            "'Aether Suite' shortcut created on Desktop!",
+                        ),
+                        false,
+                    );
                 } else {
-                    self.show_toast("Не вдалося створити ярлик", true);
+                    self.show_toast(
+                        tr(
+                            lang,
+                            "Не вдалося створити ярлик",
+                            "Failed to create Desktop shortcut",
+                        ),
+                        true,
+                    );
                 }
             }
             HitId::ToggleWindowsIcons => {
                 toggle_classic_desktop_icons();
-                self.show_toast("Видимість стандартних іконок Windows перемкнуто", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Видимість стандартних іконок Windows перемкнуто",
+                        "Classic Windows desktop icons toggled",
+                    ),
+                    false,
+                );
             }
 
             // Tab 1: Desktop 2.0
@@ -919,15 +982,36 @@ impl LauncherApp {
             }
             HitId::D2RestoreBaseline => {
                 broadcast_msg(MSG_DESKTOP2_ACTION, ACT_D2_RESTORE_BASELINE);
-                self.show_toast("Іконки повернуто на базові місця", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Іконки повернуто на базові місця",
+                        "Icons restored to baseline layout",
+                    ),
+                    false,
+                );
             }
             HitId::D2SaveBaseline => {
                 broadcast_msg(MSG_DESKTOP2_ACTION, ACT_D2_SAVE_BASELINE);
-                self.show_toast("Поточну розкладку збережено як базову", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Поточну розкладку збережено як базову",
+                        "Current layout saved as baseline",
+                    ),
+                    false,
+                );
             }
             HitId::D2ResyncExplorer => {
                 broadcast_msg(MSG_DESKTOP2_ACTION, ACT_D2_RESYNC);
-                self.show_toast("Іконки синхронізовано з Windows Explorer", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Іконки синхронізовано з Windows Explorer",
+                        "Icons resynced with Windows Explorer",
+                    ),
+                    false,
+                );
             }
 
             // Tab 2: Media Widget
@@ -953,7 +1037,14 @@ impl LauncherApp {
             HitId::WidResetPos => {
                 SuiteModule::Widget.start();
                 broadcast_msg(MSG_WIDGET_ACTION, ACT_WIDGET_RESET_POS);
-                self.show_toast("Позицію віджета скинуто в правий нижній кут", false);
+                self.show_toast(
+                    tr(
+                        self.lang(),
+                        "Позицію віджета скинуто в правий нижній кут",
+                        "Widget position reset to bottom-right corner",
+                    ),
+                    false,
+                );
             }
             HitId::WidToggleShow => {
                 SuiteModule::Widget.start();
@@ -1025,7 +1116,14 @@ impl LauncherApp {
                 if let Some(dir) = find_repo_asset_dir("wallpaper") {
                     shell_open_uri(&dir.to_string_lossy());
                 } else {
-                    self.show_toast("Папку wallpaper/ поруч не знайдено", true);
+                    self.show_toast(
+                        tr(
+                            self.lang(),
+                            "Папку wallpaper/ поруч не знайдено",
+                            "Nearby wallpaper/ folder not found",
+                        ),
+                        true,
+                    );
                 }
             }
         }
@@ -1135,43 +1233,58 @@ unsafe extern "system" fn launcher_wnd_proc(
             if ev == WM_LBUTTONUP {
                 with_app(|app| app.show_window());
             } else if ev == WM_RBUTTONUP {
+                let lang = with_app(|app| app.lang()).unwrap_or(Lang::Uk);
                 let entries = vec![
                     TrayMenuEntry::Item {
                         id: 1,
-                        label: "⚙  Лаунчер і Налаштування (Alt + A)".to_string(),
+                        label: tr(
+                            lang,
+                            "⚙  Лаунчер і Налаштування (Alt + A)",
+                            "⚙  Launcher & Settings (Alt + A)",
+                        )
+                        .to_string(),
                         checked: false,
                     },
                     TrayMenuEntry::Separator,
                     TrayMenuEntry::Item {
                         id: 2,
-                        label: "⊞  Desktop 2.0 — шторка (Alt + ~)".to_string(),
+                        label: tr(
+                            lang,
+                            "⊞  Desktop 2.0 — шторка (Alt + ~)",
+                            "⊞  Desktop 2.0 — overlay (Alt + ~)",
+                        )
+                        .to_string(),
                         checked: SuiteModule::Desktop2.is_running(),
                     },
                     TrayMenuEntry::Item {
                         id: 3,
-                        label: "♫  Медіа Віджет — плеєр (Alt + M)".to_string(),
+                        label: tr(
+                            lang,
+                            "♫  Медіа Віджет — плеєр (Alt + M)",
+                            "♫  Media Widget — player (Alt + M)",
+                        )
+                        .to_string(),
                         checked: SuiteModule::Widget.is_running(),
                     },
                     TrayMenuEntry::Item {
                         id: 4,
-                        label: "◈  Control Center — панель (Alt + S)".to_string(),
+                        label: tr(
+                            lang,
+                            "◈  Control Center — панель (Alt + S)",
+                            "◈  Control Centre — panel (Alt + S)",
+                        )
+                        .to_string(),
                         checked: SuiteModule::Dashboard.is_running(),
                     },
                     TrayMenuEntry::Separator,
                     TrayMenuEntry::Item {
-                        id: 5,
-                        label: "▶  Запустити всі модулі".to_string(),
-                        checked: false,
-                    },
-                    TrayMenuEntry::Item {
-                        id: 6,
-                        label: "■  Зупинити всі модулі".to_string(),
-                        checked: false,
-                    },
-                    TrayMenuEntry::Separator,
-                    TrayMenuEntry::Item {
                         id: 9,
-                        label: "✕  Повністю вийти з Aether Suite".to_string(),
+                        label: tr(
+                            lang,
+                            "✕  Повністю вийти з Aether Suite",
+                            "✕  Quit Aether Suite",
+                        )
+                        .to_string(),
                         checked: false,
                     },
                 ];
@@ -1182,28 +1295,6 @@ unsafe extern "system" fn launcher_wnd_proc(
                         2 => SuiteModule::Desktop2.trigger_ui(),
                         3 => SuiteModule::Widget.trigger_ui(),
                         4 => SuiteModule::Dashboard.trigger_ui(),
-                        5 => {
-                            app.vm.state.suite_cfg.enable_desktop2 = true;
-                            app.vm.state.suite_cfg.enable_widget = true;
-                            app.vm.state.suite_cfg.enable_dashboard = true;
-                            app.suite_store.save(&app.vm.state.suite_cfg);
-                            sync_modules_with_config(&app.vm.state.suite_cfg);
-                            if app.is_visible {
-                                let _ = app.refresh_live_states();
-                                app.render();
-                            }
-                        }
-                        6 => {
-                            app.vm.state.suite_cfg.enable_desktop2 = false;
-                            app.vm.state.suite_cfg.enable_widget = false;
-                            app.vm.state.suite_cfg.enable_dashboard = false;
-                            app.suite_store.save(&app.vm.state.suite_cfg);
-                            stop_all_modules();
-                            if app.is_visible {
-                                let _ = app.refresh_live_states();
-                                app.render();
-                            }
-                        }
                         9 => {
                             broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
                             PostQuitMessage(0);
@@ -1449,6 +1540,7 @@ unsafe extern "system" fn launcher_wnd_proc(
 
 pub fn run_launcher(start_minimized: bool) {
     set_dpi_aware();
+    cleanup_old_update_binary();
     let Some(guard) = acquire_single_instance(MUTEX_LAUNCHER, MSG_LAUNCHER_SHOW) else {
         // Launcher is already running in tray — `acquire_single_instance` just broadcasted MSG_LAUNCHER_SHOW!
         return;
@@ -1519,7 +1611,12 @@ pub fn run_launcher(start_minimized: bool) {
         };
         RegisterClassW(&wc);
 
-        let title = to_wide("Aether Suite — Лаунчер та Налаштування");
+        let init_lang = suite_cfg.lang();
+        let title = to_wide(tr(
+            init_lang,
+            "Aether Suite — Лаунчер та Налаштування",
+            "Aether Suite — Launcher & Settings",
+        ));
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_APPWINDOW,
             PCWSTR(cls.as_ptr()),
@@ -1560,7 +1657,11 @@ pub fn run_launcher(start_minimized: bool) {
                 hwnd,
                 1,
                 WM_APP_TRAY,
-                "Aether Suite — Лаунчер та Налаштування (Alt + A)",
+                tr(
+                    init_lang,
+                    "Aether Suite — Лаунчер та Налаштування (Alt + A)",
+                    "Aether Suite — Launcher & Settings (Alt + A)",
+                ),
                 hic,
             )
         });

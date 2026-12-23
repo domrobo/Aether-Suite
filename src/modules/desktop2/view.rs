@@ -293,9 +293,13 @@ impl AppState {
         }
 
         // 4. Inline Rename, Type-to-find, or HUD toast pill at top-center
-        let rename_badge = self
-            .rename_idx
-            .map(|_| format!("✎ Перейменування: {}│", self.rename_buffer));
+        let rename_badge = self.rename_idx.map(|_| {
+            format!(
+                "{} {}│",
+                crate::i18n::tr(self.suite_cfg.lang(), "✎ Перейменування:", "✎ Rename:"),
+                self.rename_buffer
+            )
+        });
         let hud_badge = if let Some(ref rb) = rename_badge {
             rb.as_str()
         } else if filtering {

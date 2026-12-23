@@ -143,7 +143,8 @@ fn read_device_friendly_name(dev: &IMMDevice) -> String {
             }
         }
     }
-    "Аудіовихід".to_string()
+    let lang = crate::suite_ipc::SuiteConfig::load().lang();
+    crate::i18n::tr(lang, "Аудіовихід", "Audio Output").to_string()
 }
 
 pub fn shorten_audio_name(full: &str) -> String {
@@ -161,13 +162,14 @@ pub fn shorten_audio_name(full: &str) -> String {
 pub fn get_default_audio_device_name() -> String {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
         let Ok(en): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
-            return "Аудіо".to_string();
+            return crate::i18n::tr(lang, "Аудіо", "Audio").to_string();
         };
         let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return "Аудіо".to_string();
+            return crate::i18n::tr(lang, "Аудіо", "Audio").to_string();
         };
         shorten_audio_name(&read_device_friendly_name(&dev))
     }

@@ -277,6 +277,7 @@ impl AppState {
         };
         let key = it.key.clone();
         let kl = key.to_lowercase();
+        let lang = self.suite_cfg.lang();
         if let Some(pos) = self
             .cfg
             .pinned_keys
@@ -285,11 +286,19 @@ impl AppState {
         {
             self.cfg.pinned_keys.remove(pos);
             self.save_config();
-            self.show_toast("Прибрано з Обраних");
+            self.show_toast(crate::i18n::tr(
+                lang,
+                "Прибрано з Обраних",
+                "Removed from Favourites",
+            ));
         } else {
             self.cfg.pinned_keys.push(key);
             self.save_config();
-            self.show_toast("★ Закріплено в Обраних");
+            self.show_toast(crate::i18n::tr(
+                lang,
+                "★ Закріплено в Обраних",
+                "★ Pinned to Favourites",
+            ));
         }
     }
 
@@ -301,7 +310,11 @@ impl AppState {
             return;
         };
         if it.parsing_path.is_empty() || it.parsing_path.starts_with("::") {
-            self.show_toast("Системний ярлик не можна перейменувати");
+            self.show_toast(crate::i18n::tr(
+                self.suite_cfg.lang(),
+                "Системний ярлик не можна перейменувати",
+                "System shortcut cannot be renamed",
+            ));
             return;
         }
         self.rename_idx = Some(idx);
@@ -319,15 +332,24 @@ impl AppState {
             self.redraw_layered_surface(0);
             return;
         };
+        let lang = self.suite_cfg.lang();
         let src = PathBuf::from(&it.parsing_path);
         if let Some((dst, final_name)) = compute_renamed_path(&src, &new_name_raw) {
             match std::fs::rename(&src, &dst) {
                 Ok(()) => {
                     self.sync_with_explorer_and_save_cache();
-                    self.show_toast(format!("Перейменовано: {}", final_name));
+                    self.show_toast(format!(
+                        "{}: {}",
+                        crate::i18n::tr(lang, "Перейменовано", "Renamed"),
+                        final_name
+                    ));
                 }
                 Err(_) => {
-                    self.show_toast("Помилка перейменування файлу");
+                    self.show_toast(crate::i18n::tr(
+                        lang,
+                        "Помилка перейменування файлу",
+                        "Failed to rename file",
+                    ));
                 }
             }
         } else {
@@ -358,10 +380,16 @@ impl AppState {
             self.selected_set.clear();
             self.selected_idx = None;
             self.sync_with_explorer_and_save_cache();
+            let lang = self.suite_cfg.lang();
             self.show_toast(if cnt == 1 {
-                "Переміщено в Кошик".to_string()
+                crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin").to_string()
             } else {
-                format!("Переміщено в Кошик: {} об'єктів", cnt)
+                format!(
+                    "{}: {} {}",
+                    crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin"),
+                    cnt,
+                    crate::i18n::tr(lang, "об'єктів", "items")
+                )
             });
         }
     }
@@ -780,6 +808,15 @@ impl AppState {
         self.quick_look = None;
 
         self.redraw_layered_surface(-self.screen_h);
+        if let Some(ref bmp) = self.back_buffer {
+            crate::gdip::set_layered_bitmap_alpha(
+                self.veil_hwnd,
+                bmp,
+                self.mon_work_x,
+                self.mon_work_y - self.screen_h,
+                1,
+            );
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.veil_hwnd,
@@ -1280,28 +1317,42 @@ impl AppState {
     }
 
     fn on_anim_tick(&mut self) {
-        let dur = if self.anim_opening { 155.0 } else { 125.0 };
+        let dur = if self.anim_opening { 175.0 } else { 135.0 };
         let t = ((self.anim_start.elapsed().as_secs_f64() * 1000.0) / dur).min(1.0);
 
-        let target_y = if self.anim_opening {
+        let (target_y, const_alpha) = if self.anim_opening {
             let inv = 1.0 - t;
             let eased = 1.0 - (inv * inv * inv * inv);
-            ((-self.screen_h as f64) * (1.0 - eased)).round() as i32
+            let y = ((-self.screen_h as f64) * (1.0 - eased)).round() as i32;
+            let a = (eased * 255.0).round().clamp(1.0, 255.0) as u8;
+            (y, a)
         } else {
             let eased = t * t * t;
-            (((-self.screen_h - 20) as f64) * eased).round() as i32
+            let y = (((-self.screen_h - 20) as f64) * eased).round() as i32;
+            let a = ((1.0 - eased) * 255.0).round().clamp(1.0, 255.0) as u8;
+            (y, a)
         };
 
-        unsafe {
-            let _ = SetWindowPos(
+        if let Some(ref bmp) = self.back_buffer {
+            crate::gdip::set_layered_bitmap_alpha(
                 self.veil_hwnd,
-                HWND::default(),
+                bmp,
                 self.mon_work_x,
                 self.mon_work_y + target_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                const_alpha,
             );
+        } else {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.veil_hwnd,
+                    HWND::default(),
+                    self.mon_work_x,
+                    self.mon_work_y + target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
 
         if t >= 1.0 {
@@ -1315,6 +1366,14 @@ impl AppState {
                 }
                 self.back_buffer = None;
                 self.update_sensor_visibility_now();
+            } else if let Some(ref bmp) = self.back_buffer {
+                crate::gdip::set_layered_bitmap_alpha(
+                    self.veil_hwnd,
+                    bmp,
+                    self.mon_work_x,
+                    self.mon_work_y,
+                    255,
+                );
             }
         }
     }
@@ -1780,7 +1839,12 @@ unsafe extern "system" fn veil_wnd_proc(
                     app.cfg.backdrop_alpha = (app.cfg.backdrop_alpha + step).clamp(2, 245);
                     app.save_config();
                     let pct = ((1.0 - (app.cfg.backdrop_alpha as f64 / 245.0)) * 100.0).round() as i32;
-                    app.toast_text = format!("Прозорість фону: {}%", pct);
+                    let lang = app.suite_cfg.lang();
+                    app.toast_text = format!(
+                        "{}: {}%",
+                        crate::i18n::tr(lang, "Прозорість фону", "Backdrop transparency"),
+                        pct
+                    );
                     let _ = KillTimer(hwnd, TIMER_TOAST);
                     let _ = SetTimer(hwnd, TIMER_TOAST, 1500, None);
                     app.redraw_layered_surface(0);

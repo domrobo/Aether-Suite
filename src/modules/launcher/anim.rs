@@ -56,6 +56,19 @@ pub struct LauncherAnim {
     // Smooth toggle switch positions (HitId -> 0.0..=1.0)
     toggles_cur: HashMap<HitId, f32>,
     toggles_target: HashMap<HitId, f32>,
+
+    // Smooth hover fade for interactive controls (HitId -> 0.0..=1.0)
+    hovers_cur: HashMap<HitId, f32>,
+    hovers_target: HashMap<HitId, f32>,
+
+    // Smooth expand/collapse for Frosted Blur settings card (0.0..=1.0)
+    pub blur_expand: f32,
+    pub blur_expand_target: f32,
+    blur_expand_init: bool,
+
+    // Continuous ambient phase for active spinner / hotkey recording pulse (0% CPU when false)
+    pub pulse_phase: f32,
+    pub pulse_active: bool,
 }
 
 impl Default for LauncherAnim {
@@ -80,6 +93,13 @@ impl LauncherAnim {
             toast_target: 0.0,
             toggles_cur: HashMap::new(),
             toggles_target: HashMap::new(),
+            hovers_cur: HashMap::new(),
+            hovers_target: HashMap::new(),
+            blur_expand: 0.0,
+            blur_expand_target: 0.0,
+            blur_expand_init: false,
+            pulse_phase: 0.0,
+            pulse_active: false,
         }
     }
 
@@ -87,7 +107,7 @@ impl LauncherAnim {
         self.hiding_pending = false;
         self.win_alpha = 0.04;
         self.win_alpha_target = 1.0;
-        self.tab_enter_offset = 10.0;
+        self.tab_enter_offset = 12.0;
         self.last_tick = Instant::now();
     }
 
@@ -101,11 +121,37 @@ impl LauncherAnim {
         self.tab_target = new_tab as f32;
         self.scroll_cur = 0.0;
         self.scroll_target = 0.0;
-        self.tab_enter_offset = 14.0;
-        // Clear toggle map so switches on the newly entered tab start in their exact state without jumping
+        self.tab_enter_offset = 16.0;
+        // Clear toggle/hover maps so controls on the newly entered tab start cleanly without jumping
         self.toggles_cur.clear();
         self.toggles_target.clear();
+        self.hovers_cur.clear();
+        self.hovers_target.clear();
         self.last_tick = Instant::now();
+    }
+
+    pub fn set_blur_expanded(&mut self, expanded: bool) -> f32 {
+        let tgt = if expanded { 1.0 } else { 0.0 };
+        self.blur_expand_target = tgt;
+        if !self.blur_expand_init {
+            self.blur_expand = tgt;
+            self.blur_expand_init = true;
+        }
+        self.blur_expand
+    }
+
+    pub fn set_pulse_active(&mut self, active: bool) {
+        if active && !self.pulse_active {
+            self.last_tick = Instant::now();
+        }
+        self.pulse_active = active;
+    }
+
+    /// Returns smooth hover intensity (`0.0..=1.0`) for any interactive `HitId`.
+    pub fn hover_progress(&mut self, id: HitId, hovered: bool) -> f32 {
+        let tgt = if hovered { 1.0 } else { 0.0 };
+        self.hovers_target.insert(id, tgt);
+        *self.hovers_cur.entry(id).or_insert(0.0)
     }
 
     pub fn add_scroll_impulse(&mut self, delta: f32, max_scroll: i32) {
@@ -156,9 +202,21 @@ impl LauncherAnim {
         if (self.toast_t - self.toast_target).abs() > 0.008 {
             return true;
         }
+        if self.pulse_active {
+            return true;
+        }
+        if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
+            return true;
+        }
         for (id, &tgt) in &self.toggles_target {
             let cur = self.toggles_cur.get(id).copied().unwrap_or(tgt);
             if (cur - tgt).abs() > 0.006 {
+                return true;
+            }
+        }
+        for (id, &tgt) in &self.hovers_target {
+            let cur = self.hovers_cur.get(id).copied().unwrap_or(0.0);
+            if (cur - tgt).abs() > 0.01 {
                 return true;
             }
         }
@@ -237,6 +295,33 @@ impl LauncherAnim {
                 *cur = tgt;
                 changed = true;
             }
+        }
+
+        // 7. Smooth control hover fades
+        for (&id, &tgt) in &self.hovers_target {
+            let cur = self.hovers_cur.entry(id).or_insert(0.0);
+            if (*cur - tgt).abs() > 0.01 {
+                *cur = damp(*cur, tgt, 24.0, dt);
+                changed = true;
+            } else if *cur != tgt {
+                *cur = tgt;
+                changed = true;
+            }
+        }
+
+        // 8. Frosted Blur card expand/collapse
+        if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
+            self.blur_expand = damp(self.blur_expand, self.blur_expand_target, 18.0, dt);
+            changed = true;
+        } else if self.blur_expand != self.blur_expand_target {
+            self.blur_expand = self.blur_expand_target;
+            changed = true;
+        }
+
+        // 9. Spinner / recording pulse phase
+        if self.pulse_active {
+            self.pulse_phase = (self.pulse_phase + dt * 5.2) % std::f32::consts::TAU;
+            changed = true;
         }
 
         (changed, finished_close)

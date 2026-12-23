@@ -1091,7 +1091,12 @@ pub fn pick_save_profile_path(owner: HWND) -> Option<PathBuf> {
         let _ = dlg.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
         let def_name = to_wide("aether_profile.json");
         let _ = dlg.SetFileName(PCWSTR(def_name.as_ptr()));
-        let title_w = to_wide("Експорт профілю Aether Suite");
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
+        let title_w = to_wide(crate::i18n::tr(
+            lang,
+            "Експорт профілю Aether Suite",
+            "Export Aether Suite Profile",
+        ));
         let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
 
         dlg.Show(owner).ok()?;
@@ -1119,7 +1124,12 @@ pub fn pick_open_profile_path(owner: HWND) -> Option<PathBuf> {
             pszSpec: PCWSTR(spec_w.as_ptr()),
         }];
         let _ = dlg.SetFileTypes(&filter);
-        let title_w = to_wide("Імпорт профілю Aether Suite");
+        let lang = crate::suite_ipc::SuiteConfig::load().lang();
+        let title_w = to_wide(crate::i18n::tr(
+            lang,
+            "Імпорт профілю Aether Suite",
+            "Import Aether Suite Profile",
+        ));
         let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
 
         dlg.Show(owner).ok()?;

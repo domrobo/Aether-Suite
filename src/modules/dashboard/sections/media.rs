@@ -63,9 +63,20 @@ impl DashboardSection for MediaSection {
         let f_t = Font::new("Segoe UI Semibold", 9.6);
         let f_a = Font::new("Segoe UI", 8.2);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+        let lang = st.lang();
+        let title_str = if st.media.has_session {
+            st.media.title.as_str()
+        } else {
+            crate::i18n::tr(lang, "Немає активного треку", "No active track")
+        };
+        let artist_str = if st.media.has_session {
+            st.media.artist.as_str()
+        } else {
+            crate::i18n::tr(lang, "Spotify або браузер", "Spotify or browser")
+        };
         let tb = SolidBrush::new(Color::WHITE);
         g.draw_string(
-            &st.media.title,
+            title_str,
             &f_t,
             &tb,
             RectF::new(ix as f32, (r.y + s(12.0)) as f32, iw as f32, s(20.0) as f32),
@@ -73,7 +84,7 @@ impl DashboardSection for MediaSection {
         );
         let ab = SolidBrush::new(Color::argb(195, 220, 236, 255));
         g.draw_string(
-            &st.media.artist,
+            artist_str,
             &f_a,
             &ab,
             RectF::new(ix as f32, (r.y + s(31.0)) as f32, iw as f32, s(16.0) as f32),
