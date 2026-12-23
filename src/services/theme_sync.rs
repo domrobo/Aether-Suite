@@ -73,7 +73,7 @@ pub struct SyncSummary {
 }
 
 impl SyncSummary {
-    pub fn format_toast(&self, uk: bool) -> String {
+    pub fn format_toast(&self, lang: crate::i18n::Lang) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.windows_dwm {
             parts.push("DWM".to_string());
@@ -95,15 +95,18 @@ impl SyncSummary {
         }
 
         if parts.is_empty() {
-            if uk {
-                "Файли тем збережено у themes/ (інші програми не знайдено)".to_string()
-            } else {
-                "Theme files saved to themes/ (no target apps detected)".to_string()
-            }
-        } else if uk {
-            format!("Aether Sync 2.0 оновлено: {}", parts.join(", "))
+            crate::i18n::tr(
+                lang,
+                "Файли тем збережено у themes/ (інші програми не знайдено)",
+                "Theme files saved to themes/ (no target apps detected)",
+            )
+            .to_string()
         } else {
-            format!("Aether Sync 2.0 updated: {}", parts.join(", "))
+            format!(
+                "{}: {}",
+                crate::i18n::tr(lang, "Aether Sync 2.0 оновлено", "Aether Sync 2.0 updated"),
+                parts.join(", ")
+            )
         }
     }
 }

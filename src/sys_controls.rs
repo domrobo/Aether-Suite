@@ -762,10 +762,7 @@ pub struct WeatherReport {
 
 pub fn fetch_weather_report(manual_city: &str, lang: Lang) -> Option<WeatherReport> {
     let city_trimmed = manual_city.trim();
-    let api_lang = match lang {
-        Lang::Uk => "uk",
-        Lang::EnGb => "en",
-    };
+    let api_lang = lang.code().split('-').next().unwrap_or("en");
 
     // 1. Resolve coordinates via Open-Meteo Geocoding (if manual city) or GeoJS IP lookup
     let coords: Option<(f64, f64, String)> = if !city_trimmed.is_empty() {

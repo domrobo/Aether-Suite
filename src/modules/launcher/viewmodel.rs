@@ -5,7 +5,7 @@
 //! `ConfigRepository`-backed profile export/import are fully unit-testable in isolation.
 
 use crate::core::config_store::ConfigRepository;
-use crate::i18n::tr;
+use crate::i18n::{tr, Lang};
 use crate::services::theme_sync::EcosystemSyncTargets;
 use crate::suite_ipc::{
     DashboardConfig, HotkeyBinding, SuiteConfig, SuiteProfile, VeilConfig, WidgetConfig,
@@ -39,6 +39,8 @@ pub enum LauncherCmd {
     ToggleRecordHotkey(usize),
     ResetHotkeys,
     ToggleLanguage,
+    ToggleLangPicker,
+    SelectLanguage(Lang),
     ToggleLauncherHotkey,
     ToggleAcrylicBlur,
     SetAcrylicOpacityRatio(f64),
@@ -313,6 +315,7 @@ impl LauncherViewModel {
                 self.state.active_tab = idx;
                 self.state.scroll_y = 0;
                 self.state.recording_hotkey = None;
+                self.state.lang_picker_open = false;
                 self.state.editing_city = false;
                 vec![LauncherEffect::ReloadSubConfigs, LauncherEffect::Render]
             }
@@ -361,6 +364,24 @@ impl LauncherViewModel {
             }
             LauncherCmd::ToggleLanguage => {
                 let next = self.state.lang().toggle();
+                self.state.suite_cfg.language = next.code().to_string();
+                let msg = format!(
+                    "{}: {}",
+                    tr(next, "Мову змінено", "Language changed"),
+                    next.display_name()
+                );
+                vec![
+                    LauncherEffect::SaveSuiteConfig,
+                    LauncherEffect::BroadcastSuiteReloadAll,
+                    LauncherEffect::ShowToast { msg, is_err: false },
+                ]
+            }
+            LauncherCmd::ToggleLangPicker => {
+                self.state.lang_picker_open = !self.state.lang_picker_open;
+                vec![LauncherEffect::Render]
+            }
+            LauncherCmd::SelectLanguage(next) => {
+                self.state.lang_picker_open = false;
                 self.state.suite_cfg.language = next.code().to_string();
                 let msg = format!(
                     "{}: {}",

@@ -66,6 +66,10 @@ pub struct LauncherAnim {
     pub blur_expand_target: f32,
     blur_expand_init: bool,
 
+    // Smooth expand/collapse for 30-language picker grid (0.0..=1.0)
+    pub lang_expand: f32,
+    pub lang_expand_target: f32,
+
     // Continuous ambient phase for active spinner / hotkey recording pulse (0% CPU when false)
     pub pulse_phase: f32,
     pub pulse_active: bool,
@@ -98,6 +102,8 @@ impl LauncherAnim {
             blur_expand: 0.0,
             blur_expand_target: 0.0,
             blur_expand_init: false,
+            lang_expand: 0.0,
+            lang_expand_target: 0.0,
             pulse_phase: 0.0,
             pulse_active: false,
         }
@@ -138,6 +144,11 @@ impl LauncherAnim {
             self.blur_expand_init = true;
         }
         self.blur_expand
+    }
+
+    pub fn set_lang_expanded(&mut self, expanded: bool) -> f32 {
+        self.lang_expand_target = if expanded { 1.0 } else { 0.0 };
+        self.lang_expand
     }
 
     pub fn set_pulse_active(&mut self, active: bool) {
@@ -206,6 +217,9 @@ impl LauncherAnim {
             return true;
         }
         if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
+            return true;
+        }
+        if (self.lang_expand - self.lang_expand_target).abs() > 0.008 {
             return true;
         }
         for (id, &tgt) in &self.toggles_target {
@@ -309,12 +323,19 @@ impl LauncherAnim {
             }
         }
 
-        // 8. Frosted Blur card expand/collapse
+        // 8. Frosted Blur & 30-language picker expand/collapse
         if (self.blur_expand - self.blur_expand_target).abs() > 0.008 {
             self.blur_expand = damp(self.blur_expand, self.blur_expand_target, 18.0, dt);
             changed = true;
         } else if self.blur_expand != self.blur_expand_target {
             self.blur_expand = self.blur_expand_target;
+            changed = true;
+        }
+        if (self.lang_expand - self.lang_expand_target).abs() > 0.008 {
+            self.lang_expand = damp(self.lang_expand, self.lang_expand_target, 18.0, dt);
+            changed = true;
+        } else if self.lang_expand != self.lang_expand_target {
+            self.lang_expand = self.lang_expand_target;
             changed = true;
         }
 

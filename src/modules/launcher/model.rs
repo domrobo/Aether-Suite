@@ -19,6 +19,7 @@ pub enum HitId {
     ToggleLauncherHotkey,
     ToggleSingleProcess,
     ToggleLanguage,
+    SelectLanguage(Lang),
     ToggleAcrylicBlur,
     AcrylicSlider,
     CycleTargetMonitor,
@@ -91,6 +92,7 @@ pub struct LauncherState {
     pub max_scroll: i32,
 
     pub recording_hotkey: Option<usize>,
+    pub lang_picker_open: bool,
     pub editing_city: bool,
     pub city_input_buf: String,
 
@@ -123,6 +125,7 @@ impl LauncherState {
             scroll_y: 0,
             max_scroll: 0,
             recording_hotkey: None,
+            lang_picker_open: false,
             editing_city: false,
             city_input_buf,
             suite_cfg,

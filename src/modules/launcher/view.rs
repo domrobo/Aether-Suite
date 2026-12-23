@@ -8,7 +8,7 @@ use crate::gdip::{
     RectF, RectI, SolidBrush, StringFormat, COMBINE_MODE_INTERSECT, COMBINE_MODE_REPLACE,
     STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
-use crate::i18n::{dash_block_title, tr};
+use crate::i18n::{dash_block_title, tr, Lang};
 use crate::theme::SuiteTheme;
 use crate::ui_icons::{draw_line_icon, LineIcon};
 use crate::win_utils::{format_hotkey, scale};
@@ -1272,9 +1272,11 @@ impl LauncherApp {
             false,
         );
 
-        // Language (uk / en-GB) & GitHub Releases Auto-Updater card
+        // Language (30 languages picker) & GitHub Releases Auto-Updater card
         y += prof_r.height + self.s(12.0);
-        let upd_r = RectI::new(r.x, y, r.width, self.s(116.0));
+        let lang_t = self.anim.set_lang_expanded(self.lang_picker_open);
+        let picker_extra_h = 336.0 * lang_t;
+        let upd_r = RectI::new(r.x, y, r.width, self.s(116.0 + picker_extra_h));
         self.draw_panel_card(g, upd_r, self.s(12.0));
         g.draw_string(
             tr(
@@ -1292,7 +1294,13 @@ impl LauncherApp {
             ),
             &sf_l,
         );
-        let lang_lbl = format!("{}: {}", tr(lang, "Мова", "Language"), lang.display_name());
+        let chev = if self.lang_picker_open { "▴" } else { "▾" };
+        let lang_lbl = format!(
+            "{}: {} {}",
+            tr(lang, "Мова", "Language"),
+            lang.native_short(),
+            chev
+        );
         self.draw_pill_button(
             g,
             RectI::new(
@@ -1384,6 +1392,82 @@ impl LauncherApp {
             ),
             &sf_l,
         );
+
+        // Expandable 30-language selector grid (3 columns x 10 rows)
+        if lang_t > 0.04 {
+            let saved_l = g.save();
+            g.set_clip_rect(RectF::from_rect(upd_r), COMBINE_MODE_INTERSECT);
+            let div_y = upd_r.y + self.s(112.0);
+            self.draw_hairline(g, upd_r.x + self.s(16.0), div_y, upd_r.width - self.s(32.0));
+
+            let grid_x = upd_r.x + self.s(16.0);
+            let grid_y = div_y + self.s(12.0);
+            let cols = 3;
+            let col_gap = self.s(8.0);
+            let row_gap = self.s(4.0);
+            let chip_w = (upd_r.width - self.s(32.0) - col_gap * (cols - 1)) / cols;
+            let chip_h = self.s(28.0);
+            let f_code = Font::new("Consolas", 7.4);
+            let f_lname = Font::new("Segoe UI", 8.1);
+            let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+
+            for (idx, &item_lang) in Lang::ALL.iter().enumerate() {
+                let col = (idx as i32) % cols;
+                let row = (idx as i32) / cols;
+                let lr = RectI::new(
+                    grid_x + col * (chip_w + col_gap),
+                    grid_y + row * (chip_h + row_gap),
+                    chip_w,
+                    chip_h,
+                );
+                let hit_id = HitId::SelectLanguage(item_lang);
+                if self.lang_picker_open {
+                    self.push_hit(hit_id, lr);
+                }
+                let active = item_lang == lang;
+                let hov_t = self
+                    .anim
+                    .hover_progress(hit_id, self.hover_hit == Some(hit_id));
+                if let Some(lp) = GraphicsPath::round_rect(lr, self.s(6.0)) {
+                    let bg = SolidBrush::new(if active {
+                        pal.accent_soft
+                    } else {
+                        lerp_color(pal.control_bg, pal.control_hover, hov_t)
+                    });
+                    let pen = Pen::new(
+                        if active {
+                            pal.accent
+                        } else {
+                            pal.control_border
+                        },
+                        if active { 1.3 } else { 1.0 },
+                    );
+                    g.fill_path(&bg, &lp);
+                    g.draw_path(&pen, &lp);
+                }
+                let code_r = RectI::new(lr.x + self.s(6.0), lr.y + self.s(5.0), self.s(24.0), lr.height - self.s(10.0));
+                if let Some(cp) = GraphicsPath::round_rect(code_r, self.s(4.0)) {
+                    let cbg = SolidBrush::new(pal.input_bg);
+                    g.fill_path(&cbg, &cp);
+                }
+                let cb = SolidBrush::new(if active { pal.accent } else { pal.text_muted });
+                g.draw_string(item_lang.short_code(), &f_code, &cb, RectF::from_rect(code_r), &sf_c);
+                let nb = SolidBrush::new(if active { pal.text_primary } else { pal.text_secondary });
+                g.draw_string(
+                    item_lang.native_short(),
+                    &f_lname,
+                    &nb,
+                    RectF::new(
+                        (code_r.right() + self.s(6.0)) as f32,
+                        lr.y as f32,
+                        (lr.right() - code_r.right() - self.s(10.0)) as f32,
+                        lr.height as f32,
+                    ),
+                    &sf_l,
+                );
+            }
+            g.restore(saved_l);
+        }
 
         (upd_r.bottom() - r.y) + self.s(24.0)
     }

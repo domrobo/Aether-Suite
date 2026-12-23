@@ -789,7 +789,10 @@ impl LauncherApp {
                 );
             }
             HitId::ToggleLanguage => {
-                self.dispatch_vm(LauncherCmd::ToggleLanguage);
+                self.dispatch_vm(LauncherCmd::ToggleLangPicker);
+            }
+            HitId::SelectLanguage(lang) => {
+                self.dispatch_vm(LauncherCmd::SelectLanguage(lang));
             }
             HitId::CheckUpdate => {
                 if self.vm.state.update_checking {
@@ -1109,8 +1112,7 @@ impl LauncherApp {
                     targets.firefox_zen = true;
                 }
                 let sum = apply_theme_ecosystem_sync(&self.theme, targets);
-                let uk = self.lang() == Lang::Uk;
-                self.show_toast(sum.format_toast(uk), false);
+                self.show_toast(sum.format_toast(self.lang()), false);
             }
             HitId::OpenThemesFolder => {
                 let dir = themes_output_dir();
