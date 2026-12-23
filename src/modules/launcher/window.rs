@@ -51,7 +51,8 @@ use crate::services::theme_sync::{
 use crate::suite_ipc::{
     apply_vscode_preset, broadcast_msg, broadcast_suite_reload_all, create_desktop_shortcut,
     find_repo_asset_dir, is_suite_autostart_enabled, set_suite_autostart_enabled, stop_all_modules,
-    sync_modules_with_config, DashboardConfig, SuiteConfig, SuiteModule, SuiteProfile, VeilConfig,
+    sync_modules_with_config, wait_all_modules_stopped, DashboardConfig, SuiteConfig, SuiteModule,
+    SuiteProfile, VeilConfig,
     WidgetConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE,
     ACT_WIDGET_RESET_POS, MSG_DASHBOARD_RELOAD, MSG_DESKTOP2_ACTION, MSG_DESKTOP2_RELOAD,
     MSG_LAUNCHER_SHOW, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC,
@@ -145,6 +146,9 @@ pub(super) struct LauncherApp {
     pub(super) tracking_mouse: bool,
 
     pub(super) surface: Option<LayeredSurface>,
+    pub(super) drag_fg_surf: Option<LayeredSurface>,
+    pub(super) drag_card_mask: Vec<u8>,
+    pub(super) drag_timer_period_on: bool,
     pub(super) shell_cache: PixelLayerCache<LauncherShellKey>,
     pub(super) cached_monitors: Vec<MonitorInfo>,
     pub(super) cached_auto_swatches: (Color, Color),
@@ -413,19 +417,35 @@ impl LauncherApp {
     }
 
     fn request_throttled_drag_render(&mut self) {
-        if self.last_drag_render.elapsed() >= Duration::from_millis(28) {
+        if self.last_drag_render.elapsed() >= Duration::from_millis(8) {
             self.last_drag_render = Instant::now();
             self.drag_render_pending = false;
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_DRAG_RENDER);
             }
-            self.render();
-        } else if !self.drag_render_pending {
-            self.drag_render_pending = true;
-            unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_DRAG_RENDER, 30, None);
+            self.render_drag_blur_frame();
+        } else {
+            // Instant ~0.01ms GPU window position track between 120Hz blur composites (keeps 1000Hz mice locked)
+            self.present_only();
+            if !self.drag_render_pending {
+                self.drag_render_pending = true;
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_DRAG_RENDER, 8, None);
+                }
             }
         }
+    }
+
+    fn end_drag_blur_session(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_RENDER);
+            if self.drag_timer_period_on {
+                let _ = timeEndPeriod(1);
+                self.drag_timer_period_on = false;
+            }
+        }
+        self.drag_render_pending = false;
+        self.clear_drag_blur_cache();
     }
 
     fn current_monitor_bounds(&self) -> RectI {
@@ -926,7 +946,7 @@ impl LauncherApp {
                     !self.vm.state.suite_cfg.single_process_mode;
                 self.suite_store.save(&self.vm.state.suite_cfg);
                 stop_all_modules();
-                std::thread::sleep(std::time::Duration::from_millis(160));
+                wait_all_modules_stopped(900);
                 sync_modules_with_config(&self.vm.state.suite_cfg);
                 let _ = self.refresh_live_states();
                 let lang = self.lang();
@@ -1222,8 +1242,14 @@ impl LauncherApp {
                 self.dispatch_vm(LauncherCmd::ToggleWidgetAlwaysOnTop);
             }
             HitId::WidResetPos => {
-                SuiteModule::Widget.start();
-                broadcast_msg(MSG_WIDGET_ACTION, ACT_WIDGET_RESET_POS);
+                if SuiteModule::Widget.is_running() {
+                    broadcast_msg(MSG_WIDGET_ACTION, ACT_WIDGET_RESET_POS);
+                } else {
+                    self.vm.state.widget_cfg.has_custom_pos = false;
+                    self.vm.state.widget_cfg.is_hidden = false;
+                    self.widget_store.save(&self.vm.state.widget_cfg);
+                    SuiteModule::Widget.start();
+                }
                 self.show_toast(
                     tr(
                         self.lang(),
@@ -1234,8 +1260,13 @@ impl LauncherApp {
                 );
             }
             HitId::WidToggleShow => {
-                SuiteModule::Widget.start();
-                broadcast_msg(MSG_WIDGET_TOGGLE, 0);
+                if SuiteModule::Widget.is_running() {
+                    broadcast_msg(MSG_WIDGET_TOGGLE, 0);
+                } else {
+                    self.vm.state.widget_cfg.is_hidden = false;
+                    self.widget_store.save(&self.vm.state.widget_cfg);
+                    SuiteModule::Widget.start();
+                }
             }
 
             // Tab 3: Control Center & Extras
@@ -1386,7 +1417,11 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.drag_render_pending = false;
                     app.last_drag_render = Instant::now();
                     if app.is_visible {
-                        app.render();
+                        if app.dragging_win && app.drag_fg_surf.is_some() {
+                            app.render_drag_blur_frame();
+                        } else {
+                            app.render();
+                        }
                     }
                 }
                 _ => {}
@@ -1526,17 +1561,20 @@ unsafe extern "system" fn launcher_wnd_proc(
                     let cur = cursor_pos();
                     app.left = app.drag_orig_pos.x + (cur.x - app.drag_start_cursor.x);
                     app.top = app.drag_orig_pos.y + (cur.y - app.drag_start_cursor.y);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_NOTOPMOST,
-                        app.left,
-                        app.top,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    if app.vm.state.suite_cfg.launcher_surface_mode == 2 {
+                    if app.vm.state.suite_cfg.launcher_surface_mode == 2
+                        && app.drag_fg_surf.is_some()
+                    {
                         app.request_throttled_drag_render();
+                    } else {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            app.left,
+                            app.top,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
                     return;
                 }
@@ -1589,6 +1627,14 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.dragging_win = true;
                     app.drag_start_cursor = cursor_pos();
                     app.drag_orig_pos = PointI::new(app.left, app.top);
+                    if app.vm.state.suite_cfg.launcher_surface_mode == 2 {
+                        app.hover_hit = None;
+                        app.prepare_drag_blur_cache();
+                        if !app.drag_timer_period_on {
+                            let _ = timeBeginPeriod(1);
+                            app.drag_timer_period_on = true;
+                        }
+                    }
                     let _ = SetCapture(hwnd);
                 }
             });
@@ -1597,18 +1643,19 @@ unsafe extern "system" fn launcher_wnd_proc(
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
             with_app(|app| {
-                let was_dragging = app.dragging_win || !matches!(app.drag_slider, DragSlider::None);
+                let was_win_drag = app.dragging_win;
+                let was_dragging = was_win_drag || !matches!(app.drag_slider, DragSlider::None);
                 app.dragging_win = false;
                 app.drag_slider = DragSlider::None;
                 if was_dragging {
                     app.flush_deferred_slider_commits();
-                    if app.drag_render_pending {
-                        let _ = KillTimer(hwnd, TIMER_DRAG_RENDER);
-                        app.drag_render_pending = false;
+                    let had_blur_drag = app.drag_fg_surf.is_some() || app.drag_render_pending;
+                    app.end_drag_blur_session();
+                    if (had_blur_drag || (was_win_drag && app.vm.state.suite_cfg.launcher_surface_mode == 2))
+                        && app.is_visible
+                    {
                         app.last_drag_render = Instant::now();
-                        if app.is_visible {
-                            app.render();
-                        }
+                        app.render();
                     }
                 }
             });
@@ -1698,6 +1745,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                     app.hover_hit = None;
                     app.drag_slider = DragSlider::None;
                     app.dragging_win = false;
+                    app.end_drag_blur_session();
                     app.sync_anim_timer();
                 } else if kind == SIZE_RESTORED && app.is_visible {
                     let _ = SetTimer(hwnd, TIMER_STATUS_POLL, 1500, None);
@@ -1711,6 +1759,7 @@ unsafe extern "system" fn launcher_wnd_proc(
         }
         WM_DESTROY => {
             with_app(|app| {
+                app.end_drag_blur_session();
                 if app.anim_timer_on {
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                     let _ = timeEndPeriod(1);
@@ -1936,6 +1985,9 @@ pub fn run_launcher(start_minimized: bool) {
             drag_orig_pos: PointI::default(),
             tracking_mouse: false,
             surface: None,
+            drag_fg_surf: None,
+            drag_card_mask: Vec::new(),
+            drag_timer_period_on: false,
             shell_cache: PixelLayerCache::new(),
             cached_monitors: enumerate_monitors(),
             cached_auto_swatches: {

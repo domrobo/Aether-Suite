@@ -285,155 +285,9 @@ impl LauncherApp {
             surf.clear_transparent();
         }
 
-        let pal = self.palette();
-
         if let Some(g) = surf.graphics() {
             g.setup_ui_no_clear();
-
-            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
-
-                // 1. Full-height Left Sidebar (brand + nav + bottom actions)
-                self.recording_in_scroll = false;
-                let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
-                self.draw_sidebar(&g, sb_rect, topbar_h);
-
-                // 2. Right Topbar (breadcrumb title + window controls)
-                let top_r = RectI::new(
-                    card.x + sidebar_w,
-                    card.y,
-                    card.width - sidebar_w,
-                    topbar_h,
-                );
-                self.draw_topbar(&g, top_r);
-
-                // 3. Active Tab Content (smoothly scrolled & clipped viewport, 24px page margin)
-                let content_r = RectI::new(
-                    card.x + sidebar_w + self.s(24.0),
-                    card.y + topbar_h + self.s(20.0),
-                    card.width - sidebar_w - self.s(36.0),
-                    card.height - topbar_h - self.s(32.0),
-                );
-                self.content_viewport = content_r;
-                self.recording_in_scroll = true;
-
-                // Spinner runs only during active network update checks (no idle breathing pulse)
-                self.anim.set_pulse_active(self.update_checking);
-
-        let scroll_px = self.anim.scroll_cur.round() as i32;
-                let enter_off = (self.anim.tab_enter_offset * self.dpi).round() as i32;
-                let saved_clip = g.save();
-                g.set_clip_rect(RectF::from_rect(content_r), COMBINE_MODE_INTERSECT);
-                let draw_r = RectI::new(
-                    content_r.x,
-                    content_r.y - scroll_px + enter_off,
-                    content_r.width - self.s(12.0),
-                    content_r.height,
-                );
-                let content_h = match self.active_tab {
-                    0 => self.draw_tab_modules(&g, draw_r),
-                    1 => self.draw_tab_desktop2(&g, draw_r),
-                    2 => self.draw_tab_widget(&g, draw_r),
-                    _ => self.draw_tab_dashboard(&g, draw_r),
-                };
-                g.restore(saved_clip);
-                self.recording_in_scroll = false;
-
-                self.max_scroll = (content_h - content_r.height).max(0);
-                self.anim.clamp_scroll(self.max_scroll);
-                if self.scroll_y > self.max_scroll {
-                    self.scroll_y = self.max_scroll;
-                }
-
-                // Slim Discord/Antigravity scrollbar
-                if self.max_scroll > 0 {
-                    let sb_w = self.s(5.0).max(4);
-                    let sb_x = content_r.right() - sb_w;
-                    let track_r = RectI::new(sb_x, content_r.y, sb_w, content_r.height);
-                    if let Some(tp) = GraphicsPath::round_rect(track_r, sb_w / 2) {
-                        let tb = SolidBrush::new(Color::argb(14, 255, 255, 255));
-                        g.fill_path(&tb, &tp);
-                    }
-                    let vis_ratio =
-                        (content_r.height as f64 / content_h.max(1) as f64).clamp(0.14, 1.0);
-                    let thumb_h =
-                        ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(28.0));
-                    let scroll_frac = (self.anim.scroll_cur as f64 / self.max_scroll.max(1) as f64)
-                        .clamp(0.0, 1.0);
-                    let thumb_y = content_r.y
-                        + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
-                    let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
-                    if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
-                        let hb = SolidBrush::new(SuiteTheme::with_alpha(pal.text_muted, 115));
-                        g.fill_path(&hb, &hp);
-                    }
-                }
-
-                // Clean floating Antigravity / Discord toast notification
-                let toast_t = self.anim.toast_t.clamp(0.0, 1.0);
-                if !self.toast.is_empty() && toast_t > 0.01 {
-                    let f_toast = Font::new("Segoe UI Semibold", 8.5);
-                    let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
-                    let slide_y = ((1.0 - toast_t) * self.s(14.0) as f32).round() as i32;
-                    let tr = RectI::new(
-                        content_r.x + self.s(16.0),
-                        card.bottom() - self.s(46.0) + slide_y,
-                        content_r.width - self.s(44.0),
-                        self.s(34.0),
-                    );
-                    let bg_a = (246.0 * toast_t).round() as u8;
-                    let rim_a = (56.0 * toast_t).round() as u8;
-                    let bar_a = (255.0 * toast_t).round() as u8;
-                    let txt_a = (255.0 * toast_t).round() as u8;
-                    if let Some(tp) = GraphicsPath::round_rect(tr, self.s(8.0)) {
-                        let bg_col = Color::argb(
-                            bg_a,
-                            pal.sidebar_bg.r(),
-                            pal.sidebar_bg.g(),
-                            pal.sidebar_bg.b(),
-                        );
-                        let tb = SolidBrush::new(bg_col);
-                        let tpen = Pen::new(Color::argb(rim_a, 255, 255, 255), 1.0);
-                        g.fill_path(&tb, &tp);
-                        g.draw_path(&tpen, &tp);
-                    }
-                    let stripe_col = if self.toast_is_err {
-                        Color::argb(bar_a, 229, 72, 77)
-                    } else {
-                        Color::argb(bar_a, 76, 195, 138)
-                    };
-                    let stripe_r = RectI::new(
-                        tr.x + self.s(6.0),
-                        tr.y + self.s(7.0),
-                        self.s(3.0),
-                        tr.height - self.s(14.0),
-                    );
-                    if let Some(sp) = GraphicsPath::round_rect(stripe_r, self.s(2.0)) {
-                        let sb = SolidBrush::new(stripe_col);
-                        g.fill_path(&sb, &sp);
-                    }
-                    let txt_b = SolidBrush::new(Color::argb(
-                        txt_a,
-                        pal.text_primary.r(),
-                        pal.text_primary.g(),
-                        pal.text_primary.b(),
-                    ));
-                    g.draw_string(
-                        &self.toast,
-                        &f_toast,
-                        &txt_b,
-                        RectF::new(
-                            (tr.x + self.s(18.0)) as f32,
-                            tr.y as f32,
-                            (tr.width - self.s(28.0)) as f32,
-                            tr.height as f32,
-                        ),
-                        &sf_l,
-                    );
-                }
-
-                g.reset_clip();
-            }
+            self.draw_ui_layers(&g, card, rad, topbar_h, sidebar_w);
         }
 
         let win_alpha = self.anim.window_const_alpha().max(1);
@@ -441,6 +295,330 @@ impl LauncherApp {
         surf.present(self.hwnd, self.left, self.top + win_y_off, win_alpha);
         self.surface = Some(surf);
         self.sync_anim_timer();
+    }
+
+    /// Pre-renders the static Launcher UI foreground (shadow + matte glass chrome + active tab)
+    /// and rounded-card alpha mask ONCE when a window drag begins in Frosted Blur mode.
+    /// Subsequent drag frames composite the world-locked backdrop in ~0.5ms with zero GDI+ calls.
+    pub(super) fn prepare_drag_blur_cache(&mut self) {
+        self.clear_drag_blur_cache();
+        let surface_mode = self.suite_cfg.launcher_surface_mode.min(2);
+        let blur_strength = self.suite_cfg.launcher_blur_strength.min(100);
+        if surface_mode != 2 || blur_strength == 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+
+        let raw_blur = ((blur_strength as u32 * 220) / 100).clamp(1, 220) as u8;
+        if !self.backdrop.prewarm_blur(raw_blur) {
+            return;
+        }
+
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        let rad = self.s(16.0);
+        let topbar_h = self.s(48.0);
+        let sidebar_w = self.s(224.0);
+        let dpi = self.dpi;
+
+        // 1. Build anti-aliased rounded card mask (1 byte per pixel)
+        let Some(mask_surf) = LayeredSurface::new(self.width, self.height) else {
+            return;
+        };
+        if let Some(mg) = mask_surf.graphics() {
+            mg.clear_transparent_and_setup();
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                let wb = SolidBrush::new(Color::WHITE);
+                mg.fill_path(&wb, &card_path);
+            }
+        }
+        let card_mask: Vec<u8> = mask_surf
+            .pixels()
+            .iter()
+            .map(|&px| (px >> 24) as u8)
+            .collect();
+
+        // 2. Render shadow + matte chrome (WITHOUT backdrop) + full UI into `fg_surf`
+        let Some(mut fg_surf) = LayeredSurface::new(self.width, self.height) else {
+            return;
+        };
+        if let Some(sg) = fg_surf.graphics() {
+            sg.clear_transparent_and_setup();
+            for i in (1..=5).rev() {
+                let sp = scale(i as f32 * 2.5, dpi);
+                let sr = RectI::new(
+                    card.x - sp / 2,
+                    card.y + scale(i as f32 * 1.3, dpi),
+                    card.width + sp,
+                    card.height + sp / 2,
+                );
+                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                    let sb = SolidBrush::new(Color::argb(22, 0, 0, 0));
+                    sg.fill_path(&sb, &p);
+                }
+            }
+        }
+        // Keep drop shadow strictly outside the rounded card so it never darkens the frosted backdrop
+        for (px, &m) in fg_surf.pixels_mut().iter_mut().zip(card_mask.iter()) {
+            if m == 255 {
+                *px = 0;
+            } else if m > 0 {
+                let keep = (255 - m) as u32;
+                let a = (((*px >> 24) * keep + 127) / 255).min(255);
+                let r = ((((*px >> 16) & 0xFF) * keep + 127) / 255).min(255);
+                let g = ((((*px >> 8) & 0xFF) * keep + 127) / 255).min(255);
+                let b = (((*px & 0xFF) * keep + 127) / 255).min(255);
+                *px = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        let pal = self.palette();
+        if let Some(g) = fg_surf.graphics() {
+            g.setup_ui_no_clear();
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+                let content_bg = SolidBrush::new(pal.content_bg);
+                g.fill_rect_i(&content_bg, card);
+                let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
+                let sb_bg = SolidBrush::new(pal.sidebar_bg);
+                g.fill_rect_i(&sb_bg, sb_rect);
+                let div_pen = Pen::new(pal.divider, 1.0);
+                g.draw_line(
+                    &div_pen,
+                    (card.x + sidebar_w) as f32,
+                    card.y as f32,
+                    (card.x + sidebar_w) as f32,
+                    card.bottom() as f32,
+                );
+                g.draw_line(
+                    &div_pen,
+                    (card.x + sidebar_w) as f32,
+                    (card.y + topbar_h) as f32,
+                    card.right() as f32,
+                    (card.y + topbar_h) as f32,
+                );
+                g.reset_clip();
+                let border_pen = Pen::new(pal.outer_border, 1.0);
+                g.draw_path(&border_pen, &card_path);
+            }
+            self.hit_zones.clear();
+            self.draw_ui_layers(&g, card, rad, topbar_h, sidebar_w);
+        }
+
+        self.drag_fg_surf = Some(fg_surf);
+        self.drag_card_mask = card_mask;
+    }
+
+    pub(super) fn clear_drag_blur_cache(&mut self) {
+        self.drag_fg_surf = None;
+        self.drag_card_mask.clear();
+    }
+
+    /// Zero-GDI+ live-blur drag frame: composites cached UI foreground over the shifted
+    /// world-locked backdrop in ~0.5ms and atomically moves+presents via `UpdateLayeredWindow`.
+    pub(super) fn render_drag_blur_frame(&mut self) {
+        if !self.is_shown_on_screen() {
+            return;
+        }
+        let Some(ref fg_surf) = self.drag_fg_surf else {
+            self.render();
+            return;
+        };
+        let need_new = match &self.surface {
+            Some(s) => s.width() != self.width || s.height() != self.height,
+            None => true,
+        };
+        if need_new {
+            self.surface = LayeredSurface::new(self.width, self.height);
+        }
+        let Some(mut surf) = self.surface.take() else {
+            return;
+        };
+
+        let card = RectI::new(self.pad, self.pad, self.card_w, self.card_h);
+        let screen_card = RectI::new(
+            self.left + self.pad,
+            self.top + self.pad,
+            card.width,
+            card.height,
+        );
+        let blur_strength = self.suite_cfg.launcher_blur_strength.min(100);
+        let raw_blur = ((blur_strength as u32 * 220) / 100).clamp(1, 220) as u8;
+        let frost_alpha = 0.80 + (blur_strength as f32 / 100.0) * 0.18;
+
+        let ok = self.backdrop.composite_fg_over_backdrop(
+            surf.pixels_mut(),
+            fg_surf.pixels(),
+            &self.drag_card_mask,
+            self.width,
+            self.height,
+            card,
+            screen_card,
+            raw_blur,
+            frost_alpha,
+        );
+        if ok {
+            let win_alpha = self.anim.window_const_alpha().max(1);
+            let win_y_off = self.anim.window_y_offset(self.dpi);
+            surf.present(self.hwnd, self.left, self.top + win_y_off, win_alpha);
+            self.surface = Some(surf);
+        } else {
+            self.surface = Some(surf);
+            self.render();
+        }
+    }
+
+    fn draw_ui_layers(
+        &mut self,
+        g: &Graphics,
+        card: RectI,
+        rad: i32,
+        topbar_h: i32,
+        sidebar_w: i32,
+    ) {
+        let pal = self.palette();
+        if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+            g.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+            // 1. Full-height Left Sidebar (brand + nav + bottom actions)
+            self.recording_in_scroll = false;
+            let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
+            self.draw_sidebar(g, sb_rect, topbar_h);
+
+            // 2. Right Topbar (breadcrumb title + window controls)
+            let top_r = RectI::new(
+                card.x + sidebar_w,
+                card.y,
+                card.width - sidebar_w,
+                topbar_h,
+            );
+            self.draw_topbar(g, top_r);
+
+            // 3. Active Tab Content (smoothly scrolled & clipped viewport, 24px page margin)
+            let content_r = RectI::new(
+                card.x + sidebar_w + self.s(24.0),
+                card.y + topbar_h + self.s(20.0),
+                card.width - sidebar_w - self.s(36.0),
+                card.height - topbar_h - self.s(32.0),
+            );
+            self.content_viewport = content_r;
+            self.recording_in_scroll = true;
+
+            // Spinner runs only during active network update checks (no idle breathing pulse)
+            self.anim.set_pulse_active(self.update_checking);
+
+            let scroll_px = self.anim.scroll_cur.round() as i32;
+            let enter_off = (self.anim.tab_enter_offset * self.dpi).round() as i32;
+            let saved_clip = g.save();
+            g.set_clip_rect(RectF::from_rect(content_r), COMBINE_MODE_INTERSECT);
+            let draw_r = RectI::new(
+                content_r.x,
+                content_r.y - scroll_px + enter_off,
+                content_r.width - self.s(12.0),
+                content_r.height,
+            );
+            let content_h = match self.active_tab {
+                0 => self.draw_tab_modules(g, draw_r),
+                1 => self.draw_tab_desktop2(g, draw_r),
+                2 => self.draw_tab_widget(g, draw_r),
+                _ => self.draw_tab_dashboard(g, draw_r),
+            };
+            g.restore(saved_clip);
+            self.recording_in_scroll = false;
+
+            self.max_scroll = (content_h - content_r.height).max(0);
+            self.anim.clamp_scroll(self.max_scroll);
+            if self.scroll_y > self.max_scroll {
+                self.scroll_y = self.max_scroll;
+            }
+
+            // Slim Discord/Antigravity scrollbar
+            if self.max_scroll > 0 {
+                let sb_w = self.s(5.0).max(4);
+                let sb_x = content_r.right() - sb_w;
+                let track_r = RectI::new(sb_x, content_r.y, sb_w, content_r.height);
+                if let Some(tp) = GraphicsPath::round_rect(track_r, sb_w / 2) {
+                    let tb = SolidBrush::new(Color::argb(14, 255, 255, 255));
+                    g.fill_path(&tb, &tp);
+                }
+                let vis_ratio =
+                    (content_r.height as f64 / content_h.max(1) as f64).clamp(0.14, 1.0);
+                let thumb_h =
+                    ((content_r.height as f64 * vis_ratio).round() as i32).max(self.s(28.0));
+                let scroll_frac = (self.anim.scroll_cur as f64 / self.max_scroll.max(1) as f64)
+                    .clamp(0.0, 1.0);
+                let thumb_y = content_r.y
+                    + (((content_r.height - thumb_h) as f64 * scroll_frac).round() as i32);
+                let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
+                if let Some(hp) = GraphicsPath::round_rect(thumb_r, sb_w / 2) {
+                    let hb = SolidBrush::new(SuiteTheme::with_alpha(pal.text_muted, 115));
+                    g.fill_path(&hb, &hp);
+                }
+            }
+
+            // Clean floating Antigravity / Discord toast notification
+            let toast_t = self.anim.toast_t.clamp(0.0, 1.0);
+            if !self.toast.is_empty() && toast_t > 0.01 {
+                let f_toast = Font::new("Segoe UI Semibold", 8.5);
+                let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
+                let slide_y = ((1.0 - toast_t) * self.s(14.0) as f32).round() as i32;
+                let tr = RectI::new(
+                    content_r.x + self.s(16.0),
+                    card.bottom() - self.s(46.0) + slide_y,
+                    content_r.width - self.s(44.0),
+                    self.s(34.0),
+                );
+                let bg_a = (246.0 * toast_t).round() as u8;
+                let rim_a = (56.0 * toast_t).round() as u8;
+                let bar_a = (255.0 * toast_t).round() as u8;
+                let txt_a = (255.0 * toast_t).round() as u8;
+                if let Some(tp) = GraphicsPath::round_rect(tr, self.s(8.0)) {
+                    let bg_col = Color::argb(
+                        bg_a,
+                        pal.sidebar_bg.r(),
+                        pal.sidebar_bg.g(),
+                        pal.sidebar_bg.b(),
+                    );
+                    let tb = SolidBrush::new(bg_col);
+                    let tpen = Pen::new(Color::argb(rim_a, 255, 255, 255), 1.0);
+                    g.fill_path(&tb, &tp);
+                    g.draw_path(&tpen, &tp);
+                }
+                let stripe_col = if self.toast_is_err {
+                    Color::argb(bar_a, 229, 72, 77)
+                } else {
+                    Color::argb(bar_a, 76, 195, 138)
+                };
+                let stripe_r = RectI::new(
+                    tr.x + self.s(6.0),
+                    tr.y + self.s(7.0),
+                    self.s(3.0),
+                    tr.height - self.s(14.0),
+                );
+                if let Some(sp) = GraphicsPath::round_rect(stripe_r, self.s(2.0)) {
+                    let sb = SolidBrush::new(stripe_col);
+                    g.fill_path(&sb, &sp);
+                }
+                let txt_b = SolidBrush::new(Color::argb(
+                    txt_a,
+                    pal.text_primary.r(),
+                    pal.text_primary.g(),
+                    pal.text_primary.b(),
+                ));
+                g.draw_string(
+                    &self.toast,
+                    &f_toast,
+                    &txt_b,
+                    RectF::new(
+                        (tr.x + self.s(18.0)) as f32,
+                        tr.y as f32,
+                        (tr.width - self.s(28.0)) as f32,
+                        tr.height as f32,
+                    ),
+                    &sf_l,
+                );
+            }
+
+            g.reset_clip();
+        }
     }
 
     fn draw_topbar(&mut self, g: &Graphics, r: RectI) {

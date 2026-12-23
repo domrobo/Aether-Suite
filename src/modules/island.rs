@@ -487,6 +487,7 @@ unsafe extern "system" fn island_wnd_proc(
                     && !snap.track_key.is_empty()
                     && snap.track_key != app.prev_track_key;
                 let got_late_thumb = snap.has_session
+                    && !snap.track_key.is_empty()
                     && shared.thumb_hash != 0
                     && shared.thumb_hash != app.last_thumb_hash
                     && (app.visible || app.cover_bmp.is_none());

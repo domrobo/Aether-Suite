@@ -15,14 +15,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -39,7 +40,7 @@ use crate::suite_ipc::{
     broadcast_msg, is_mutex_alive, is_suite_autostart_enabled, open_launcher_window,
     set_suite_autostart_enabled, SuiteConfig, WidgetConfig, ACT_MODULE_QUIT, ACT_WIDGET_RESET_POS,
     MSG_ISLAND_MANUAL_TRACK, MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC,
-    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MUTEX_LAUNCHER,
+    MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER, MUTEX_WIDGET,
 };
 use crate::sys_controls::{get_master_volume, set_master_volume};
 use crate::theme::load_active_theme;
@@ -309,9 +310,7 @@ impl WidgetApp {
                 } else {
                     self.backdrop.clear();
                 }
-                if becoming_visible {
-                    self.vm.state.win_alpha = 0.0;
-                }
+                self.vm.state.win_alpha = 1.0;
                 self.was_visible_on_screen = true;
                 let st = &self.vm.state;
                 let _ = SetWindowPos(
@@ -350,9 +349,7 @@ impl WidgetApp {
                 } else {
                     self.backdrop.clear();
                 }
-                if becoming_visible {
-                    self.vm.state.win_alpha = 0.0;
-                }
+                self.vm.state.win_alpha = 1.0;
                 self.was_visible_on_screen = true;
                 let st = &self.vm.state;
                 let _ = SetWindowPos(
@@ -727,7 +724,7 @@ unsafe extern "system" fn widget_wnd_proc(
         }
         WM_APP_WINEVENT => {
             let _ = KillTimer(hwnd, TIMER_VIS_DEBOUNCE);
-            let _ = SetTimer(hwnd, TIMER_VIS_DEBOUNCE, 65, None);
+            let _ = SetTimer(hwnd, TIMER_VIS_DEBOUNCE, 15, None);
             return LRESULT(0);
         }
         WM_APP_LYRICS => {
@@ -1158,12 +1155,10 @@ unsafe extern "system" fn menu_wnd_proc(
 
 pub fn run() {
     set_dpi_aware();
-    let Some(instance_guard) = acquire_single_instance(
-        "Local\\AetherMediaWidgetMutex",
-        "WM_AETHER_MEDIA_WIDGET_TOGGLE",
-    ) else {
+    let Some(_instance_guard) = acquire_single_instance(MUTEX_WIDGET, "") else {
         return;
     };
+    let toggle_msg = register_window_message(MSG_WIDGET_TOGGLE);
     RELOAD_MSG_ATOMIC.store(register_window_message(MSG_WIDGET_RELOAD), Ordering::Relaxed);
     THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
     SUITE_RELOAD_MSG_ATOMIC.store(
@@ -1189,6 +1184,12 @@ pub fn run() {
         let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
 
         let cls = to_wide("AetherMediaWidgetClass");
+        // Hard desktop-level guard: never create a duplicate widget window if one already exists.
+        if let Ok(existing) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !existing.0.is_null() {
+                return;
+            }
+        }
         let wc = WNDCLASSW {
             lpfnWndProc: Some(widget_wnd_proc),
             hInstance: hinst.into(),
@@ -1227,7 +1228,7 @@ pub fn run() {
         }
 
         WIDGET_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Relaxed);
-        TOGGLE_MSG_ATOMIC.store(instance_guard.toggle_msg, Ordering::Relaxed);
+        TOGGLE_MSG_ATOMIC.store(toggle_msg, Ordering::Relaxed);
 
         let hk = suite_cfg.hotkey_widget;
         if hk.vk != 0 {
@@ -1279,7 +1280,7 @@ pub fn run() {
 
         let mut app = WidgetApp {
             hwnd,
-            toggle_msg: instance_guard.toggle_msg,
+            toggle_msg,
             cfg_repo,
             vm,
             hits: WidgetHitMap::default(),
@@ -1320,6 +1321,7 @@ pub fn run() {
         }
 
         WIDGET_HWND_ATOMIC.store(0, Ordering::Relaxed);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         with_app(|app| {
             app.close_menu();
             for h in app.hooks.drain(..) {
@@ -1328,6 +1330,7 @@ pub fn run() {
                 }
             }
         });
+        let _ = DestroyWindow(hwnd);
         APP.with(|cell| {
             *cell.borrow_mut() = None;
         });

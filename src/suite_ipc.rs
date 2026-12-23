@@ -4,7 +4,7 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI8, Ordering};
+use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, PCWSTR};
@@ -474,7 +474,27 @@ pub enum SuiteModule {
     Pocket,
 }
 
+/// Per-module spawn timestamp (ms) preventing duplicate rapid spawns before the new
+/// process/thread reaches `CreateMutexW`.
+static MODULE_SPAWN_STAMP_MS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
 impl SuiteModule {
+    fn slot_index(self) -> usize {
+        match self {
+            Self::Desktop2 => 0,
+            Self::Widget => 1,
+            Self::Dashboard => 2,
+            Self::Island => 3,
+            Self::Pocket => 4,
+        }
+    }
+
     pub fn cli_name(self) -> &'static str {
         match self {
             Self::Desktop2 => "desktop2",
@@ -523,6 +543,19 @@ impl SuiteModule {
         if self.is_running() {
             return;
         }
+        let now_ms = unix_millis_stamp() as u64;
+        let slot = &MODULE_SPAWN_STAMP_MS[self.slot_index()];
+        let prev = slot.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < 1200 {
+            return;
+        }
+        if slot
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
         let cfg = SuiteConfig::load();
         if cfg.single_process_mode {
             // Single-Process Mode: run module directly on an isolated STA UI thread inside AetherSuite.exe!
@@ -543,6 +576,7 @@ impl SuiteModule {
     }
 
     pub fn stop(self) {
+        MODULE_SPAWN_STAMP_MS[self.slot_index()].store(0, Ordering::Relaxed);
         if self.is_running() {
             broadcast_msg(self.action_msg_name(), ACT_MODULE_QUIT);
         }
@@ -593,6 +627,24 @@ pub fn stop_all_modules() {
     SuiteModule::Dashboard.stop();
     SuiteModule::Island.stop();
     SuiteModule::Pocket.stop();
+}
+
+/// Waits up to `max_wait_ms` for all running suite modules to release their single-instance mutexes.
+pub fn wait_all_modules_stopped(max_wait_ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let all = [
+        SuiteModule::Desktop2,
+        SuiteModule::Widget,
+        SuiteModule::Dashboard,
+        SuiteModule::Island,
+        SuiteModule::Pocket,
+    ];
+    while std::time::Instant::now() < deadline {
+        if all.iter().all(|m| !m.is_running()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 // --- Unified Instant Suite Autostart (Task Scheduler `AtLogOn`, 0s delay + HKCU\Run fallback) ---

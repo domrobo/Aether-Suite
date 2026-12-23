@@ -273,6 +273,16 @@ impl SmtcBridge {
         out
     }
 
+    fn session_has_real_title(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+        session
+            .TryGetMediaPropertiesAsync()
+            .ok()
+            .and_then(|op| wait_winrt_op(op, 250))
+            .and_then(|props| props.Title().ok())
+            .map(|t| !t.to_string().trim().is_empty())
+            .unwrap_or(false)
+    }
+
     fn best_session(&mut self) -> (Option<GlobalSystemMediaTransportControlsSession>, usize) {
         self.ensure_manager();
         let sessions = self.all_sessions();
@@ -289,10 +299,49 @@ impl SmtcBridge {
             self.preferred_app_id = None;
         }
 
-        if let Some(mgr) = self.manager.as_ref() {
-            if let Ok(cur) = mgr.GetCurrentSession() {
-                return (Some(cur), count.max(1));
+        let cur_sess = self
+            .manager
+            .as_ref()
+            .and_then(|mgr| mgr.GetCurrentSession().ok());
+        let cur_id = cur_sess
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|h| h.to_string());
+
+        // When multiple sessions exist, prefer one with real metadata (non-empty title)
+        // over empty/ghost background UWP/WebView sessions.
+        if sessions.len() > 1 {
+            let mut best: Option<(i32, GlobalSystemMediaTransportControlsSession)> = None;
+            for s in &sessions {
+                let is_playing = s
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|pb| pb.PlaybackStatus().ok())
+                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .unwrap_or(false);
+                let has_title = Self::session_has_real_title(s);
+                let is_cur = cur_id.as_deref().is_some_and(|cid| {
+                    s.SourceAppUserModelId()
+                        .map(|h| h.to_string() == cid)
+                        .unwrap_or(false)
+                });
+                let score = match (has_title, is_playing) {
+                    (true, true) => 40,
+                    (true, false) => 25,
+                    (false, true) => 10,
+                    (false, false) => 0,
+                } + if is_cur { 5 } else { 0 };
+                if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                    best = Some((score, s.clone()));
+                }
             }
+            if let Some((_, chosen)) = best {
+                return (Some(chosen), count);
+            }
+        }
+
+        if let Some(cur) = cur_sess {
+            return (Some(cur), count.max(1));
         }
         (sessions.into_iter().next(), count)
     }
@@ -381,39 +430,64 @@ impl SmtcBridge {
 
         if let Ok(op) = session.TryGetMediaPropertiesAsync() {
             if let Some(props) = wait_winrt_op(op, 1100) {
-                let mut title = props
+                let raw_title = props
                     .Title()
                     .map(|s| s.to_string())
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                let mut artist = props
+                let mut raw_artist = props
                     .Artist()
                     .map(|s| s.to_string())
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                if artist.is_empty() {
-                    artist = props
+                if raw_artist.is_empty() {
+                    raw_artist = props
                         .AlbumArtist()
                         .map(|s| s.to_string())
                         .unwrap_or_default()
                         .trim()
                         .to_string();
                 }
-                if artist.is_empty() {
-                    artist = snap.source_app.clone();
+
+                // Suppress empty/ghost SMTC sessions (common from background UWP/Store/WebView apps)
+                // that expose no title, no artist, and no real timeline duration.
+                if raw_title.is_empty() && raw_artist.is_empty() && snap.duration_sec <= 0.0 {
+                    let mut empty = if self.is_dashboard {
+                        MediaSnapshot::default_dashboard()
+                    } else {
+                        MediaSnapshot::default_widget()
+                    };
+                    empty.session_count = snap.session_count;
+                    return empty;
                 }
-                if title.is_empty() {
+
+                let artist = if raw_artist.is_empty() {
+                    snap.source_app.clone()
+                } else {
+                    raw_artist
+                };
+                let title = if raw_title.is_empty() {
                     let lang = crate::suite_ipc::SuiteConfig::load().lang();
-                    title = crate::i18n::tr(lang, "Без назви", "Untitled").to_string();
-                }
+                    crate::i18n::tr(lang, "Без назви", "Untitled").to_string()
+                } else {
+                    raw_title.clone()
+                };
 
                 snap.title = title.clone();
                 snap.artist = artist.clone();
-                snap.track_key = format!("{}|{}|{}", title, artist, snap.source_app);
+                // Keep `track_key` empty for untitled sessions so Aether Island never pops up on ghost media
+                snap.track_key = if raw_title.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}|{}|{}", title, artist, snap.source_app)
+                };
 
-                if snap.track_key == self.last_track_key && self.cached_thumb.is_some() {
+                if !snap.track_key.is_empty()
+                    && snap.track_key == self.last_track_key
+                    && self.cached_thumb.is_some()
+                {
                     snap.thumb_bytes = self.cached_thumb.clone();
                 } else {
                     let thumb = props
@@ -424,6 +498,14 @@ impl SmtcBridge {
                     self.cached_thumb = thumb.clone();
                     snap.thumb_bytes = thumb;
                 }
+            } else if snap.duration_sec <= 0.0 {
+                let mut empty = if self.is_dashboard {
+                    MediaSnapshot::default_dashboard()
+                } else {
+                    MediaSnapshot::default_widget()
+                };
+                empty.session_count = snap.session_count;
+                return empty;
             }
         }
 
@@ -515,8 +597,20 @@ fn format_source_app(app_id: &str, detailed: bool) -> String {
     if lower.contains("firefox") {
         return "FIREFOX".to_string();
     }
+    if lower.contains("zen") {
+        return "ZEN".to_string();
+    }
     if lower.contains("telegram") || lower.contains("ayugram") {
         return "TELEGRAM".to_string();
+    }
+    if lower.contains("whatsapp") {
+        return "WHATSAPP".to_string();
+    }
+    if lower.contains("discord") || lower.contains("vesktop") {
+        return "DISCORD".to_string();
+    }
+    if lower.contains("applemusic") || lower.contains("apple.music") {
+        return "APPLE MUSIC".to_string();
     }
     if !detailed {
         return "MEDIA".to_string();
@@ -527,24 +621,103 @@ fn format_source_app(app_id: &str, detailed: bool) -> String {
     if lower.contains("brave") {
         return "BRAVE".to_string();
     }
+    if lower.contains("vivaldi") {
+        return "VIVALDI".to_string();
+    }
     if lower.contains("vlc") {
         return "VLC".to_string();
     }
-    if lower.contains("music") || lower.contains("zune") {
+    if lower.contains("soundcloud") {
+        return "SOUNDCLOUD".to_string();
+    }
+    if lower.contains("itunes") {
+        return "ITUNES".to_string();
+    }
+    if lower.contains("foobar") {
+        return "FOOBAR2000".to_string();
+    }
+    if lower.contains("aimp") {
+        return "AIMP".to_string();
+    }
+    if lower.contains("potplayer") {
+        return "POTPLAYER".to_string();
+    }
+    if lower.contains("photos") {
+        return "PHOTOS".to_string();
+    }
+    if lower.contains("music") || lower.contains("zune") || lower.contains("mediaplayer") {
         return "MEDIA PLAYER".to_string();
     }
 
-    let mut trimmed = app_id;
-    if let Some(bang) = trimmed.rfind('!') {
-        if bang + 1 < trimmed.len() {
-            trimmed = &trimmed[bang + 1..];
+    // Handle UWP / MSIX AppUserModelIds (`Publisher.AppName_hash!App`) without collapsing to `"APP"`
+    let candidate = if let Some(bang) = app_id.rfind('!') {
+        let after = app_id[bang + 1..].trim();
+        let after_low = after.to_ascii_lowercase();
+        let generic_entry = after.is_empty()
+            || matches!(
+                after_low.as_str(),
+                "app" | "application" | "main" | "default" | "uwp" | "client" | "desktop"
+            );
+        if generic_entry {
+            let before = app_id[..bang].trim();
+            // Strip MSIX `_<publisherId>` suffix
+            let pkg = before.rfind('_').map(|i| &before[..i]).unwrap_or(before);
+            pkg.rsplit('.').next().unwrap_or(pkg)
+        } else {
+            after
         }
-    }
-    if let Some(dot) = trimmed.rfind('.') {
-        if dot > 0 {
-            trimmed = &trimmed[..dot];
+    } else {
+        let base = app_id
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(app_id);
+        let no_ext = if base.to_ascii_lowercase().ends_with(".exe") {
+            &base[..base.len() - 4]
+        } else {
+            base
+        };
+        if let Some(dot) = no_ext.rfind('.') {
+            if dot > 0 && dot + 1 < no_ext.len() {
+                &no_ext[dot + 1..]
+            } else {
+                no_ext
+            }
+        } else {
+            no_ext
         }
+    };
+
+    let clean = candidate.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("app") {
+        return "MEDIA".to_string();
     }
-    let out: String = trimmed.chars().take(14).collect();
+    let out: String = clean.chars().take(14).collect();
     out.to_uppercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_source_app_handles_uwp_bang_app_aumids() {
+        assert_eq!(
+            format_source_app("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", true),
+            "WHATSAPP"
+        );
+        assert_eq!(
+            format_source_app("Microsoft.Windows.Photos_8wekyb3d8bbwe!App", true),
+            "PHOTOS"
+        );
+        assert_eq!(
+            format_source_app("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", true),
+            "APPLE MUSIC"
+        );
+        assert_eq!(
+            format_source_app("SomeVendor.CoolPlayer_1234567890abc!App", true),
+            "COOLPLAYER"
+        );
+        assert_eq!(format_source_app("!App", true), "MEDIA");
+        assert_eq!(format_source_app("C:\\Apps\\CustomPlayer.exe", true), "CUSTOMPLAYER");
+    }
 }

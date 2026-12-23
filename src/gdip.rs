@@ -1814,6 +1814,26 @@ impl LayeredSurface {
         self.height
     }
 
+    /// Direct read-only view of the persistent 32bpp premultiplied BGRA DIBSection pixels.
+    pub fn pixels(&self) -> &[u32] {
+        let len = (self.width.max(0) as usize) * (self.height.max(0) as usize);
+        if self.bits.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.bits as *const u32, len) }
+        }
+    }
+
+    /// Direct mutable view of the persistent 32bpp premultiplied BGRA DIBSection pixels.
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        let len = (self.width.max(0) as usize) * (self.height.max(0) as usize);
+        if self.bits.is_null() || len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u32, len) }
+        }
+    }
+
     /// Raw `memcpy` of premultiplied BGRA pixels directly into the DIBSection (~0.15ms for 1000x740).
     pub fn copy_from_pargb(&mut self, pixels: &[u32]) {
         let expected = (self.width as usize) * (self.height as usize);
