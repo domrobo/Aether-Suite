@@ -19,14 +19,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, KillTimer,
+    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
     HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
+    LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -493,7 +494,8 @@ impl LauncherApp {
     fn show_window(&mut self) {
         self.reload_sub_configs();
         self.refresh_cached_meta();
-        if !self.is_visible {
+        let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if !self.is_visible || was_iconic {
             if self.vm.state.suite_cfg.acrylic_blur_enabled {
                 self.backdrop.capture_monitor(primary_screen_bounds());
                 self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
@@ -506,11 +508,16 @@ impl LauncherApp {
         } else if self.anim.hiding_pending {
             self.anim.hiding_pending = false;
             self.anim.win_alpha_target = 1.0;
+        } else if self.anim.win_alpha < 0.99 {
+            self.anim.win_alpha_target = 1.0;
         }
         self.is_visible = true;
-        self.render();
-        self.sync_anim_timer();
         unsafe {
+            if was_iconic {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOP,
@@ -520,9 +527,26 @@ impl LauncherApp {
                 self.height,
                 SWP_SHOWWINDOW,
             );
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(self.hwnd);
+        }
+        self.render();
+        self.sync_anim_timer();
+    }
+
+    fn minimize_to_taskbar(&mut self) {
+        if !self.is_visible {
+            return;
+        }
+        self.hover_hit = None;
+        self.drag_slider = DragSlider::None;
+        self.dragging_win = false;
+        self.anim.hiding_pending = false;
+        self.anim.win_alpha = 1.0;
+        self.anim.win_alpha_target = 1.0;
+        self.sync_anim_timer();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
         }
     }
 
@@ -553,7 +577,8 @@ impl LauncherApp {
     }
 
     fn toggle_window(&mut self) {
-        if self.is_visible && !self.anim.hiding_pending {
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if self.is_visible && !iconic && !self.anim.hiding_pending {
             self.hide_to_tray();
         } else {
             self.show_window();
@@ -604,7 +629,10 @@ impl LauncherApp {
 
     fn handle_click(&mut self, id: HitId, hit_rect: RectI, pt: PointI) {
         match id {
-            HitId::WinMinimize | HitId::WinCloseToTray => {
+            HitId::WinMinimize => {
+                self.minimize_to_taskbar();
+            }
+            HitId::WinCloseToTray => {
                 self.hide_to_tray();
             }
             HitId::NavTab(idx) => {
@@ -985,7 +1013,11 @@ unsafe extern "system" fn launcher_wnd_proc(
             let tid = wparam.0;
             with_app(|app| match tid {
                 TIMER_STATUS_POLL => {
-                    if app.is_visible && !app.anim.hiding_pending && app.refresh_live_states() {
+                    if app.is_visible
+                        && !app.anim.hiding_pending
+                        && !IsIconic(hwnd).as_bool()
+                        && app.refresh_live_states()
+                    {
                         app.render();
                     }
                 }
@@ -1308,6 +1340,27 @@ unsafe extern "system" fn launcher_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_CLOSE => {
+            // Closing from taskbar / Alt+F4 hides Launcher to system tray instead of killing the process
+            with_app(|app| app.hide_to_tray());
+            return LRESULT(0);
+        }
+        WM_SIZE => {
+            let kind = wparam.0 as u32;
+            with_app(|app| {
+                if kind == SIZE_MINIMIZED {
+                    app.hover_hit = None;
+                    app.drag_slider = DragSlider::None;
+                    app.dragging_win = false;
+                } else if kind == SIZE_RESTORED && app.is_visible {
+                    app.anim.hiding_pending = false;
+                    app.anim.win_alpha = 1.0;
+                    app.anim.win_alpha_target = 1.0;
+                    app.render();
+                }
+            });
+            return LRESULT(0);
+        }
         WM_DESTROY => {
             with_app(|app| {
                 if app.anim_timer_on {
@@ -1428,7 +1481,7 @@ pub fn run_launcher(start_minimized: bool) {
             WS_EX_LAYERED | WS_EX_APPWINDOW,
             PCWSTR(cls.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
             left,
             top,
             width,

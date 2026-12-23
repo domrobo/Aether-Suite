@@ -2,7 +2,9 @@
 //! live-reload IPC message bus, multi-process & single-process module supervisor,
 //! native Windows `.lnk` shortcut creator, and VS Code theme applier.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI8, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, PCWSTR};
@@ -24,7 +26,13 @@ use crate::win_utils::{
 };
 
 pub const SUITE_RUN_VALUE_NAME: &str = "AetherSuite";
+pub const SUITE_TASK_NAME: &str = "AetherSuiteAutostart";
 const RUN_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Cached autostart state: -1 = uninitialized, 0 = disabled, 1 = enabled.
+/// Avoids spawning `schtasks.exe` on every 900ms Launcher status poll.
+static AUTOSTART_CACHE: AtomicI8 = AtomicI8::new(-1);
 
 pub const MUTEX_LAUNCHER: &str = "Local\\AetherSuiteLauncherMutex";
 pub const MUTEX_DESKTOP2: &str = "Local\\AetherDesktop2PortalMutex";
@@ -575,13 +583,130 @@ pub fn stop_all_modules() {
     SuiteModule::Pocket.stop();
 }
 
-// --- Unified Suite Autostart (`AetherSuite.exe --minimized`) ---
+// --- Unified Instant Suite Autostart (Task Scheduler `AtLogOn`, 0s delay + HKCU\Run fallback) ---
 
-pub fn is_suite_autostart_enabled() -> bool {
-    reg_read_hkcu_string(RUN_REG_KEY, SUITE_RUN_VALUE_NAME).is_some()
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
-pub fn set_suite_autostart_enabled(enable: bool) {
+fn current_windows_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if !domain.is_empty() && !user.is_empty() {
+        format!("{}\\{}", domain, user)
+    } else {
+        user
+    }
+}
+
+pub fn build_autostart_task_xml(exe_path: &str, work_dir: &str, user_id: &str) -> String {
+    let exe_esc = xml_escape(exe_path);
+    let dir_esc = xml_escape(work_dir);
+    let user_esc = xml_escape(user_id);
+    let user_tag = if user_esc.is_empty() {
+        String::new()
+    } else {
+        format!("\r\n      <UserId>{user_esc}</UserId>")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Aether Suite instant logon autostart (zero StartupDelay)</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>{user_tag}\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">{user_tag}\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{exe_esc}</Command>\r\n\
+      <Arguments>--minimized</Arguments>\r\n\
+      <WorkingDirectory>{dir_esc}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+fn query_scheduled_task_exists() -> bool {
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", SUITE_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn create_scheduled_task(exe: &str, work_dir: &str) -> bool {
+    let user_id = current_windows_user_id();
+    let xml = build_autostart_task_xml(exe, work_dir, &user_id);
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    // UTF-16LE BOM so schtasks.exe parses Cyrillic paths cleanly regardless of system codepage
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let tmp_path = std::env::temp_dir().join(format!("aether_task_{}.xml", unix_millis_stamp()));
+    if std::fs::write(&tmp_path, &utf16_bytes).is_err() {
+        return false;
+    }
+    let ok = std::process::Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            SUITE_TASK_NAME,
+            "/XML",
+            &tmp_path.to_string_lossy(),
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp_path);
+    ok
+}
+
+fn delete_scheduled_task() {
+    let _ = std::process::Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", SUITE_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+fn set_hkcu_run_value(enable: bool, exe: &str) {
     unsafe {
         let sk = to_wide(RUN_REG_KEY);
         let mut hkey = HKEY::default();
@@ -595,19 +720,47 @@ pub fn set_suite_autostart_enabled(enable: bool) {
         }
 
         let vn = to_wide(SUITE_RUN_VALUE_NAME);
-        if enable {
-            let exe = exe_path_string();
-            if !exe.is_empty() {
-                let cmd = format!("\"{}\" --minimized", exe);
-                let data_w = to_wide(&cmd);
-                let bytes =
-                    std::slice::from_raw_parts(data_w.as_ptr() as *const u8, data_w.len() * 2);
-                let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_SZ, Some(bytes));
-            }
+        if enable && !exe.is_empty() {
+            let cmd = format!("\"{}\" --minimized", exe);
+            let data_w = to_wide(&cmd);
+            let bytes =
+                std::slice::from_raw_parts(data_w.as_ptr() as *const u8, data_w.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_SZ, Some(bytes));
         } else {
             let _ = RegDeleteValueW(hkey, PCWSTR(vn.as_ptr()));
         }
         let _ = RegCloseKey(hkey);
+    }
+}
+
+pub fn is_suite_autostart_enabled() -> bool {
+    let cached = AUTOSTART_CACHE.load(Ordering::Relaxed);
+    if cached >= 0 {
+        return cached == 1;
+    }
+    let enabled = query_scheduled_task_exists()
+        || reg_read_hkcu_string(RUN_REG_KEY, SUITE_RUN_VALUE_NAME).is_some();
+    AUTOSTART_CACHE.store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
+    enabled
+}
+
+pub fn set_suite_autostart_enabled(enable: bool) {
+    if enable {
+        let exe = exe_path_string();
+        let work_dir = exe_dir().to_string_lossy().into_owned();
+        if !exe.is_empty() && create_scheduled_task(&exe, &work_dir) {
+            // Remove slower HKCU\Run entry so Windows doesn't launch a duplicate later
+            set_hkcu_run_value(false, "");
+            AUTOSTART_CACHE.store(1, Ordering::Relaxed);
+        } else {
+            // Fallback to HKCU\Run if Task Scheduler is restricted by policy
+            set_hkcu_run_value(true, &exe);
+            AUTOSTART_CACHE.store(1, Ordering::Relaxed);
+        }
+    } else {
+        delete_scheduled_task();
+        set_hkcu_run_value(false, "");
+        AUTOSTART_CACHE.store(0, Ordering::Relaxed);
     }
 }
 
@@ -685,4 +838,25 @@ pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
     std::fs::copy(&preset_file, &settings_path).map_err(|e| format!("Помилка запису: {}", e))?;
 
     Ok(format!("Стиль VS Code '{}' застосовано!", preset_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_task_xml_escapes_paths_and_allows_battery_start() {
+        let xml = build_autostart_task_xml(
+            r"C:\Users\Богдан\A&B\AetherSuite.exe",
+            r"C:\Users\Богдан\A&B",
+            r"DESKTOP\Богдан",
+        );
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains(r"<UserId>DESKTOP\Богдан</UserId>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains(r"<Command>C:\Users\Богдан\A&amp;B\AetherSuite.exe</Command>"));
+        assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+    }
 }

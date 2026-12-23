@@ -138,6 +138,9 @@ impl LauncherAnim {
     }
 
     pub fn is_active(&self) -> bool {
+        if self.hiding_pending {
+            return true;
+        }
         if (self.scroll_cur - self.scroll_target).abs() > 0.35 {
             return true;
         }
@@ -197,20 +200,22 @@ impl LauncherAnim {
 
         // 4. Window fade-in / fade-out
         let mut finished_close = false;
-        if (self.win_alpha - self.win_alpha_target).abs() > 0.008 {
+        if (self.win_alpha - self.win_alpha_target).abs() > 0.015 {
             let speed = if self.hiding_pending { 26.0 } else { 20.0 };
             self.win_alpha = damp(self.win_alpha, self.win_alpha_target, speed, dt);
             changed = true;
-        } else if (self.win_alpha - self.win_alpha_target).abs() > 0.0 {
-            self.win_alpha = self.win_alpha_target;
-            changed = true;
-            if self.hiding_pending && self.win_alpha <= 0.001 {
+            if self.hiding_pending && self.win_alpha <= 0.015 {
+                self.win_alpha = 0.0;
                 self.hiding_pending = false;
                 finished_close = true;
             }
-        } else if self.hiding_pending && self.win_alpha <= 0.001 {
-            self.hiding_pending = false;
-            finished_close = true;
+        } else if (self.win_alpha - self.win_alpha_target).abs() > 0.0 || self.hiding_pending {
+            self.win_alpha = self.win_alpha_target;
+            changed = true;
+            if self.hiding_pending && self.win_alpha <= 0.015 {
+                self.hiding_pending = false;
+                finished_close = true;
+            }
         }
 
         // 5. Toast fade/slide
@@ -304,6 +309,7 @@ mod tests {
         anim.begin_close();
         let mut closed = false;
         for _ in 0..60 {
+            assert!(anim.is_active(), "must stay active while hiding_pending");
             let (_, done) = anim.step_dt(0.016);
             if done {
                 closed = true;
@@ -311,6 +317,8 @@ mod tests {
             }
         }
         assert!(closed);
+        assert!(!anim.hiding_pending);
+        assert!(!anim.is_active());
         assert_eq!(anim.window_const_alpha(), 0);
     }
 }
