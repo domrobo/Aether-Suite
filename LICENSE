@@ -1,0 +1,70 @@
+Aether Suite Non-Commercial Share-Alike License (v1.0)
+
+Copyright (c) 2026 Aether Suite Authors (https://github.com/domrobo/Widgets)
+All rights reserved.
+
+This license allows free personal, educational, and non-commercial use,
+modification, and redistribution of the software, while strictly prohibiting
+commercial exploitation and closed-source forks.
+
+1. Definitions
+   - "Software" means the source code, compiled binaries, assets, themes, and
+     documentation of Aether Suite provided under this license.
+   - "Derivative Work" means any fork, modification, adaptation, translation,
+     or larger software work that incorporates or is based upon the Software,
+     in source or binary form.
+   - "Commercial Purpose" means any direct or indirect commercial advantage,
+     monetary compensation, sale, paid distribution, paid support bundle,
+     monetized software package, ad-supported redistribution, or use by a
+     for-profit business or organization to generate revenue.
+
+2. Permitted Non-Commercial Grant
+   Subject to all conditions in Sections 3, 4, and 5, you are granted a
+   worldwide, royalty-free, non-exclusive license to use, study, copy, modify,
+   and redistribute the Software and Derivative Works strictly for personal,
+   educational, academic, or non-commercial purposes.
+
+3. Strict Non-Commercial Restriction
+   You may NOT use, copy, modify, redistribute, bundle, sell, sublicense, or
+   make available the Software or any Derivative Work for any Commercial
+   Purpose without prior express written permission from the Copyright Holders.
+   For commercial licensing inquiries, contact the repository maintainers via
+   https://github.com/domrobo/Widgets.
+
+4. Share-Alike & Open Source Requirement (No Closed-Source Forks)
+   If you distribute or otherwise make available the Software or any Derivative
+   Work (including compiled executables or installers) to any third party, you
+   MUST satisfy all of the following conditions:
+   a) Same License: You must license the entire Derivative Work under this
+      exact same license without adding further restrictions that limit the
+      rights granted here.
+   b) Public Source Code: You must provide prominent, free, and public access
+      to the complete corresponding source code of your Derivative Work (for
+      example, a publicly accessible Git repository) so that anyone may inspect,
+      build, and modify it. You may NOT close-source a fork or distribute
+      binary-only modifications.
+   c) Attribution & Notice Preservation: You must retain all original copyright
+      notices, this complete LICENSE file, and clear attribution to the
+      original Aether Suite project (https://github.com/domrobo/Widgets), and
+      clearly state any significant changes you made.
+
+5. Trademark & Name Notice
+   This license does not grant permission to use the names, logos, or branding
+   of "Aether Suite" or its authors to endorse or promote Derivative Works
+   without prior written permission, except as required for attribution under
+   Section 4(c).
+
+6. Termination
+   All rights granted to you under this license terminate automatically if you
+   breach any of its terms (including any commercial use or closed-source
+   redistribution). Upon termination, you must immediately cease all
+   distribution and non-compliant use of the Software and Derivative Works.
+
+7. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDERS OR AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
