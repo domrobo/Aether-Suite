@@ -280,8 +280,8 @@ impl LauncherViewModel {
             LauncherEffect::ShowToast {
                 msg: tr(
                     self.state.lang(),
-                    "Профіль імпортовано та застосовано!",
-                    "Profile imported and applied!",
+                    "Профіль імпортовано та застосовано",
+                    "Profile imported and applied",
                 )
                 .to_string(),
                 is_err: false,

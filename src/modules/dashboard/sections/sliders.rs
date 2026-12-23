@@ -1,12 +1,13 @@
 //! CoreAudio volume and WMI/DDC-CI brightness sliders `DashboardSection`.
 
 use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen, PointI, RectF, RectI,
-    SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
+    Color, Font, Graphics, GraphicsPath, Pen, RectF, RectI, SolidBrush, StringFormat,
+    STRING_ALIGN_CENTER, STRING_ALIGN_FAR,
 };
 use crate::modules::dashboard::model::{DashHitMap, DashTheme};
 use crate::modules::dashboard::sections::{draw_sub_glass, DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::ui_icons::{draw_line_icon, LineIcon};
 use crate::win_utils::scale;
 
 pub struct SlidersSection;
@@ -47,7 +48,11 @@ impl DashboardSection for SlidersSection {
             g,
             ctx.th,
             vr,
-            if st.vol_muted { "🔇" } else { "🔊" },
+            if st.vol_muted {
+                LineIcon::VolumeMuted
+            } else {
+                LineIcon::Volume
+            },
             st.vol_pct,
             hits.r_vol_track,
             st.hover_id == 4,
@@ -70,7 +75,7 @@ impl DashboardSection for SlidersSection {
             g,
             ctx.th,
             br,
-            "☀",
+            LineIcon::Sun,
             st.bright_pct,
             hits.r_bright_track,
             false,
@@ -84,53 +89,52 @@ fn draw_slider_row(
     g: &Graphics,
     th: &DashTheme,
     row_r: RectI,
-    glyph: &str,
+    icon: LineIcon,
     pct: i32,
     track: RectI,
     icon_hov: bool,
     dpi: f32,
 ) {
     let s = |v: f32| scale(v, dpi);
-    let f_g = Font::new("Segoe UI Symbol", 10.5);
-    let f_p = Font::new("Segoe UI Semibold", 8.2);
-    let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
+    let f_p = Font::new("Consolas", 8.2);
     let sf_r = StringFormat::new(STRING_ALIGN_FAR, STRING_ALIGN_CENTER, true, false);
 
     if icon_hov {
-        let hb = SolidBrush::new(Color::argb(42, 255, 255, 255));
+        let hb = SolidBrush::new(Color::argb(32, 255, 255, 255));
         g.fill_ellipse_i(&hb, RectI::new(row_r.x, row_r.y + s(2.0), s(24.0), s(24.0)));
     }
-    let gb = SolidBrush::new(Color::WHITE);
-    g.draw_string(
-        glyph,
-        &f_g,
-        &gb,
-        RectF::new(row_r.x as f32, row_r.y as f32, s(24.0) as f32, row_r.height as f32),
-        &sf_c,
+    let ico_sz = s(16.0);
+    let ico_r = RectI::new(
+        row_r.x + (s(24.0) - ico_sz) / 2,
+        row_r.y + (row_r.height - ico_sz) / 2,
+        ico_sz,
+        ico_sz,
+    );
+    draw_line_icon(
+        g,
+        icon,
+        ico_r,
+        if icon_hov { Color::WHITE } else { Color::rgb(230, 234, 242) },
+        dpi,
     );
 
     if let Some(tp) = GraphicsPath::round_rect(track, track.height / 2) {
-        let tb = SolidBrush::new(Color::argb(46, 255, 255, 255));
+        let tb = SolidBrush::new(Color::argb(40, 255, 255, 255));
         g.fill_path(&tb, &tp);
     }
 
     let fw = ((track.width as f64 * (pct as f64 / 100.0)).round() as i32).max(track.height);
     let fr = RectI::new(track.x, track.y, fw, track.height);
     if let Some(fp) = GraphicsPath::round_rect(fr, track.height / 2) {
-        let fb = LinearGradientBrush::new_i(
-            PointI::new(track.x, track.y),
-            PointI::new(track.right(), track.y),
-            th.accent1,
-            th.accent2,
-        );
+        let fb = SolidBrush::new(th.accent1);
         g.fill_path(&fb, &fp);
     }
 
     let td = s(14.0);
     let tx = track.x + (((track.width - td) as f64 * (pct as f64 / 100.0)).round() as i32);
     let tr = RectI::new(tx, track.y + (track.height - td) / 2, td, td);
-    let th_b = SolidBrush::new(Color::WHITE);
-    let tp_pen = Pen::new(Color::argb(140, 180, 220, 255), 1.2);
+    let th_b = SolidBrush::new(Color::rgb(237, 237, 237));
+    let tp_pen = Pen::new(Color::argb(90, 255, 255, 255), 1.0);
     g.fill_ellipse_i(&th_b, tr);
     g.draw_ellipse_i(&tp_pen, tr);
 

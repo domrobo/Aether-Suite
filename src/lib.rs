@@ -13,4 +13,5 @@ pub mod suite_ipc;
 pub mod sys_controls;
 pub mod theme;
 pub mod tray;
+pub mod ui_icons;
 pub mod win_utils;

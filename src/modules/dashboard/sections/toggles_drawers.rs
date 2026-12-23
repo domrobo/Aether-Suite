@@ -1,13 +1,14 @@
 //! Wi-Fi, Bluetooth, Audio output toggles & expandable Wi-Fi/BT drawers `DashboardSection`.
 
 use crate::gdip::{
-    Color, Font, Graphics, GraphicsPath, LinearGradientBrush, Pen, PointI, RectF, RectI,
-    SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
+    Color, Font, Graphics, GraphicsPath, Pen, RectF, RectI, SolidBrush, StringFormat,
+    STRING_ALIGN_CENTER, STRING_ALIGN_FAR, STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
 use crate::modules::dashboard::model::{DashHitMap, DrawerState};
 use crate::modules::dashboard::sections::{draw_sub_glass, DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
+use crate::ui_icons::{draw_line_icon, LineIcon};
 use crate::win_utils::scale;
 
 pub struct TogglesDrawersSection;
@@ -59,7 +60,7 @@ impl DashboardSection for TogglesDrawersSection {
         let pills = [
             (
                 RectI::new(r.x, r.y, w_wifi, r.height),
-                "📶",
+                LineIcon::Wifi,
                 "Wi-Fi".to_string(),
                 st.radios.wifi_on,
                 40,
@@ -68,7 +69,7 @@ impl DashboardSection for TogglesDrawersSection {
             ),
             (
                 RectI::new(r.x + w_wifi + gap, r.y, w_bt, r.height),
-                "ᛒ",
+                LineIcon::Bluetooth,
                 bt_lbl,
                 st.radios.bt_on,
                 41,
@@ -77,7 +78,7 @@ impl DashboardSection for TogglesDrawersSection {
             ),
             (
                 RectI::new(r.x + w_wifi + w_bt + gap * 2, r.y, w_audio, r.height),
-                "🎧",
+                LineIcon::Headphones,
                 st.audio_device.clone(),
                 false,
                 42,
@@ -86,13 +87,12 @@ impl DashboardSection for TogglesDrawersSection {
             ),
         ];
 
-        let f_lbl = Font::new("Segoe UI Semibold", 7.6);
-        let f_sym = Font::new("Segoe UI Symbol", 9.2);
+        let f_lbl = Font::new("Segoe UI Semibold", 7.8);
         let f_chev = Font::new("Segoe UI Semibold", 8.2);
         let sf_l = StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, true);
         let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
 
-        for (i, (pr, glyph, lbl, active, hid, expandable, expanded)) in pills.iter().enumerate() {
+        for (i, (pr, icon, lbl, active, hid, expandable, expanded)) in pills.iter().enumerate() {
             let exp_w = if *expandable { s(24.0) } else { 0 };
             let toggle_r = RectI::new(pr.x, pr.y, pr.width - exp_w, pr.height);
             hits.r_sys_toggles[i] = toggle_r;
@@ -103,61 +103,50 @@ impl DashboardSection for TogglesDrawersSection {
             let hov_exp = *expandable && st.hover_id == (43 + i as i32);
             let hov = hov_tog || hov_exp;
 
-            if let Some(p) = GraphicsPath::round_rect(*pr, s(12.0)) {
+            if let Some(p) = GraphicsPath::round_rect(*pr, s(10.0)) {
                 if *active || *expanded {
-                    let bg = LinearGradientBrush::new_i(
-                        PointI::new(pr.x, pr.y),
-                        PointI::new(pr.right(), pr.bottom()),
-                        Color::argb(
-                            if hov { 155 } else { 125 },
-                            th.accent1.r(),
-                            th.accent1.g(),
-                            th.accent1.b(),
-                        ),
-                        Color::argb(
-                            if hov { 115 } else { 80 },
-                            th.accent2.r(),
-                            th.accent2.g(),
-                            th.accent2.b(),
-                        ),
-                    );
+                    let bg = SolidBrush::new(Color::argb(
+                        if hov { 108 } else { 84 },
+                        th.accent1.r(),
+                        th.accent1.g(),
+                        th.accent1.b(),
+                    ));
                     g.fill_path(&bg, &p);
-                    let rim = Pen::new(Color::argb(195, 255, 255, 255), 1.0);
+                    let rim = Pen::new(
+                        Color::argb(145, th.accent1.r(), th.accent1.g(), th.accent1.b()),
+                        1.0,
+                    );
                     g.draw_path(&rim, &p);
                 } else {
-                    let bg = LinearGradientBrush::new_i(
-                        PointI::new(pr.x, pr.y),
-                        PointI::new(pr.x, pr.bottom()),
-                        Color::argb(if hov { 72 } else { 36 }, 255, 255, 255),
-                        Color::argb(if hov { 34 } else { 14 }, 200, 228, 255),
-                    );
+                    let bg = SolidBrush::new(Color::argb(if hov { 44 } else { 22 }, 255, 255, 255));
                     g.fill_path(&bg, &p);
-                    let rim = Pen::new(Color::argb(if hov { 165 } else { 78 }, 255, 255, 255), 1.0);
+                    let rim = Pen::new(Color::argb(if hov { 72 } else { 32 }, 255, 255, 255), 1.0);
                     g.draw_path(&rim, &p);
                 }
             }
 
+            let ico_sz = s(15.0);
             let ico_r = RectI::new(
-                pr.x + s(7.0),
-                pr.y + (pr.height - s(18.0)) / 2,
-                s(16.0),
-                s(18.0),
+                pr.x + s(8.0),
+                pr.y + (pr.height - ico_sz) / 2,
+                ico_sz,
+                ico_sz,
             );
             let col = if *active || *expanded {
                 Color::WHITE
             } else {
-                Color::argb(232, 235, 246, 255)
+                Color::rgb(228, 232, 240)
             };
+            draw_line_icon(g, *icon, ico_r, col, dpi);
             let sb = SolidBrush::new(col);
-            g.draw_string(glyph, &f_sym, &sb, RectF::from_rect(ico_r), &sf_c);
             g.draw_string(
                 lbl,
                 &f_lbl,
                 &sb,
                 RectF::new(
-                    (ico_r.right() + s(3.0)) as f32,
+                    (ico_r.right() + s(6.0)) as f32,
                     pr.y as f32,
-                    (toggle_r.right() - ico_r.right() - s(5.0)) as f32,
+                    (toggle_r.right() - ico_r.right() - s(8.0)) as f32,
                     pr.height as f32,
                 ),
                 &sf_l,
@@ -261,10 +250,9 @@ fn draw_wifi_drawer(g: &Graphics, ctx: &SectionRenderCtx<'_>, hits: &mut DashHit
                     g.fill_path(&bg, &p);
                 }
             }
-            let lock = if net.secured { "🔒 " } else { "" };
-            let title = format!("{}{}", lock, net.ssid);
+            let title = net.ssid.as_str();
             g.draw_string(
-                &title,
+                title,
                 &f_item,
                 &wb,
                 RectF::new(
@@ -393,9 +381,9 @@ fn draw_bt_drawer(g: &Graphics, ctx: &SectionRenderCtx<'_>, hits: &mut DashHitMa
                 &sf_l,
             );
             let status = match (dev.connected, dev.battery_pct) {
-                (true, Some(p)) => format!("● ⚡ {}%", p),
+                (true, Some(p)) => format!("● {}%", p),
                 (true, None) => tr(lang, "● Підкл.", "● Connected").to_string(),
-                (false, Some(p)) => format!("⚡ {}%", p),
+                (false, Some(p)) => format!("{}%", p),
                 (false, None) => tr(lang, "Спарено", "Paired").to_string(),
             };
             g.draw_string(

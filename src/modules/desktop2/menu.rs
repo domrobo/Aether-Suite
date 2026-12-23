@@ -618,7 +618,7 @@ impl AppState {
                         &g,
                         dpi,
                         m.seg_left_rect,
-                        crate::i18n::tr(lang, "▦  Сітка", "▦  Grid"),
+                        crate::i18n::tr(lang, "Сітка", "Grid"),
                         is_grid,
                         is_hov && m.hover_sub == 0,
                         &f_bold,
@@ -628,7 +628,7 @@ impl AppState {
                         &g,
                         dpi,
                         m.seg_right_rect,
-                        crate::i18n::tr(lang, "✦  Вільно", "✦  Free"),
+                        crate::i18n::tr(lang, "Вільно", "Free"),
                         !is_grid,
                         is_hov && m.hover_sub == 1,
                         &f_bold,
@@ -690,12 +690,7 @@ impl AppState {
                     let fill_r =
                         RectI::new(m.slider_track_rect.x, m.slider_track_rect.y, fill_w, track_h);
                     if let Some(fp) = GraphicsPath::round_rect(fill_r, track_h / 2) {
-                        let fb = LinearGradientBrush::new_i(
-                            PointI::new(m.slider_track_rect.x, track_y),
-                            PointI::new(m.slider_track_rect.right(), track_y),
-                            Color::rgb(180, 142, 242),
-                            Color::rgb(245, 169, 66),
-                        );
+                        let fb = SolidBrush::new(th_menu.accent1);
                         g.fill_path(&fb, &fp);
                     }
 
@@ -705,18 +700,8 @@ impl AppState {
                             .round() as i32);
                     let thumb_y = track_y + (track_h - thumb_d) / 2;
                     let thumb_r = RectI::new(thumb_x, thumb_y, thumb_d, thumb_d);
-                    let glow = SolidBrush::new(Color::argb(70, 245, 169, 66));
-                    g.fill_ellipse_i(
-                        &glow,
-                        RectI::new(
-                            thumb_r.x - s(3.0),
-                            thumb_r.y - s(3.0),
-                            thumb_r.width + s(6.0),
-                            thumb_r.height + s(6.0),
-                        ),
-                    );
-                    let th = SolidBrush::new(Color::rgb(255, 245, 224));
-                    let th_pen = Pen::new(Color::rgb(245, 169, 66), s(1.8) as f32);
+                    let th = SolidBrush::new(Color::rgb(237, 237, 237));
+                    let th_pen = Pen::new(th_menu.accent1, s(1.5) as f32);
                     g.fill_ellipse_i(&th, thumb_r);
                     g.draw_ellipse_i(&th_pen, thumb_r);
                 }

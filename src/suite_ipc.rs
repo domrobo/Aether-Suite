@@ -869,9 +869,9 @@ pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
 
     Ok(format!(
         "{} '{}' {}",
-        crate::i18n::tr(lang, "Стиль VS Code", "VS Code preset"),
+        crate::i18n::tr(lang, "Пресет VS Code", "VS Code preset"),
         preset_id,
-        crate::i18n::tr(lang, "застосовано!", "applied!")
+        crate::i18n::tr(lang, "застосовано", "applied")
     ))
 }
 

@@ -9,6 +9,7 @@ use crate::modules::dashboard::model::DashHitMap;
 use crate::modules::dashboard::sections::{DashboardSection, SectionRenderCtx};
 use crate::modules::dashboard::viewmodel::DashboardViewModel;
 use crate::theme::SuiteTheme;
+use crate::ui_icons::{draw_line_icon, LineIcon};
 use crate::win_utils::scale;
 
 pub struct QuickActionsSection;
@@ -29,7 +30,12 @@ impl DashboardSection for QuickActionsSection {
         ctx: &SectionRenderCtx<'_>,
         hits: &mut DashHitMap,
     ) {
-        const GLYPHS: [&str; 4] = ["✂", "⊞", "🔒", "☾"];
+        const ICONS: [LineIcon; 4] = [
+            LineIcon::Snip,
+            LineIcon::Desktop,
+            LineIcon::Lock,
+            LineIcon::Moon,
+        ];
         let st = &ctx.vm.state;
         let s = |v: f32| scale(v, st.dpi);
         let r = RectI::new(rect.x, rect.y, rect.width, s(68.0));
@@ -40,43 +46,38 @@ impl DashboardSection for QuickActionsSection {
             tr(lang, "Блок", "Lock"),
             tr(lang, "Сон", "Sleep"),
         ];
-        let gap = s(9.0);
+        let gap = s(8.0);
         let tw = (r.width - gap * 3) / 4;
 
-        let f_g = Font::new("Segoe UI Symbol", 13.5);
-        let f_l = Font::new("Segoe UI", 7.8);
+        let f_l = Font::new("Segoe UI", 8.0);
         let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-        let gb = SolidBrush::new(Color::WHITE);
-        let lb = SolidBrush::new(Color::argb(220, 232, 246, 255));
+        let lb = SolidBrush::new(Color::argb(220, 232, 236, 244));
 
         for i in 0..4 {
             let tile = RectI::new(r.x + (i as i32) * (tw + gap), r.y, tw, r.height);
             hits.r_actions[i] = tile;
             let hov = st.hover_id == (10 + i as i32);
 
-            if let Some(tp) = GraphicsPath::round_rect(tile, s(14.0)) {
-                let bg = LinearGradientBrush::new_i(
-                    PointI::new(tile.x, tile.y),
-                    PointI::new(tile.x, tile.bottom()),
-                    Color::argb(if hov { 82 } else { 38 }, 255, 255, 255),
-                    Color::argb(if hov { 38 } else { 16 }, 200, 228, 255),
-                );
+            if let Some(tp) = GraphicsPath::round_rect(tile, s(12.0)) {
+                let bg = SolidBrush::new(Color::argb(if hov { 48 } else { 24 }, 255, 255, 255));
                 g.fill_path(&bg, &tp);
-                let rim = Pen::new(Color::argb(if hov { 190 } else { 88 }, 255, 255, 255), 1.1);
+                let rim = Pen::new(Color::argb(if hov { 82 } else { 32 }, 255, 255, 255), 1.0);
                 g.draw_path(&rim, &tp);
             }
 
-            g.draw_string(
-                GLYPHS[i],
-                &f_g,
-                &gb,
-                RectF::new(
-                    tile.x as f32,
-                    (tile.y + s(8.0)) as f32,
-                    tile.width as f32,
-                    s(28.0) as f32,
-                ),
-                &sf_c,
+            let ico_sz = s(18.0);
+            let ico_r = RectI::new(
+                tile.x + (tile.width - ico_sz) / 2,
+                tile.y + s(14.0),
+                ico_sz,
+                ico_sz,
+            );
+            draw_line_icon(
+                g,
+                ICONS[i],
+                ico_r,
+                if hov { Color::WHITE } else { Color::rgb(232, 236, 244) },
+                st.dpi,
             );
             g.draw_string(
                 labels[i],

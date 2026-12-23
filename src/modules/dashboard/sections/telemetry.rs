@@ -56,9 +56,9 @@ impl DashboardSection for TelemetrySection {
             ctx.th,
             RectI::new(r.x + (cw + gap) * 2, r.y, r.width - (cw + gap) * 2, r.height),
             if st.bat_charging {
-                tr(st.lang(), "⚡ БАТ", "⚡ BAT")
+                tr(st.lang(), "Зарядка", "Charging")
             } else {
-                tr(st.lang(), "БАТАРЕЯ", "BATTERY")
+                tr(st.lang(), "Батарея", "Battery")
             },
             st.disp_bat,
             ctx.th.bat_col,
@@ -91,8 +91,8 @@ fn draw_single_gauge(
     fg_pen.set_round_caps();
     g.draw_arc(&fg_pen, ring_r, -90.0, sweep);
 
-    let f_val = Font::new("Segoe UI Semibold", 8.5);
-    let f_lbl = Font::new("Segoe UI", 7.4);
+    let f_val = Font::new("Consolas", 8.6);
+    let f_lbl = Font::new("Segoe UI", 7.8);
     let sf_c = StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
     let vb = SolidBrush::new(Color::WHITE);
     g.draw_string(

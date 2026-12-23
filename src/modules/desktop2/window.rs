@@ -296,8 +296,8 @@ impl AppState {
             self.save_config();
             self.show_toast(crate::i18n::tr(
                 lang,
-                "★ Закріплено в Обраних",
-                "★ Pinned to Favourites",
+                "Закріплено в Обраних",
+                "Pinned to Favourites",
             ));
         }
     }

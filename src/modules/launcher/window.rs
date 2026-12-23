@@ -503,8 +503,8 @@ impl LauncherApp {
                                     format_hotkey(candidate.mods, candidate.vk),
                                     tr(
                                         lang,
-                                        "зайнята іншою програмою!",
-                                        "is already in use by another app!"
+                                        "зайнята іншою програмою",
+                                        "is already in use by another app"
                                     )
                                 ),
                                 true,
@@ -901,8 +901,8 @@ impl LauncherApp {
                         Ok(()) => self.show_toast(
                             tr(
                                 lang,
-                                "Профіль успішно експортовано!",
-                                "Profile exported successfully!",
+                                "Профіль експортовано",
+                                "Profile exported",
                             ),
                             false,
                         ),
@@ -935,8 +935,8 @@ impl LauncherApp {
                     self.show_toast(
                         tr(
                             lang,
-                            "Ярлик 'Aether Suite' створено на Робочому столі!",
-                            "'Aether Suite' shortcut created on Desktop!",
+                            "Ярлик Aether Suite створено на робочому столі",
+                            "Aether Suite shortcut created on Desktop",
                         ),
                         false,
                     );
@@ -1252,8 +1252,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                         id: 1,
                         label: tr(
                             lang,
-                            "⚙  Лаунчер і Налаштування (Alt + A)",
-                            "⚙  Launcher & Settings (Alt + A)",
+                            "Лаунчер і налаштування (Alt + A)",
+                            "Launcher & settings (Alt + A)",
                         )
                         .to_string(),
                         checked: false,
@@ -1263,8 +1263,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                         id: 2,
                         label: tr(
                             lang,
-                            "⊞  Desktop 2.0 — шторка (Alt + ~)",
-                            "⊞  Desktop 2.0 — overlay (Alt + ~)",
+                            "Desktop 2.0 — шторка (Alt + ~)",
+                            "Desktop 2.0 — curtain (Alt + ~)",
                         )
                         .to_string(),
                         checked: SuiteModule::Desktop2.is_running(),
@@ -1273,8 +1273,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                         id: 3,
                         label: tr(
                             lang,
-                            "♫  Медіа Віджет — плеєр (Alt + M)",
-                            "♫  Media Widget — player (Alt + M)",
+                            "Медіа віджет — плеєр (Alt + M)",
+                            "Media widget — player (Alt + M)",
                         )
                         .to_string(),
                         checked: SuiteModule::Widget.is_running(),
@@ -1283,8 +1283,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                         id: 4,
                         label: tr(
                             lang,
-                            "◈  Control Center — панель (Alt + S)",
-                            "◈  Control Centre — panel (Alt + S)",
+                            "Control Center — панель (Alt + S)",
+                            "Control Centre — panel (Alt + S)",
                         )
                         .to_string(),
                         checked: SuiteModule::Dashboard.is_running(),
@@ -1294,8 +1294,8 @@ unsafe extern "system" fn launcher_wnd_proc(
                         id: 9,
                         label: tr(
                             lang,
-                            "✕  Повністю вийти з Aether Suite",
-                            "✕  Quit Aether Suite",
+                            "Вийти з Aether Suite",
+                            "Quit Aether Suite",
                         )
                         .to_string(),
                         checked: false,

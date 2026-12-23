@@ -14,6 +14,7 @@ use crate::modules::widget::viewmodel::format_time;
 use crate::modules::widget::window::WidgetApp;
 use crate::suite_ipc::is_suite_autostart_enabled;
 use crate::theme::SuiteTheme;
+use crate::ui_icons::{draw_line_icon, LineIcon};
 use crate::win_utils::scale;
 
 pub fn build_tray_icon() -> Option<HICON> {
@@ -436,19 +437,25 @@ impl WidgetApp {
                         g.fill_path(&ob, &op);
                         g.draw_path(&open, &op);
                     }
-                    let emoji = if vp <= 0 { "🔇" } else { "🔊" };
+                    let ico_sz = self.s(14.0);
                     let ico_r = RectI::new(
-                        osd_r.x + self.s(6.0),
-                        osd_r.y + self.s(3.0),
-                        self.s(18.0),
-                        self.s(18.0),
+                        osd_r.x + self.s(8.0),
+                        osd_r.y + (osd_r.height - ico_sz) / 2,
+                        ico_sz,
+                        ico_sz,
                     );
-                    let fe = Font::new("Segoe UI Symbol", 8.5);
-                    let eb = SolidBrush::new(Color::WHITE);
-                    let sfc =
-                        StringFormat::new(STRING_ALIGN_CENTER, STRING_ALIGN_CENTER, true, false);
-                    g.draw_string(emoji, &fe, &eb, RectF::from_rect(ico_r), &sfc);
-                    let fv = Font::new("Segoe UI Semibold", 8.2);
+                    draw_line_icon(
+                        &g,
+                        if vp <= 0 {
+                            LineIcon::VolumeMuted
+                        } else {
+                            LineIcon::Volume
+                        },
+                        ico_r,
+                        Color::WHITE,
+                        self.vm.state.dpi,
+                    );
+                    let fv = Font::new("Consolas", 8.2);
                     let vb = SolidBrush::new(Color::WHITE);
                     let sfl =
                         StringFormat::new(STRING_ALIGN_NEAR, STRING_ALIGN_CENTER, true, false);
@@ -457,9 +464,9 @@ impl WidgetApp {
                         &fv,
                         &vb,
                         RectF::new(
-                            (ico_r.right() + self.s(3.0)) as f32,
+                            (ico_r.right() + self.s(6.0)) as f32,
                             osd_r.y as f32,
-                            (osd_r.right() - ico_r.right() - self.s(6.0)) as f32,
+                            (osd_r.right() - ico_r.right() - self.s(8.0)) as f32,
                             osd_r.height as f32,
                         ),
                         &sfl,
@@ -1090,12 +1097,7 @@ impl WidgetApp {
             let fw = ((bar.width as f64 * clamped_frac).round() as i32).max(bar.height);
             let fr = RectI::new(bar.x, bar.y, fw, bar.height);
             if let Some(fp) = GraphicsPath::round_rect(fr, rad) {
-                let fb = LinearGradientBrush::new_i(
-                    PointI::new(bar.x, bar.y),
-                    PointI::new(bar.right(), bar.y),
-                    st.theme.accent1,
-                    st.theme.accent2,
-                );
+                let fb = SolidBrush::new(st.theme.accent1);
                 g.fill_path(&fb, &fp);
             }
         }
