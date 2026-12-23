@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
@@ -27,13 +27,13 @@ use windows::Win32::UI::Shell::{
     SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gdip::{
@@ -42,7 +42,9 @@ use crate::gdip::{
     STRING_ALIGN_NEAR,
 };
 use crate::i18n::tr;
-use crate::services::ole_drop::start_ole_drag_files;
+use crate::services::ole_drop::{
+    register_file_drop_target, revoke_file_drop_target, start_ole_drag_files,
+};
 use crate::suite_ipc::{
     SuiteConfig, ACT_MODULE_QUIT, MSG_POCKET_ACTION, MSG_POCKET_RELOAD, MSG_POCKET_TOGGLE,
     MSG_SUITE_CONFIG_RELOAD, MSG_SUITE_QUIT_ALL, MSG_THEME_SYNC, MUTEX_POCKET,
@@ -68,6 +70,8 @@ const CF_HDROP_FMT: u32 = 15;
 
 const HOTKEY_ID: i32 = 9088;
 const TIMER_EDGE_POLL: usize = 1;
+const WM_APP_FILE_DRAG_ENTER: u32 = WM_APP + 70;
+const WM_APP_STRIP_FILES_DROPPED: u32 = WM_APP + 71;
 
 // ============================================================================
 // Pocket Shelf State & Liquid Glass UI
@@ -81,6 +85,9 @@ struct PocketItem {
 
 struct PocketApp {
     hwnd: HWND,
+    strip_hwnd: HWND,
+    strip_visible: bool,
+    strip_dropped: Arc<Mutex<Vec<String>>>,
     suite_cfg: SuiteConfig,
     theme: SuiteTheme,
     mon_bounds: RectI,
@@ -95,7 +102,6 @@ struct PocketApp {
     r_rows: Vec<(RectI, RectI)>, // (row_rect, remove_btn_rect)
     hover_id: i32,               // 1=close, 2=clear, 3=drag_all, 4=paste, 100+i=row, 200+i=remove
     drag_arm: Option<(i32, PointI)>, // (0=all, 1+idx=single)
-    edge_drag_since: Option<Instant>,
     tracking_mouse: bool,
     surface: Option<LayeredSurface>,
     backdrop: FrostedBackdrop,
@@ -171,7 +177,43 @@ impl PocketApp {
         }
     }
 
+    fn set_strip_visible(&mut self, show: bool) {
+        if self.strip_hwnd.0.is_null() || self.strip_visible == show {
+            return;
+        }
+        self.strip_visible = show;
+        unsafe {
+            if show {
+                let sh = (self.work_area.height - 80).max(120);
+                let sx = self.mon_bounds.x;
+                let sy = self.work_area.top() + 40;
+                let sw = 8;
+                if let Some(surf) = LayeredSurface::new(sw, sh) {
+                    if let Some(g) = surf.graphics() {
+                        g.clear_transparent_and_setup();
+                        let b = SolidBrush::new(Color::argb(1, 0, 0, 0));
+                        g.fill_rect_i(&b, RectI::new(0, 0, sw, sh));
+                    }
+                    surf.present(self.strip_hwnd, sx, sy, 255);
+                }
+                let _ = SetWindowPos(
+                    self.strip_hwnd,
+                    HWND_TOPMOST,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(self.strip_hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.strip_hwnd, SW_HIDE);
+            }
+        }
+    }
+
     fn open_shelf(&mut self) {
+        self.set_strip_visible(false);
         if !self.suite_cfg.enable_pocket
             || is_fullscreen_game_or_video_active(self.hwnd, self.hwnd, self.mon_bounds)
         {
@@ -684,32 +726,63 @@ unsafe extern "system" fn pocket_wnd_proc(
             if wparam.0 == TIMER_EDGE_POLL {
                 with_app(|app| {
                     if !app.suite_cfg.enable_pocket || app.is_open {
-                        app.edge_drag_since = None;
+                        app.set_strip_visible(false);
                         return;
                     }
                     let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
                     if !lbtn_down {
-                        app.edge_drag_since = None;
+                        app.set_strip_visible(false);
                         return;
                     }
+                    // Arm the invisible 8px OLE `IDropTarget` edge strip ONLY while LMB is held
+                    // near the left screen edge. Plain mouse drags / window snaps never trigger
+                    // `IDropTarget::DragEnter(CF_HDROP)` — only genuine file drags open Pocket!
                     let cur = cursor_pos();
-                    let near_left = cur.x <= app.mon_bounds.x + 8
-                        && cur.y >= app.work_area.top() + 80
-                        && cur.y <= app.work_area.bottom() - 80;
-                    if near_left {
-                        match app.edge_drag_since {
-                            Some(ts) if ts.elapsed().as_millis() >= 220 => {
-                                app.edge_drag_since = None;
-                                app.open_shelf();
-                            }
-                            None => app.edge_drag_since = Some(Instant::now()),
-                            _ => {}
-                        }
+                    let near_left = cur.x <= app.mon_bounds.x + 28
+                        && cur.y >= app.work_area.top() + 40
+                        && cur.y <= app.work_area.bottom() - 40;
+                    if near_left
+                        && !is_fullscreen_game_or_video_active(
+                            app.hwnd,
+                            app.strip_hwnd,
+                            app.mon_bounds,
+                        )
+                    {
+                        app.set_strip_visible(true);
                     } else {
-                        app.edge_drag_since = None;
+                        app.set_strip_visible(false);
                     }
                 });
             }
+            return LRESULT(0);
+        }
+        WM_APP_FILE_DRAG_ENTER => {
+            with_app(|app| {
+                app.set_strip_visible(false);
+                if app.suite_cfg.enable_pocket && !app.is_open {
+                    app.open_shelf();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_STRIP_FILES_DROPPED => {
+            with_app(|app| {
+                app.set_strip_visible(false);
+                let dropped: Vec<String> = app
+                    .strip_dropped
+                    .lock()
+                    .ok()
+                    .map(|mut v| v.drain(..).collect())
+                    .unwrap_or_default();
+                for p in dropped {
+                    app.add_file(p);
+                }
+                if app.is_open {
+                    app.render();
+                } else {
+                    app.open_shelf();
+                }
+            });
             return LRESULT(0);
         }
         WM_DROPFILES => {
@@ -868,6 +941,13 @@ unsafe extern "system" fn pocket_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_EDGE_POLL);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            with_app(|app| {
+                if !app.strip_hwnd.0.is_null() {
+                    revoke_file_drop_target(app.strip_hwnd);
+                    let _ = DestroyWindow(app.strip_hwnd);
+                    app.strip_hwnd = HWND::default();
+                }
+            });
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -905,6 +985,15 @@ unsafe extern "system" fn pocket_wnd_proc(
             }
         }
     }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn strip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -963,6 +1052,41 @@ pub fn run() {
         apply_window_blur(hwnd, false, false, 0);
         let _ = ShowWindow(hwnd, SW_HIDE);
 
+        let strip_cls = to_wide("AetherPocketEdgeStripClass");
+        let strip_wc = WNDCLASSW {
+            lpfnWndProc: Some(strip_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(strip_cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&strip_wc);
+        let strip_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            PCWSTR(strip_cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            mon.bounds.x,
+            mon.work_area.top() + 40,
+            8,
+            (mon.work_area.height - 80).max(120),
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        let strip_dropped: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if !strip_hwnd.0.is_null() {
+            let _ = ShowWindow(strip_hwnd, SW_HIDE);
+            let _ = register_file_drop_target(
+                strip_hwnd,
+                hwnd,
+                WM_APP_FILE_DRAG_ENTER,
+                WM_APP_STRIP_FILES_DROPPED,
+                Arc::clone(&strip_dropped),
+            );
+        }
+
         let hk = suite_cfg.hotkey_pocket;
         if hk.vk != 0 {
             let _ = RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(hk.mods), hk.vk);
@@ -970,6 +1094,9 @@ pub fn run() {
 
         let app = PocketApp {
             hwnd,
+            strip_hwnd,
+            strip_visible: false,
+            strip_dropped,
             suite_cfg,
             theme: load_active_theme(),
             mon_bounds: mon.bounds,
@@ -984,14 +1111,13 @@ pub fn run() {
             r_rows: Vec::new(),
             hover_id: 0,
             drag_arm: None,
-            edge_drag_since: None,
             tracking_mouse: false,
             surface: None,
             backdrop: FrostedBackdrop::new(),
         };
 
         APP.with(|c| *c.borrow_mut() = Some(app));
-        let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 130, None);
+        let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 80, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

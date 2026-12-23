@@ -355,6 +355,8 @@ pub struct FrostedBackdrop {
     w: i32,
     h: i32,
     raw_bgra: Vec<u32>,
+    blur_buf: Vec<u32>,
+    blur_tmp: Vec<u32>,
     blurred_bmp: Option<Bitmap>,
     last_radius: i32,
 }
@@ -372,6 +374,8 @@ impl FrostedBackdrop {
             w: 0,
             h: 0,
             raw_bgra: Vec::new(),
+            blur_buf: Vec::new(),
+            blur_tmp: Vec::new(),
             blurred_bmp: None,
             last_radius: -1,
         }
@@ -385,6 +389,10 @@ impl FrostedBackdrop {
     pub fn clear(&mut self) {
         self.raw_bgra.clear();
         self.raw_bgra.shrink_to_fit();
+        self.blur_buf.clear();
+        self.blur_buf.shrink_to_fit();
+        self.blur_tmp.clear();
+        self.blur_tmp.shrink_to_fit();
         self.blurred_bmp = None;
         self.w = 0;
         self.h = 0;
@@ -477,14 +485,18 @@ impl FrostedBackdrop {
 
         let w = self.w as usize;
         let h = self.h as usize;
-        let mut buf = self.raw_bgra.clone();
-        let mut tmp = vec![0u32; w * h];
+        let len = w * h;
+        self.blur_buf.clear();
+        self.blur_buf.extend_from_slice(&self.raw_bgra);
+        self.blur_tmp.resize(len, 0);
+        let buf = &mut self.blur_buf;
+        let tmp = &mut self.blur_tmp;
         let r = radius as usize;
         let div = (2 * r + 1) as i32;
         // Fixed-point 16-bit reciprocal eliminates slow integer division in inner pixel loops (~3x faster).
         let inv_div = ((1i32 << 16) + div / 2) / div;
 
-        for _ in 0..3 {
+        for _ in 0..2 {
             // Horizontal sliding-window box blur
             for y in 0..h {
                 let row = y * w;
@@ -554,7 +566,7 @@ impl FrostedBackdrop {
         }
 
         // Subtle vibrancy lift (+14% saturation) using shift instead of division
-        for px in &mut buf {
+        for px in buf.iter_mut() {
             let r = ((*px >> 16) & 0xFF) as i32;
             let g = ((*px >> 8) & 0xFF) as i32;
             let b = (*px & 0xFF) as i32;
@@ -565,7 +577,7 @@ impl FrostedBackdrop {
             *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
         }
 
-        self.blurred_bmp = Bitmap::from_pargb_slice(self.w, self.h, &buf);
+        self.blurred_bmp = Bitmap::from_pargb_slice(self.w, self.h, &self.blur_buf);
         self.last_radius = radius;
         self.blurred_bmp.as_ref()
     }

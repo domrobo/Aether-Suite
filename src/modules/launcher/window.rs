@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -34,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
-use crate::core::render_cache::StaticLayerCache;
+use crate::core::render_cache::PixelLayerCache;
 use crate::ecosystem::{
     check_github_release, cleanup_old_update_binary, download_and_apply_update, ReleaseInfo,
     APP_VERSION,
@@ -86,6 +87,8 @@ const TIMER_STATUS_POLL: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
 const TIMER_ANIM: usize = 3;
 const TIMER_THEME_BROADCAST: usize = 4;
+const TIMER_SLIDER_COMMIT: usize = 5;
+const TIMER_DRAG_RENDER: usize = 6;
 const WM_APP_TRAY: u32 = WM_APP + 40;
 const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
 
@@ -142,15 +145,21 @@ pub(super) struct LauncherApp {
     pub(super) tracking_mouse: bool,
 
     pub(super) surface: Option<LayeredSurface>,
-    pub(super) shell_cache: StaticLayerCache<LauncherShellKey>,
-    pub(super) shell_pixels: Option<Vec<u32>>,
-    pub(super) shell_pixels_key: Option<LauncherShellKey>,
+    pub(super) shell_cache: PixelLayerCache<LauncherShellKey>,
     pub(super) cached_monitors: Vec<MonitorInfo>,
     pub(super) cached_auto_swatches: (Color, Color),
     pub(super) backdrop: FrostedBackdrop,
     pub(super) backdrop_rev: u64,
     pub(super) anim: LauncherAnim,
     pub(super) anim_timer_on: bool,
+    pub(super) last_drag_render: Instant,
+    pub(super) drag_render_pending: bool,
+    pub(super) pending_save_suite: bool,
+    pub(super) pending_save_veil: bool,
+    pub(super) pending_save_widget: bool,
+    pub(super) pending_bcast_suite: bool,
+    pub(super) pending_bcast_d2: bool,
+    pub(super) pending_bcast_widget: bool,
     pub(super) _tray: Option<TrayIcon>,
 
     suite_store: JsonFileStore<SuiteConfig>,
@@ -352,12 +361,11 @@ impl LauncherApp {
             self.vm.state.suite_cfg.launcher_blur_strength,
             Some((card, self.s(14.0))),
         );
-        if self.vm.state.suite_cfg.launcher_surface_mode != 2 {
-            self.backdrop.clear();
-        } else if !self.backdrop.has_capture() {
+        // Keep existing backdrop cached while Launcher is open so rapidly toggling between
+        // Opaque / Translucent / Blur is instant with zero window hide/flash or re-capture!
+        if self.vm.state.suite_cfg.launcher_surface_mode == 2 && !self.backdrop.has_capture() {
             let mon = self.current_monitor_bounds();
             if self.is_shown_on_screen() {
-                // Temporarily hide for 1 DWM frame so GetDC captures clean desktop behind Launcher
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     let _ = DwmFlush();
@@ -370,6 +378,52 @@ impl LauncherApp {
             } else {
                 self.backdrop.capture_monitor(mon);
                 self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            }
+        }
+    }
+
+    fn flush_deferred_slider_commits(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SLIDER_COMMIT);
+        }
+        if self.pending_save_suite {
+            self.pending_save_suite = false;
+            self.suite_store.save(&self.vm.state.suite_cfg);
+        }
+        if self.pending_save_veil {
+            self.pending_save_veil = false;
+            self.veil_store.save(&self.vm.state.veil_cfg);
+        }
+        if self.pending_save_widget {
+            self.pending_save_widget = false;
+            self.widget_store.save(&self.vm.state.widget_cfg);
+        }
+        if self.pending_bcast_suite {
+            self.pending_bcast_suite = false;
+            broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+        }
+        if self.pending_bcast_d2 {
+            self.pending_bcast_d2 = false;
+            broadcast_msg(MSG_DESKTOP2_RELOAD, 0);
+        }
+        if self.pending_bcast_widget {
+            self.pending_bcast_widget = false;
+            broadcast_msg(MSG_WIDGET_RELOAD, 0);
+        }
+    }
+
+    fn request_throttled_drag_render(&mut self) {
+        if self.last_drag_render.elapsed() >= Duration::from_millis(28) {
+            self.last_drag_render = Instant::now();
+            self.drag_render_pending = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DRAG_RENDER);
+            }
+            self.render();
+        } else if !self.drag_render_pending {
+            self.drag_render_pending = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_DRAG_RENDER, 30, None);
             }
         }
     }
@@ -397,17 +451,34 @@ impl LauncherApp {
     fn execute_effects(&mut self, effects: Vec<LauncherEffect>) {
         let mut need_render = false;
         let mut pending_toast: Option<(String, bool)> = None;
+        let is_slider_drag = !matches!(self.drag_slider, DragSlider::None);
+        let mut schedule_slider_commit = false;
 
         for effect in effects {
             match effect {
                 LauncherEffect::SaveSuiteConfig => {
-                    self.suite_store.save(&self.vm.state.suite_cfg);
+                    if is_slider_drag {
+                        self.pending_save_suite = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        self.suite_store.save(&self.vm.state.suite_cfg);
+                    }
                 }
                 LauncherEffect::SaveVeilConfig => {
-                    self.veil_store.save(&self.vm.state.veil_cfg);
+                    if is_slider_drag {
+                        self.pending_save_veil = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        self.veil_store.save(&self.vm.state.veil_cfg);
+                    }
                 }
                 LauncherEffect::SaveWidgetConfig => {
-                    self.widget_store.save(&self.vm.state.widget_cfg);
+                    if is_slider_drag {
+                        self.pending_save_widget = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        self.widget_store.save(&self.vm.state.widget_cfg);
+                    }
                 }
                 LauncherEffect::SaveDashboardConfig => {
                     self.dash_store.save(&self.vm.state.dash_cfg);
@@ -433,19 +504,36 @@ impl LauncherApp {
                     self.apply_hotkey_registration();
                 }
                 LauncherEffect::ApplyBlurNow => {
-                    self.apply_blur_now();
+                    if !is_slider_drag {
+                        self.apply_blur_now();
+                    }
                 }
                 LauncherEffect::BroadcastSuiteConfigReload => {
-                    broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                    if is_slider_drag {
+                        self.pending_bcast_suite = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        broadcast_msg(MSG_SUITE_CONFIG_RELOAD, 0);
+                    }
                 }
                 LauncherEffect::BroadcastSuiteReloadAll => {
                     broadcast_suite_reload_all();
                 }
                 LauncherEffect::BroadcastDesktop2Reload => {
-                    broadcast_msg(MSG_DESKTOP2_RELOAD, 0);
+                    if is_slider_drag {
+                        self.pending_bcast_d2 = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        broadcast_msg(MSG_DESKTOP2_RELOAD, 0);
+                    }
                 }
                 LauncherEffect::BroadcastWidgetReload => {
-                    broadcast_msg(MSG_WIDGET_RELOAD, 0);
+                    if is_slider_drag {
+                        self.pending_bcast_widget = true;
+                        schedule_slider_commit = true;
+                    } else {
+                        broadcast_msg(MSG_WIDGET_RELOAD, 0);
+                    }
                 }
                 LauncherEffect::BroadcastDashboardReload => {
                     broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
@@ -466,11 +554,21 @@ impl LauncherApp {
             }
         }
 
+        if schedule_slider_commit {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_SLIDER_COMMIT, 140, None);
+            }
+        }
+
         if let Some((msg, is_err)) = pending_toast {
             self.show_toast(msg, is_err);
         } else if need_render && self.is_visible {
-            self.render();
-            self.sync_anim_timer();
+            if is_slider_drag {
+                self.request_throttled_drag_render();
+            } else {
+                self.render();
+                self.sync_anim_timer();
+            }
         }
     }
 
@@ -664,11 +762,12 @@ impl LauncherApp {
         self.sync_anim_timer();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_STATUS_POLL);
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_RENDER);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.flush_deferred_slider_commits();
+        self.drag_render_pending = false;
         self.surface = None;
-        self.shell_pixels = None;
-        self.shell_pixels_key = None;
         self.shell_cache.clear();
         self.backdrop.clear();
     }
@@ -1279,6 +1378,17 @@ unsafe extern "system" fn launcher_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_THEME_BROADCAST);
                     broadcast_theme_sync();
                 }
+                TIMER_SLIDER_COMMIT => {
+                    app.flush_deferred_slider_commits();
+                }
+                TIMER_DRAG_RENDER => {
+                    let _ = KillTimer(hwnd, TIMER_DRAG_RENDER);
+                    app.drag_render_pending = false;
+                    app.last_drag_render = Instant::now();
+                    if app.is_visible {
+                        app.render();
+                    }
+                }
                 _ => {}
             });
             return LRESULT(0);
@@ -1426,7 +1536,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     if app.vm.state.suite_cfg.launcher_surface_mode == 2 {
-                        app.render();
+                        app.request_throttled_drag_render();
                     }
                     return;
                 }
@@ -1487,8 +1597,20 @@ unsafe extern "system" fn launcher_wnd_proc(
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
             with_app(|app| {
+                let was_dragging = app.dragging_win || !matches!(app.drag_slider, DragSlider::None);
                 app.dragging_win = false;
                 app.drag_slider = DragSlider::None;
+                if was_dragging {
+                    app.flush_deferred_slider_commits();
+                    if app.drag_render_pending {
+                        let _ = KillTimer(hwnd, TIMER_DRAG_RENDER);
+                        app.drag_render_pending = false;
+                        app.last_drag_render = Instant::now();
+                        if app.is_visible {
+                            app.render();
+                        }
+                    }
+                }
             });
             return LRESULT(0);
         }
@@ -1554,8 +1676,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                 app.width = app.card_w + app.pad * 2;
                 app.height = app.card_h + app.pad * 2;
                 app.surface = None;
-                app.shell_pixels = None;
-                app.shell_pixels_key = None;
+                app.shell_cache.clear();
                 app.refresh_cached_meta();
                 app.apply_blur_now();
                 if app.is_visible {
@@ -1815,9 +1936,7 @@ pub fn run_launcher(start_minimized: bool) {
             drag_orig_pos: PointI::default(),
             tracking_mouse: false,
             surface: None,
-            shell_cache: StaticLayerCache::new(),
-            shell_pixels: None,
-            shell_pixels_key: None,
+            shell_cache: PixelLayerCache::new(),
             cached_monitors: enumerate_monitors(),
             cached_auto_swatches: {
                 let live = load_all_themes_with_adaptive();
@@ -1830,6 +1949,14 @@ pub fn run_launcher(start_minimized: bool) {
             backdrop_rev: 0,
             anim: LauncherAnim::new(),
             anim_timer_on: false,
+            last_drag_render: Instant::now(),
+            drag_render_pending: false,
+            pending_save_suite: false,
+            pending_save_veil: false,
+            pending_save_widget: false,
+            pending_bcast_suite: false,
+            pending_bcast_d2: false,
+            pending_bcast_widget: false,
             _tray: tray,
             suite_store,
             veil_store,

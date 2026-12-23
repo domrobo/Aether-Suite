@@ -204,79 +204,74 @@ impl LauncherApp {
         let h = self.height;
 
         // Rebuild static Discord/Antigravity window shell ONLY when chrome/theme/blur changes.
-        if self.shell_pixels_key != Some(shell_key) || self.shell_pixels.is_none() {
-            if let Some(shell_bmp) = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
-                // Crisp multi-layer ambient drop shadow
-                for i in (1..=5).rev() {
-                    let sp = scale(i as f32 * 2.5, dpi);
-                    let sr = RectI::new(
-                        card.x - sp / 2,
-                        card.y + scale(i as f32 * 1.3, dpi),
-                        card.width + sp,
-                        card.height + sp / 2,
-                    );
-                    if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
-                        let sb = SolidBrush::new(Color::argb(22, 0, 0, 0));
-                        sg.fill_path(&sb, &p);
-                    }
+        let shell_surf = self.shell_cache.get_or_rebuild(shell_key, w, h, |sg| {
+            // Crisp multi-layer ambient drop shadow
+            for i in (1..=5).rev() {
+                let sp = scale(i as f32 * 2.5, dpi);
+                let sr = RectI::new(
+                    card.x - sp / 2,
+                    card.y + scale(i as f32 * 1.3, dpi),
+                    card.width + sp,
+                    card.height + sp / 2,
+                );
+                if let Some(p) = GraphicsPath::round_rect(sr, rad + sp / 2) {
+                    let sb = SolidBrush::new(Color::argb(22, 0, 0, 0));
+                    sg.fill_path(&sb, &p);
                 }
-
-                if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
-                    sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
-
-                    if blur_on && blur_strength > 0 {
-                        let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
-                        let raw_blur = ((blur_strength as u32 * 220) / 100).clamp(1, 220) as u8;
-                        // High frost coverage (0.80..0.98) prevents sharp unblurred lines from bleeding through
-                        let frost_alpha = 0.80 + (blur_strength as f32 / 100.0) * 0.18;
-                        let _ = backdrop_ref.draw_aligned_alpha(
-                            sg,
-                            card,
-                            screen_card,
-                            raw_blur,
-                            frost_alpha,
-                        );
-                    }
-
-                    let pal = LauncherPalette::from_theme(&th_s, surface_mode);
-
-                    // Right content surface (matte elevated canvas)
-                    let content_bg = SolidBrush::new(pal.content_bg);
-                    sg.fill_rect_i(&content_bg, card);
-
-                    // Full-height left sidebar surface (deeper charcoal step — Discord / Antigravity split)
-                    let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
-                    let sb_bg = SolidBrush::new(pal.sidebar_bg);
-                    sg.fill_rect_i(&sb_bg, sb_rect);
-
-                    // Ultra-subtle hairline dividers (sidebar | content, and right topbar bottom)
-                    let div_pen = Pen::new(pal.divider, 1.0);
-                    sg.draw_line(
-                        &div_pen,
-                        (card.x + sidebar_w) as f32,
-                        card.y as f32,
-                        (card.x + sidebar_w) as f32,
-                        card.bottom() as f32,
-                    );
-                    sg.draw_line(
-                        &div_pen,
-                        (card.x + sidebar_w) as f32,
-                        (card.y + topbar_h) as f32,
-                        card.right() as f32,
-                        (card.y + topbar_h) as f32,
-                    );
-
-                    sg.reset_clip();
-
-                    // Crisp 1px matte outer frame
-                    let border_pen = Pen::new(pal.outer_border, 1.0);
-                    sg.draw_path(&border_pen, &card_path);
-                }
-            }) {
-                self.shell_pixels = shell_bmp.copy_pargb_pixels();
-                self.shell_pixels_key = Some(shell_key);
             }
-        }
+
+            if let Some(card_path) = GraphicsPath::round_rect(card, rad) {
+                sg.set_clip_path(&card_path, COMBINE_MODE_REPLACE);
+
+                if blur_on && blur_strength > 0 {
+                    let screen_card = RectI::new(blur_x, blur_y, card.width, card.height);
+                    let raw_blur = ((blur_strength as u32 * 220) / 100).clamp(1, 220) as u8;
+                    // High frost coverage (0.80..0.98) prevents sharp unblurred lines from bleeding through
+                    let frost_alpha = 0.80 + (blur_strength as f32 / 100.0) * 0.18;
+                    let _ = backdrop_ref.draw_aligned_alpha(
+                        sg,
+                        card,
+                        screen_card,
+                        raw_blur,
+                        frost_alpha,
+                    );
+                }
+
+                let pal = LauncherPalette::from_theme(&th_s, surface_mode);
+
+                // Right content surface (matte elevated canvas)
+                let content_bg = SolidBrush::new(pal.content_bg);
+                sg.fill_rect_i(&content_bg, card);
+
+                // Full-height left sidebar surface (deeper charcoal step — Discord / Antigravity split)
+                let sb_rect = RectI::new(card.x, card.y, sidebar_w, card.height);
+                let sb_bg = SolidBrush::new(pal.sidebar_bg);
+                sg.fill_rect_i(&sb_bg, sb_rect);
+
+                // Ultra-subtle hairline dividers (sidebar | content, and right topbar bottom)
+                let div_pen = Pen::new(pal.divider, 1.0);
+                sg.draw_line(
+                    &div_pen,
+                    (card.x + sidebar_w) as f32,
+                    card.y as f32,
+                    (card.x + sidebar_w) as f32,
+                    card.bottom() as f32,
+                );
+                sg.draw_line(
+                    &div_pen,
+                    (card.x + sidebar_w) as f32,
+                    (card.y + topbar_h) as f32,
+                    card.right() as f32,
+                    (card.y + topbar_h) as f32,
+                );
+
+                sg.reset_clip();
+
+                // Crisp 1px matte outer frame
+                let border_pen = Pen::new(pal.outer_border, 1.0);
+                sg.draw_path(&border_pen, &card_path);
+            }
+        });
 
         let Some(mut surf) = self.surface.take() else {
             return;
@@ -284,8 +279,8 @@ impl LauncherApp {
 
         self.hit_zones.clear();
 
-        if let Some(ref px) = self.shell_pixels {
-            surf.copy_from_pargb(px);
+        if let Some(shell) = shell_surf {
+            surf.copy_from_surface(shell);
         } else {
             surf.clear_transparent();
         }
