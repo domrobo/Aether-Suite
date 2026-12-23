@@ -10,6 +10,8 @@
 //! - Firefox / Zen / Floorp (`chrome/aether-sync.css` + idempotent `@import` + `user.js`)
 
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use windows::core::PCWSTR;
@@ -934,14 +936,79 @@ pub fn apply_theme_ecosystem_sync(
     sum
 }
 
-/// Spawns a detached background thread to run enabled ecosystem sync targets without blocking UI.
+struct PendingEcosystemSync {
+    theme: SuiteTheme,
+    targets: EcosystemSyncTargets,
+    due_at: Instant,
+}
+
+struct EcosystemSyncQueue {
+    state: Mutex<Option<PendingEcosystemSync>>,
+    cv: Condvar,
+}
+
+/// Debounce window for rapid theme clicking so DWM / Explorer / VS Code / Discord
+/// are only notified ONCE after the user finishes picking a theme.
+const ECOSYSTEM_SYNC_DEBOUNCE: Duration = Duration::from_millis(450);
+
+fn ecosystem_sync_queue() -> &'static EcosystemSyncQueue {
+    static QUEUE: OnceLock<EcosystemSyncQueue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let q = EcosystemSyncQueue {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("aether-theme-sync".to_string())
+            .spawn(move || {
+                let q_ref = QUEUE.get().expect("ecosystem sync queue initialized");
+                let mut last_applied: Option<(SuiteTheme, EcosystemSyncTargets)> = None;
+                let mut guard = q_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let Some(pending) = guard.as_ref() else {
+                        guard = q_ref.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now < pending.due_at {
+                        let wait_for = pending.due_at.saturating_duration_since(now);
+                        let (g, _) = q_ref
+                            .cv
+                            .wait_timeout(guard, wait_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                        continue;
+                    }
+                    let job = guard.take().expect("pending sync checked above");
+                    drop(guard);
+
+                    let key = (job.theme.clone(), job.targets);
+                    if last_applied.as_ref() != Some(&key) {
+                        let _ = apply_theme_ecosystem_sync(&job.theme, job.targets);
+                        last_applied = Some(key);
+                    }
+
+                    guard = q_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            });
+        q
+    })
+}
+
+/// Schedules a coalesced, debounced background sync for enabled ecosystem targets without blocking UI.
+/// Rapidly switching themes resets the 450ms timer and runs DWM/file sync only once for the final theme.
 pub fn spawn_theme_ecosystem_sync(theme: SuiteTheme, targets: EcosystemSyncTargets) {
     if !targets.any() {
         return;
     }
-    std::thread::spawn(move || {
-        let _ = apply_theme_ecosystem_sync(&theme, targets);
+    let q = ecosystem_sync_queue();
+    let mut guard = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(PendingEcosystemSync {
+        theme,
+        targets,
+        due_at: Instant::now() + ECOSYSTEM_SYNC_DEBOUNCE,
     });
+    q.cv.notify_one();
 }
 
 #[cfg(test)]

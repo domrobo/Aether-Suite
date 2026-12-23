@@ -874,7 +874,11 @@ unsafe extern "system" fn pocket_wnd_proc(
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
             if thm != 0 && msg == thm {
                 with_app(|app| {
-                    app.theme = load_active_theme();
+                    let next = load_active_theme();
+                    if next == app.theme {
+                        return;
+                    }
+                    app.theme = next;
                     if app.is_open {
                         app.render();
                     }

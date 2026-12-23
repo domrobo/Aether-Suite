@@ -528,7 +528,11 @@ impl LauncherViewModel {
                 ]
             }
             LauncherCmd::SelectTheme(idx) => {
-                self.state.dash_cfg.theme_index = idx.min(5);
+                let next = idx.min(5);
+                if self.state.dash_cfg.theme_index == next {
+                    return Vec::new();
+                }
+                self.state.dash_cfg.theme_index = next;
                 let msg = tr(
                     self.state.lang(),
                     "Тему синхронізовано на всіх віджетах",
@@ -538,7 +542,6 @@ impl LauncherViewModel {
                 let mut fx = vec![
                     LauncherEffect::SaveDashboardConfig,
                     LauncherEffect::ReloadActiveTheme,
-                    LauncherEffect::BroadcastDashboardReload,
                     LauncherEffect::BroadcastThemeSync,
                 ];
                 let targets = EcosystemSyncTargets::from_suite_cfg(&self.state.suite_cfg);

@@ -55,7 +55,8 @@ use crate::suite_ipc::{
     MSG_WIDGET_ACTION, MSG_WIDGET_RELOAD, MSG_WIDGET_TOGGLE, MUTEX_LAUNCHER,
 };
 use crate::theme::{
-    broadcast_theme_sync, load_active_theme, load_all_themes_with_adaptive, SuiteTheme,
+    broadcast_theme_sync, build_suite_themes, load_active_theme, load_adaptive_theme,
+    load_all_themes_with_adaptive, SuiteTheme,
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
@@ -82,6 +83,7 @@ const HOTKEY_TEST_ID: i32 = 9998;
 const TIMER_STATUS_POLL: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
 const TIMER_ANIM: usize = 3;
+const TIMER_THEME_BROADCAST: usize = 4;
 const WM_APP_TRAY: u32 = WM_APP + 40;
 const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
 
@@ -377,12 +379,18 @@ impl LauncherApp {
                     self.reload_sub_configs();
                 }
                 LauncherEffect::ReloadActiveTheme => {
-                    self.theme = load_active_theme();
-                    let live = load_all_themes_with_adaptive();
-                    self.cached_auto_swatches = (
-                        live[0].swatch_color,
-                        SuiteTheme::with_alpha(live[0].accent2, 255),
-                    );
+                    let idx = self.vm.state.dash_cfg.theme_index.min(5);
+                    if idx == 0 {
+                        let live = load_all_themes_with_adaptive();
+                        self.cached_auto_swatches = (
+                            live[0].swatch_color,
+                            SuiteTheme::with_alpha(live[0].accent2, 255),
+                        );
+                        self.theme = live[0].clone();
+                    } else {
+                        let presets = build_suite_themes();
+                        self.theme = presets[idx].clone();
+                    }
                 }
                 LauncherEffect::ApplyHotkeyRegistration => {
                     self.apply_hotkey_registration();
@@ -405,9 +413,10 @@ impl LauncherApp {
                 LauncherEffect::BroadcastDashboardReload => {
                     broadcast_msg(MSG_DASHBOARD_RELOAD, 0);
                 }
-                LauncherEffect::BroadcastThemeSync => {
-                    broadcast_theme_sync();
-                }
+                LauncherEffect::BroadcastThemeSync => unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_THEME_BROADCAST);
+                    let _ = SetTimer(self.hwnd, TIMER_THEME_BROADCAST, 120, None);
+                },
                 LauncherEffect::SyncEcosystem(targets) => {
                     spawn_theme_ecosystem_sync(self.theme.clone(), targets);
                 }
@@ -1188,6 +1197,10 @@ unsafe extern "system" fn launcher_wnd_proc(
                         app.sync_anim_timer();
                     }
                 }
+                TIMER_THEME_BROADCAST => {
+                    let _ = KillTimer(hwnd, TIMER_THEME_BROADCAST);
+                    broadcast_theme_sync();
+                }
                 _ => {}
             });
             return LRESULT(0);
@@ -1524,10 +1537,22 @@ unsafe extern "system" fn launcher_wnd_proc(
                     let mut dash_cfg = app.dash_store.load();
                     dash_cfg.theme_index = dash_cfg.theme_index.min(5);
                     dash_cfg.normalize_blocks();
+                    let next_theme = if dash_cfg.theme_index == 0 {
+                        let adaptive = load_adaptive_theme()
+                            .unwrap_or_else(|| build_suite_themes()[0].clone());
+                        app.cached_auto_swatches = (
+                            adaptive.swatch_color,
+                            SuiteTheme::with_alpha(adaptive.accent2, 255),
+                        );
+                        adaptive
+                    } else {
+                        build_suite_themes()[dash_cfg.theme_index].clone()
+                    };
+                    let changed = dash_cfg.theme_index != app.vm.state.dash_cfg.theme_index
+                        || next_theme != app.theme;
                     app.vm.state.dash_cfg = dash_cfg;
-                    app.theme = load_active_theme();
-                    app.refresh_cached_meta();
-                    if app.is_shown_on_screen() {
+                    app.theme = next_theme;
+                    if changed && app.is_shown_on_screen() {
                         app.render();
                     }
                 });

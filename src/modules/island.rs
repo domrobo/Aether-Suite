@@ -633,7 +633,11 @@ unsafe extern "system" fn island_wnd_proc(
 
             if thm != 0 && msg == thm {
                 with_app(|app| {
-                    app.theme = load_active_theme();
+                    let next = load_active_theme();
+                    if next == app.theme {
+                        return;
+                    }
+                    app.theme = next;
                     if app.visible {
                         app.render();
                     }

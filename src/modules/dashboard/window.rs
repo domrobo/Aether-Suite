@@ -76,6 +76,7 @@ const TIMER_WEATHER: usize = 3;
 const TIMER_WE_POLL: usize = 4;
 const TIMER_WP_DEBOUNCE: usize = 5;
 const TIMER_GAUGE_ANIM: usize = 6;
+const TIMER_THEME_BROADCAST: usize = 7;
 const TIMER_CORNER_DWELL: usize = 10;
 
 const WM_APP_TRAY: u32 = WM_APP + 40;
@@ -174,7 +175,10 @@ impl DashApp {
                     self.cfg_repo.save(&self.vm.state.cfg);
                 }
                 DashEffect::BroadcastThemeSync => {
-                    broadcast_theme_sync();
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_THEME_BROADCAST);
+                        let _ = SetTimer(self.hwnd, TIMER_THEME_BROADCAST, 120, None);
+                    }
                     let targets = EcosystemSyncTargets::from_suite_cfg(&self.vm.state.suite_cfg);
                     if targets.any() {
                         spawn_theme_ecosystem_sync(self.vm.state.current_theme(), targets);
@@ -761,6 +765,10 @@ unsafe extern "system" fn dash_wnd_proc(
                     app.spawn_wallpaper_sync();
                 }
                 TIMER_GAUGE_ANIM => app.step_gauge_anim(),
+                TIMER_THEME_BROADCAST => {
+                    let _ = KillTimer(hwnd, TIMER_THEME_BROADCAST);
+                    broadcast_theme_sync();
+                }
                 _ => {}
             });
             return LRESULT(0);
@@ -1091,9 +1099,13 @@ unsafe extern "system" fn dash_wnd_proc(
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
             if thm != 0 && msg == thm {
                 with_app(|app| {
-                    app.vm.state.cfg = app.cfg_repo.load();
-                    app.vm.state.themes = load_all_themes_with_adaptive().to_vec();
-                    if app.vm.state.is_open && !app.vm.state.is_animating {
+                    let next_cfg = app.cfg_repo.load();
+                    let next_themes = load_all_themes_with_adaptive().to_vec();
+                    let changed = next_cfg.theme_index != app.vm.state.cfg.theme_index
+                        || next_themes != app.vm.state.themes;
+                    app.vm.state.cfg = next_cfg;
+                    app.vm.state.themes = next_themes;
+                    if changed && app.vm.state.is_open && !app.vm.state.is_animating {
                         let ox = app.vm.state.open_x;
                         app.render_dashboard(ox);
                     }

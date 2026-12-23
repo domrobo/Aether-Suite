@@ -12,7 +12,7 @@ use crate::gdip::{Bitmap, Color};
 use crate::suite_ipc::{broadcast_msg, DashboardConfig, MSG_THEME_SYNC};
 use crate::win_utils::exe_dir;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiteTheme {
     pub name: &'static str,
     pub swatch_color: Color,

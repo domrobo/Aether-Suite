@@ -2074,14 +2074,21 @@ unsafe extern "system" fn veil_wnd_proc(
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
             if thm != 0 && msg == thm {
                 with_app(|app| {
-                    app.theme = load_active_theme();
-                    let acc = app.theme.accent1;
-                    app.sensor.bmp_hover = render_sensor_bar(
-                        app.sensor.bounds.width,
-                        app.sensor.bounds.height,
-                        SuiteTheme::with_alpha(acc, 215),
-                        340,
-                    );
+                    let next = load_active_theme();
+                    if next == app.theme {
+                        return;
+                    }
+                    let acc_changed = next.accent1 != app.theme.accent1;
+                    app.theme = next;
+                    if acc_changed {
+                        let acc = app.theme.accent1;
+                        app.sensor.bmp_hover = render_sensor_bar(
+                            app.sensor.bounds.width,
+                            app.sensor.bounds.height,
+                            SuiteTheme::with_alpha(acc, 215),
+                            340,
+                        );
+                    }
                     if app.is_open {
                         app.redraw_layered_surface(0);
                     }

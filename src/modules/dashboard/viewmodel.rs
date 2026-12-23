@@ -107,7 +107,11 @@ impl DashboardViewModel {
         match cmd {
             DashCmd::SelectTheme(idx) => {
                 let max_i = self.state.themes.len().saturating_sub(1);
-                self.state.cfg.theme_index = idx.min(max_i);
+                let next = idx.min(max_i);
+                if self.state.cfg.theme_index == next {
+                    return effects;
+                }
+                self.state.cfg.theme_index = next;
                 effects.push(DashEffect::SaveConfig);
                 effects.push(DashEffect::BroadcastThemeSync);
                 if can_draw {

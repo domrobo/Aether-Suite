@@ -371,6 +371,9 @@ impl WidgetViewModel {
                 }
             }
             WidgetCmd::ReloadTheme(theme) => {
+                if self.state.theme == theme {
+                    return effects;
+                }
                 self.state.theme = theme;
                 if self.is_visible() {
                     effects.push(WidgetEffect::Render);
