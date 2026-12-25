@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Aether Suite — Native Rust Windows 11 Widget Suite">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d101b"/>
+      <stop offset="52%" stop-color="#141126"/>
+      <stop offset="100%" stop-color="#0b131e"/>
+    </linearGradient>
+    <radialGradient id="glowAmber" cx="18%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#f5a942" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#f5a942" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#f5a942" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="84%" cy="76%" r="52%">
+      <stop offset="0%" stop-color="#9e7bff" stop-opacity="0.26"/>
+      <stop offset="58%" stop-color="#60b8ff" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#60b8ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5a942" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#a882ff" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="starGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffd98e"/>
+      <stop offset="55%" stop-color="#f5a942"/>
+      <stop offset="100%" stop-color="#c39bff"/>
+    </linearGradient>
+    <linearGradient id="emblemBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22193c"/>
+      <stop offset="100%" stop-color="#110e20"/>
+    </linearGradient>
+    <linearGradient id="pillBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="12" y="12" width="1176" height="296" rx="26"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer rounded glass card -->
+  <g clip-path="url(#cardClip)">
+    <rect x="12" y="12" width="1176" height="296" fill="url(#bg)"/>
+    <rect x="12" y="12" width="1176" height="296" fill="url(#glowAmber)"/>
+    <rect x="12" y="12" width="1176" height="296" fill="url(#glowViolet)"/>
+
+    <!-- Subtle geometric grid accents -->
+    <g stroke="#ffffff" stroke-opacity="0.04" stroke-width="1">
+      <line x1="12" y1="92" x2="1188" y2="92"/>
+      <line x1="12" y1="226" x2="1188" y2="226"/>
+      <line x1="256" y1="12" x2="256" y2="308"/>
+      <line x1="944" y1="12" x2="944" y2="308"/>
+    </g>
+
+    <!-- Top liquid glass specular sheen -->
+    <rect x="12" y="12" width="1176" height="1.5" fill="#ffffff" fill-opacity="0.22"/>
+  </g>
+
+  <!-- Crisp gradient rim -->
+  <rect x="12.75" y="12.75" width="1174.5" height="294.5" rx="25.25" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Authentic Aether Suite Emblem (left) -->
+  <g transform="translate(88, 66)">
+    <rect x="0" y="0" width="124" height="124" rx="32" fill="url(#emblemBg)" stroke="url(#rim)" stroke-width="2"/>
+    <circle cx="62" cy="62" r="46" fill="none" stroke="url(#starGrad)" stroke-width="2.2" stroke-opacity="0.55"/>
+    <polygon points="62,24 73.5,50.5 100,62 73.5,73.5 62,100 50.5,73.5 24,62 50.5,50.5" fill="url(#starGrad)"/>
+    <circle cx="62" cy="62" r="6" fill="#fff7e6"/>
+  </g>
+
+  <!-- Main Title & Subtitle -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <text x="246" y="122" font-size="56" font-weight="700" fill="#f7f9ff" letter-spacing="-0.8">Aether Suite</text>
+
+    <!-- Version badge pill next to title -->
+    <rect x="598" y="84" width="144" height="34" rx="17" fill="#f5a942" fill-opacity="0.16" stroke="#f5a942" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="670" y="106" font-size="15" font-weight="600" fill="#ffd48a" text-anchor="middle" letter-spacing="0.6">RUST v3.2.0</text>
+
+    <text x="248" y="160" font-size="21" font-weight="400" fill="#bcc5dc">
+      Native Windows 11 Liquid Glass Shell &amp; Widget Suite — Pure Rust + Direct2D
+    </text>
+    <text x="248" y="188" font-size="14.5" font-weight="400" fill="#8994b0">
+      Single ~2 MB binary  •  0% idle CPU  •  30 languages  •  Zero Electron / WebView2 / .NET
+    </text>
+  </g>
+
+  <!-- 7 Module Chips Row -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" text-anchor="middle">
+    <g transform="translate(88, 244)">
+      <rect x="0" y="0" width="134" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="67" y="21.5" fill="#e8eefc">Launcher</text>
+    </g>
+    <g transform="translate(234, 244)">
+      <rect x="0" y="0" width="146" height="34" rx="17" fill="url(#pillBg)" stroke="#f5a942" stroke-opacity="0.4"/>
+      <text x="73" y="21.5" fill="#ffd99b">Spotlight</text>
+    </g>
+    <g transform="translate(392, 244)">
+      <rect x="0" y="0" width="146" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="73" y="21.5" fill="#e8eefc">Desktop 2.0</text>
+    </g>
+    <g transform="translate(550, 244)">
+      <rect x="0" y="0" width="164" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="82" y="21.5" fill="#e8eefc">Control Center</text>
+    </g>
+    <g transform="translate(726, 244)">
+      <rect x="0" y="0" width="152" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="76" y="21.5" fill="#e8eefc">Media Widget</text>
+    </g>
+    <g transform="translate(890, 244)">
+      <rect x="0" y="0" width="110" height="34" rx="17" fill="url(#pillBg)" stroke="#a882ff" stroke-opacity="0.4"/>
+      <text x="55" y="21.5" fill="#d8c6ff">Island</text>
+    </g>
+    <g transform="translate(1012, 244)">
+      <rect x="0" y="0" width="104" height="34" rx="17" fill="url(#pillBg)" stroke="#ffffff" stroke-opacity="0.15"/>
+      <text x="52" y="21.5" fill="#e8eefc">Pocket</text>
+    </g>
+  </g>
+</svg>

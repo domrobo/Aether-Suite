@@ -48,7 +48,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::gdip::{Bitmap, Color, LayeredSurface, PointF, RectF};
-use crate::win_utils::to_wide;
+use crate::win_utils::{get_system_dpi_scale, to_wide};
 
 use super::canvas::{Brush, Canvas, RenderBackend, TextAlign, TextStyle};
 
@@ -138,10 +138,11 @@ impl D2dThreadCtx {
         self.bitmaps.clear();
     }
 
-    fn get_text_format(&mut self, style: &TextStyle<'_>) -> Option<IDWriteTextFormat> {
+    fn get_text_format(&mut self, style: &TextStyle<'_>, dpi_scale: f32) -> Option<IDWriteTextFormat> {
         let dwrite = self.dwrite.as_ref()?;
         let (base_family, weight) = resolve_font_weight(style.family);
-        let size_px = (style.size_pt * (96.0 / 72.0)).max(6.0);
+        // Match GDI+ `UnitPoint` scaling: points are 1/72 inch, scaled by physical monitor DPI (96 * dpi_scale)
+        let size_px = (style.size_pt * (96.0 / 72.0) * dpi_scale.clamp(0.5, 4.0)).max(6.0);
         let key = FormatKey {
             family: base_family.to_string(),
             weight: weight.0,
@@ -257,14 +258,20 @@ pub struct Direct2DCanvas {
     dwrite: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     round_stroke: Option<ID2D1StrokeStyle>,
+    dpi_scale: f32,
     clip_stack: Vec<ClipKind>,
     active: bool,
 }
 
 impl Direct2DCanvas {
     /// Binds the thread-local `ID2D1DCRenderTarget` to `surface`'s premultiplied DIBSection DC
-    /// and begins a Direct2D drawing session. Returns `None` if Direct2D is unavailable on this host.
+    /// and begins a Direct2D drawing session using the system DPI scale.
     pub fn try_begin(surface: &LayeredSurface, clear: bool) -> Option<Self> {
+        Self::try_begin_with_dpi(surface, clear, get_system_dpi_scale())
+    }
+
+    /// Same as `try_begin`, with an explicit monitor DPI scale factor (`1.0` = 96 DPI, `1.5` = 144 DPI).
+    pub fn try_begin_with_dpi(surface: &LayeredSurface, clear: bool, dpi_scale: f32) -> Option<Self> {
         let w = surface.width();
         let h = surface.height();
         if w <= 0 || h <= 0 || surface.hdc().is_invalid() {
@@ -297,6 +304,7 @@ impl Direct2DCanvas {
             dwrite,
             rt,
             round_stroke,
+            dpi_scale: dpi_scale.clamp(0.5, 4.0),
             clip_stack: Vec::with_capacity(8),
             active: true,
         })
@@ -699,7 +707,8 @@ impl Canvas for Direct2DCanvas {
         if text.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let Some(fmt) = D2D_CTX.with(|c| c.borrow_mut().get_text_format(style)) else {
+        let dpi = self.dpi_scale;
+        let Some(fmt) = D2D_CTX.with(|c| c.borrow_mut().get_text_format(style, dpi)) else {
             return;
         };
         let Some(b) = self.create_brush(&Brush::Solid(color)) else {
@@ -722,7 +731,8 @@ impl Canvas for Direct2DCanvas {
         if text.is_empty() {
             return (0.0, 0.0);
         }
-        let Some(fmt) = D2D_CTX.with(|c| c.borrow_mut().get_text_format(style)) else {
+        let dpi = self.dpi_scale;
+        let Some(fmt) = D2D_CTX.with(|c| c.borrow_mut().get_text_format(style, dpi)) else {
             return (0.0, 0.0);
         };
         let wide: Vec<u16> = text.encode_utf16().collect();

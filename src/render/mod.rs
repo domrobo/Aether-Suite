@@ -18,15 +18,29 @@ pub use d2d::Direct2DCanvas;
 pub use gdiplus::GdiPlusCanvas;
 
 use crate::gdip::{Bitmap, Graphics, LayeredSurface};
+use crate::win_utils::get_system_dpi_scale;
 
 /// Renders onto a persistent 32bpp premultiplied `LayeredSurface` using `Direct2DCanvas`
 /// (hardware Direct2D + DirectWrite) and automatically falls back to `GdiPlusCanvas` if
 /// Direct2D is unavailable or encounters a device-lost (`D2DERR_RECREATE_TARGET`) error.
-pub fn draw_on_surface<F>(surface: &LayeredSurface, clear: bool, mut draw_fn: F) -> RenderBackend
+pub fn draw_on_surface<F>(surface: &LayeredSurface, clear: bool, draw_fn: F) -> RenderBackend
 where
     F: FnMut(&mut dyn Canvas),
 {
-    if let Some(mut d2d) = Direct2DCanvas::try_begin(surface, clear) {
+    draw_on_surface_dpi(surface, clear, get_system_dpi_scale(), draw_fn)
+}
+
+/// Same as `draw_on_surface`, using an explicit monitor DPI scale factor (`1.0` = 96 DPI, `1.5` = 144 DPI).
+pub fn draw_on_surface_dpi<F>(
+    surface: &LayeredSurface,
+    clear: bool,
+    dpi_scale: f32,
+    mut draw_fn: F,
+) -> RenderBackend
+where
+    F: FnMut(&mut dyn Canvas),
+{
+    if let Some(mut d2d) = Direct2DCanvas::try_begin_with_dpi(surface, clear, dpi_scale) {
         draw_fn(&mut d2d);
         if d2d.finish().is_ok() {
             return RenderBackend::Direct2D;
@@ -212,5 +226,28 @@ mod tests {
             })
             .is_some());
         assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn direct2d_text_scales_proportionally_with_dpi() {
+        let surf = LayeredSurface::new(256, 96).expect("LayeredSurface::new failed");
+        let st = TextStyle::single_line("Segoe UI Semibold", 10.0, TextAlign::Near);
+        let mut sz_100 = (0.0f32, 0.0f32);
+        let mut sz_150 = (0.0f32, 0.0f32);
+
+        let b1 = draw_on_surface_dpi(&surf, true, 1.0, |c| {
+            sz_100 = c.measure_text("Aether Suite", &st, 400.0);
+        });
+        let b2 = draw_on_surface_dpi(&surf, true, 1.5, |c| {
+            sz_150 = c.measure_text("Aether Suite", &st, 400.0);
+        });
+        assert_eq!(b1, RenderBackend::Direct2D);
+        assert_eq!(b2, RenderBackend::Direct2D);
+        let ratio_w = sz_150.0 / sz_100.0.max(1.0);
+        let ratio_h = sz_150.1 / sz_100.1.max(1.0);
+        assert!(
+            (ratio_w - 1.5).abs() < 0.15 && (ratio_h - 1.5).abs() < 0.15,
+            "expected ~1.5x text scale, got w={ratio_w:.2} h={ratio_h:.2} ({sz_100:?} -> {sz_150:?})"
+        );
     }
 }
