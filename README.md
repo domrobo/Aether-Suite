@@ -1,7 +1,5 @@
-# Aether Suite
-
 <p align="center">
-  <img src="./docs/images/aether-banner.svg" alt="Aether Suite for Windows 11" width="100%"/>
+  <img src="./docs/images/aether-banner.png" alt="Aether Suite for Windows 11" width="100%"/>
 </p>
 
 <p align="center">
