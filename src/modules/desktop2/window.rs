@@ -45,7 +45,7 @@ use crate::modules::desktop2::model::{
 };
 use crate::modules::desktop2::view::render_sensor_bar;
 use crate::modules::desktop2::viewmodel::compute_renamed_path;
-use crate::quick_preview::{
+use crate::services::preview::{
     classify_target, format_size, PreviewContent, PreviewJob, PreviewResult, PreviewTarget,
     QuickLookWorker,
 };

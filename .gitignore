@@ -3,15 +3,24 @@ target/
 bin/
 dist/
 *.exe
+*.exe.old
+*.exe.new
 *.pdb
 
-# Runtime configs & local caches
+# Runtime configs, backups & local caches
 *_config.json
 adaptive_theme.json
 layout_cache.json
 baseline_positions.json
+*.corrupt.bak
+*.tmp
 icon_cache/
 themes/
 lockscreen_synced.jpg
 backup/
+
+# Editor & OS metadata
 .vscode/
+.idea/
+.DS_Store
+Thumbs.db

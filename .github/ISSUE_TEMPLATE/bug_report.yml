@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a bug, crash, visual glitch, or performance issue in Aether Suite
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected Module
+      options:
+        - Launcher & Settings Hub
+        - Aether Spotlight
+        - Desktop 2.0
+        - Aether Control Center
+        - Aether Media Widget
+        - Aether Island
+        - Aether Pocket
+        - Aether Sync 2.0 / Updater
+        - Multiple / General
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Aether Suite Version
+      placeholder: "e.g. v3.2.2"
+    validations:
+      required: true
+
+  - type: input
+    id: windows_build
+    attributes:
+      label: Windows 11 Build & Display Setup
+      placeholder: "e.g. Windows 11 24H2 (26100), 2 monitors (100% + 150% DPI)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: process_mode
+    attributes:
+      label: Process Mode
+      options:
+        - Multi-Process (default)
+        - Single-Process Mode
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: A clear and concise description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Press Alt + ...
+        2. Click '...'
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots / Additional Context
+      description: Drag and drop screenshots or recordings if applicable.

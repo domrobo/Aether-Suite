@@ -43,5 +43,5 @@ fn main() {
         i += 1;
     }
 
-    aether_widgets::launcher::run_launcher(minimized);
+    aether_widgets::modules::launcher::run_launcher(minimized);
 }

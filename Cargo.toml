@@ -2,8 +2,15 @@
 name = "aether-suite"
 version = "3.2.2"
 edition = "2021"
+rust-version = "1.82"
+authors = ["domrobo"]
 license = "PolyForm-Noncommercial-1.0.0"
 description = "Aether Suite for Windows 11 — Unified Liquid Glass Widgets & Settings Launcher in pure Rust"
+repository = "https://github.com/domrobo/Widgets"
+documentation = "https://github.com/domrobo/Widgets/blob/main/docs/ARCHITECTURE.md"
+readme = "README.md"
+keywords = ["windows", "widgets", "direct2d", "desktop", "spotlight"]
+categories = ["gui", "os::windows-apis"]
 
 [lib]
 name = "aether_widgets"

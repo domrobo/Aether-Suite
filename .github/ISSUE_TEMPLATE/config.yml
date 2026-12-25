@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/domrobo/Widgets/releases/latest
+    about: Download the latest Aether Suite portable release or verify SHA-256 checksums.
+  - name: Security Vulnerability Report
+    url: https://github.com/domrobo/Widgets/security/advisories/new
+    about: Report security issues privately via GitHub Security Advisories.

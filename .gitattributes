@@ -1,0 +1,23 @@
+# Enforce consistent line endings across Windows & CI runners
+* text=auto eol=lf
+
+*.rs   text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.svg  text eol=lf
+*.tsv  text eol=lf
+
+# Windows batch & PowerShell scripts use native CRLF
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+*.ps1  text eol=crlf
+
+# Binary assets
+*.exe  binary
+*.ico  binary
+*.png  binary
+*.jpg  binary
+*.zip  binary

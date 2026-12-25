@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
 
 use crate::gdip::{Bitmap, PointI, RectI};
-use crate::quick_preview::PreviewContent;
+use crate::services::preview::PreviewContent;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]

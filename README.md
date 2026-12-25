@@ -6,6 +6,7 @@
 
 <h3 align="center">
 
+[![CI](https://github.com/domrobo/Widgets/actions/workflows/ci.yml/badge.svg)](https://github.com/domrobo/Widgets/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/domrobo/Widgets?color=f5a942&label=Release)](https://github.com/domrobo/Widgets/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/domrobo/Widgets/total?color=4cc38a&label=Downloads)](https://github.com/domrobo/Widgets/releases)
 [![Stars](https://img.shields.io/github/stars/domrobo/Widgets?color=brightgreen)](https://github.com/domrobo/Widgets/stargazers)
@@ -24,9 +25,11 @@
   <span> · </span>
   <a href="#-aether-sync-20">Aether Sync 2.0</a>
   <span> · </span>
-  <a href="#-архітектура-та-продуктивність">Architecture</a>
+  <a href="./docs/ARCHITECTURE.md">Architecture</a>
   <span> · </span>
-  <a href="./TODO.md">Roadmap</a>
+  <a href="./CHANGELOG.md">Changelog</a>
+  <span> · </span>
+  <a href="./CONTRIBUTING.md">Contributing</a>
 </h3>
 
 **Aether Suite** — це нативний набір віджетів та елементів оболонки **Liquid Glass / Aether Eclipse** для Windows 11. Усі **7 модулів** зібрані в **одному легкому виконуваному файлі `AetherSuite.exe` (~2 МБ)** на чистому Rust із GPU-рендерингом **Direct2D + DirectWrite**, підтримкою **30 мов** та нулем сторонніх рантаймів (без Electron, WebView2, WPF чи .NET).
@@ -229,6 +232,8 @@ flowchart LR
 
 ```text
 Widgets/
+├── .github/           # CI/CD workflows (ci.yml, release.yml), issue forms, PR template, CODEOWNERS
+├── docs/              # System architecture specification (ARCHITECTURE.md) & brand assets
 ├── src/
 │   ├── core/          # ConfigRepository (atomic writes), DirtyFlags, MediaHub, PixelLayerCache
 │   ├── i18n/          # 30 мов інтерфейсу + локалізовані календарі (translations.tsv)
@@ -240,16 +245,15 @@ Widgets/
 │   └── suite_ipc.rs   # Конфіги, хоткеї, профілі, IPC-шина, автозапуск Task Scheduler
 ├── scripts/           # build.ps1, install.ps1, install_portable.ps1, package_release.ps1
 ├── installer/winget/  # WinGet маніфест (domrobo.AetherSuite.yaml)
-├── vscode/presets/    # Готові пресети тем для VS Code
-└── docs/images/       # Графіка та скриншоти для README
+└── vscode/presets/    # Готові пресети тем для VS Code
 ```
 
 ---
 
-## 📄 Документація та ліцензія
+## 📄 Документація, спільнота та ліцензія
 
 * **Ліцензія:** [PolyForm Noncommercial License 1.0.0](./LICENSE) (див. також [NOTICE](./NOTICE)) — вільне некомерційне використання, вивчення й модифікація; комерційне використання без дозволу авторів заборонене.
-* **Дорожня карта:** [TODO.md](./TODO.md) · **План оптимізації:** [PLAN.md](./PLAN.md) · **Технічний аудит (20/20 закрито):** [AUDIT_REPORT.md](./AUDIT_REPORT.md)
-* **CI/CD та релізи:** [.github/workflows/release.yml](./.github/workflows/release.yml) · **WinGet:** [domrobo.AetherSuite.yaml](./installer/winget/domrobo.AetherSuite.yaml)
+* **Інженерна документація:** [Architecture](./docs/ARCHITECTURE.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
+* **CI/CD та дистрибуція:** [CI](./.github/workflows/ci.yml) · [Release Pipeline](./.github/workflows/release.yml) · [WinGet Manifest](./installer/winget/domrobo.AetherSuite.yaml)
 
 > Детальніше про релізи та завантаження — на сторінці [GitHub Releases](https://github.com/domrobo/Widgets/releases)

@@ -5,7 +5,7 @@ use crate::gdip::{Color, PointF, RectF, RectI};
 use crate::i18n::tr;
 use crate::modules::desktop2::model::QuickLookState;
 use crate::modules::desktop2::window::AppState;
-use crate::quick_preview::{format_size, PreviewContent};
+use crate::services::preview::{format_size, PreviewContent};
 use crate::render::{Canvas, CanvasExt, TextAlign, TextStyle};
 use crate::theme::SuiteTheme;
 

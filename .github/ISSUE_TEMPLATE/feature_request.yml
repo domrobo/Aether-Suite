@@ -1,0 +1,43 @@
+name: Feature Request
+description: Propose a new feature, widget enhancement, or ecosystem integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Launcher & Settings Hub
+        - Aether Spotlight
+        - Desktop 2.0
+        - Aether Control Center
+        - Aether Media Widget
+        - Aether Island
+        - Aether Pocket
+        - Aether Sync 2.0
+        - Localization / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What workflow or problem would this feature improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision the feature working (UI, hotkeys, performance impact).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional notes on alternative approaches or trade-offs.
