@@ -71,10 +71,6 @@
   <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
     <text x="246" y="122" font-size="56" font-weight="700" fill="#f7f9ff" letter-spacing="-0.8">Aether Suite</text>
 
-    <!-- Version badge pill next to title -->
-    <rect x="598" y="84" width="144" height="34" rx="17" fill="#f5a942" fill-opacity="0.16" stroke="#f5a942" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="670" y="106" font-size="15" font-weight="600" fill="#ffd48a" text-anchor="middle" letter-spacing="0.6">RUST v3.2.0</text>
-
     <text x="248" y="160" font-size="21" font-weight="400" fill="#bcc5dc">
       Native Windows 11 Liquid Glass Shell &amp; Widget Suite — Pure Rust + Direct2D
     </text>
