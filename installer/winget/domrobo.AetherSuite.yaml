@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: domrobo.AetherSuite
-PackageVersion: 3.2.0
+PackageVersion: 3.2.1
 PackageLocale: uk-UA
 Publisher: domrobo
 PublisherUrl: https://github.com/domrobo/Widgets
@@ -25,7 +25,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: portable
-    InstallerUrl: https://github.com/domrobo/Widgets/releases/download/v3.2.0/AetherSuite.exe
+    InstallerUrl: https://github.com/domrobo/Widgets/releases/download/v3.2.1/AetherSuite.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     Commands:
       - aethersuite
