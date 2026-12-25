@@ -406,8 +406,13 @@ impl SpotlightApp {
             self.sync_preview_to_selected(true);
         } else {
             self.ql_worker.cancel_pending();
+            self.ql_worker.clear_cache();
             self.preview = None;
             self.preview_pane_rect = RectI::empty();
+            crate::render::release_render_caches();
+            if !self.suite_cfg.single_process_mode {
+                crate::win_utils::trim_process_working_set();
+            }
             self.clamp_selected();
         }
         self.render();
@@ -828,8 +833,13 @@ impl SpotlightApp {
         self.preview = None;
         self.preview_pane_rect = RectI::empty();
         self.ql_worker.cancel_pending();
+        self.ql_worker.clear_cache();
         self.surface = None;
         self.backdrop.clear();
+        crate::render::release_render_caches();
+        if !self.suite_cfg.single_process_mode {
+            crate::win_utils::trim_process_working_set();
+        }
         true
     }
 

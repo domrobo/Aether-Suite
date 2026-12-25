@@ -64,17 +64,17 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    CreatePopupMenu, DestroyMenu, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
     RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetProcessDPIAware,
     SystemParametersInfoW, TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    SPI_GETDESKWALLPAPER, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOWNORMAL,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
-use crate::gdip::{Bitmap, Graphics, PointI, RectI};
+use crate::gdip::{Bitmap, Graphics, LayeredSurface, PointI, RectI};
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -354,10 +354,11 @@ pub fn apply_window_blur_clipped(
     }
 }
 
-/// Pure-Rust real-time Gaussian Frosted Glass backdrop engine for `WS_EX_LAYERED` windows.
-/// Captures a 1/4-scale snapshot of the target monitor and runs a 3-pass separable O(W*H)
-/// Gaussian box blur (~1–2 ms), rendering pixel-perfect rounded frosted glass with zero DWM
-/// rectangular bleed, full drop shadows, and 100% compatibility with Windows Energy Saver.
+/// Pure-Rust real-time Gaussian Mica / Frosted Wallpaper backdrop engine for `WS_EX_LAYERED` windows.
+/// Captures a 1/5-scale snapshot of the clean desktop wallpaper layer (`WorkerW` / `Progman` /
+/// `SPI_GETDESKWALLPAPER` — never foreground apps like Discord or browsers) and runs a 2-pass
+/// separable O(W*H) Gaussian box blur (~1–2 ms), rendering pixel-perfect rounded frosted glass
+/// with zero DWM rectangular bleed, full drop shadows, and zero window hide/flash.
 pub struct FrostedBackdrop {
     mon_bounds: RectI,
     w: i32,
@@ -367,6 +368,303 @@ pub struct FrostedBackdrop {
     blur_tmp: Vec<u32>,
     blurred_bmp: Option<Bitmap>,
     last_radius: i32,
+}
+
+fn compute_wallpaper_crop(win_rc: RECT, mon: RectI) -> Option<(i32, i32, i32, i32)> {
+    let win_w = win_rc.right - win_rc.left;
+    let win_h = win_rc.bottom - win_rc.top;
+    if win_w < 64 || win_h < 64 || win_w > 16384 || win_h > 16384 {
+        return None;
+    }
+    if mon.x >= win_rc.right
+        || mon.x + mon.width <= win_rc.left
+        || mon.y >= win_rc.bottom
+        || mon.y + mon.height <= win_rc.top
+    {
+        return None;
+    }
+    let src_x = (mon.x - win_rc.left).clamp(0, win_w - 1);
+    let src_y = (mon.y - win_rc.top).clamp(0, win_h - 1);
+    let src_w = mon.width.min(win_w - src_x).max(1);
+    let src_h = mon.height.min(win_h - src_y).max(1);
+    Some((src_x, src_y, src_w, src_h))
+}
+
+fn has_non_black_pixels(bgra: &[u32]) -> bool {
+    if bgra.is_empty() {
+        return false;
+    }
+    let step = (bgra.len() / 128).max(1);
+    let mut i = 0;
+    while i < bgra.len() {
+        let px = bgra[i];
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        if r > 4 || g > 4 || b > 4 {
+            return true;
+        }
+        i += step;
+    }
+    false
+}
+
+/// Finds Windows desktop wallpaper layer HWNDs in priority order (excluding foreground apps
+/// and preferring icon-free `WorkerW` over `Progman`):
+/// 1. Visible child `WorkerW` under `Progman` (Windows 11 24H2+ / Wallpaper Engine live layer).
+/// 2. Visible top-level `WorkerW` immediately behind the `SHELLDLL_DefView` host (Win10 / Win11 21H2–23H2).
+/// 3. Visible `Progman` fallback.
+fn find_wallpaper_layer_candidates() -> Vec<HWND> {
+    unsafe fn class_eq(hwnd: HWND, expected: &str) -> bool {
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize]) == expected
+    }
+
+    let mut out: Vec<HWND> = Vec::with_capacity(4);
+    let push_unique = |list: &mut Vec<HWND>, h: HWND| {
+        if !h.0.is_null() && !list.iter().any(|x| x.0 == h.0) {
+            list.push(h);
+        }
+    };
+
+    unsafe {
+        let progman_w = to_wide("Progman");
+        let workerw_w = to_wide("WorkerW");
+        let defview_w = to_wide("SHELLDLL_DefView");
+
+        let progman = FindWindowW(PCWSTR(progman_w.as_ptr()), PCWSTR::null()).unwrap_or_default();
+
+        // 1. Windows 11 24H2+: visible child WorkerW inside Progman (holds Wallpaper Engine & desktop wallpaper without icons)
+        if !progman.0.is_null() && IsWindowVisible(progman).as_bool() {
+            unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                if IsWindowVisible(hwnd).as_bool() && class_eq(hwnd, "WorkerW") {
+                    list.push(hwnd);
+                }
+                BOOL(1)
+            }
+            let mut children: Vec<HWND> = Vec::new();
+            let _ = EnumChildWindows(
+                progman,
+                Some(child_proc),
+                LPARAM(&mut children as *mut _ as isize),
+            );
+            for ch in children {
+                push_unique(&mut out, ch);
+            }
+        }
+
+        // 2. Windows 10 / 11 21H2-23H2: top-level WorkerW behind the WorkerW hosting SHELLDLL_DefView
+        struct DefViewCtx {
+            defview_w: *const u16,
+            workerw_w: *const u16,
+            found: HWND,
+        }
+        unsafe extern "system" fn top_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut DefViewCtx);
+            let dv = FindWindowExW(hwnd, HWND::default(), PCWSTR(ctx.defview_w), PCWSTR::null())
+                .unwrap_or_default();
+            if !dv.0.is_null() {
+                let behind = FindWindowExW(
+                    HWND::default(),
+                    hwnd,
+                    PCWSTR(ctx.workerw_w),
+                    PCWSTR::null(),
+                )
+                .unwrap_or_default();
+                if !behind.0.is_null() && IsWindowVisible(behind).as_bool() {
+                    ctx.found = behind;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = DefViewCtx {
+            defview_w: defview_w.as_ptr(),
+            workerw_w: workerw_w.as_ptr(),
+            found: HWND::default(),
+        };
+        let _ = EnumWindows(Some(top_proc), LPARAM(&mut ctx as *mut _ as isize));
+        if !ctx.found.0.is_null() {
+            push_unique(&mut out, ctx.found);
+        }
+
+        // 3. Progman itself as final window-layer fallback
+        if !progman.0.is_null() && IsWindowVisible(progman).as_bool() {
+            push_unique(&mut out, progman);
+        }
+    }
+
+    out
+}
+
+fn try_capture_wallpaper_hwnd(hwnd: HWND, mon: RectI, w: i32, h: i32) -> Option<Vec<u32>> {
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+    }
+
+    unsafe {
+        let mut win_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_err() {
+            return None;
+        }
+        let (src_x, src_y, src_w, src_h) = compute_wallpaper_crop(win_rc, mon)?;
+        let win_w = win_rc.right - win_rc.left;
+        let win_h = win_rc.bottom - win_rc.top;
+
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let full_dc = CreateCompatibleDC(screen_dc);
+        let small_dc = CreateCompatibleDC(screen_dc);
+        if full_dc.0.is_null() || small_dc.0.is_null() {
+            if !full_dc.0.is_null() {
+                let _ = DeleteDC(full_dc);
+            }
+            if !small_dc.0.is_null() {
+                let _ = DeleteDC(small_dc);
+            }
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let mut full_bmi = BITMAPINFO::default();
+        full_bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: win_w,
+            biHeight: -win_h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut full_bits: *mut c_void = null_mut();
+        let full_bmp = CreateDIBSection(full_dc, &full_bmi, DIB_RGB_COLORS, &mut full_bits, None, 0);
+
+        let mut small_bmi = BITMAPINFO::default();
+        small_bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut small_bits: *mut c_void = null_mut();
+        let small_bmp =
+            CreateDIBSection(small_dc, &small_bmi, DIB_RGB_COLORS, &mut small_bits, None, 0);
+
+        let mut captured: Option<Vec<u32>> = None;
+        if let (Ok(fb), Ok(sb)) = (&full_bmp, &small_bmp) {
+            if !fb.is_invalid() && !sb.is_invalid() && !full_bits.is_null() && !small_bits.is_null()
+            {
+                let old_full = SelectObject(full_dc, *fb);
+                let old_small = SelectObject(small_dc, *sb);
+                let printed = PrintWindow(hwnd, full_dc, PW_RENDERFULLCONTENT) != 0
+                    || PrintWindow(hwnd, full_dc, 0) != 0;
+                if printed {
+                    let _ = SetStretchBltMode(small_dc, COLORONCOLOR);
+                    if StretchBlt(
+                        small_dc, 0, 0, w, h, full_dc, src_x, src_y, src_w, src_h, SRCCOPY,
+                    )
+                    .as_bool()
+                    {
+                        let count = (w as usize) * (h as usize);
+                        let src = std::slice::from_raw_parts(small_bits as *const u32, count);
+                        let mut out = Vec::with_capacity(count);
+                        for &px in src {
+                            out.push(px | 0xFF00_0000);
+                        }
+                        if has_non_black_pixels(&out) {
+                            captured = Some(out);
+                        }
+                    }
+                }
+                let _ = SelectObject(small_dc, old_small);
+                let _ = SelectObject(full_dc, old_full);
+            }
+        }
+        if let Ok(fb) = full_bmp {
+            if !fb.is_invalid() {
+                let _ = DeleteObject(fb);
+            }
+        }
+        if let Ok(sb) = small_bmp {
+            if !sb.is_invalid() {
+                let _ = DeleteObject(sb);
+            }
+        }
+
+        let _ = DeleteDC(small_dc);
+        let _ = DeleteDC(full_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        captured
+    }
+}
+
+fn try_capture_spi_wallpaper_file(w: i32, h: i32) -> Option<Vec<u32>> {
+    let mut path_buf = [0u16; 520];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path_buf.len() as u32,
+            Some(path_buf.as_mut_ptr() as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let wp_path = from_wide_nul(&path_buf);
+    let trimmed = wp_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        return None;
+    }
+    let max_dim = (w.max(h) * 2).clamp(512, 1280);
+    let (bmp, _, _) = Bitmap::from_file_scaled(path, max_dim)?;
+    let surf = LayeredSurface::new(w, h)?;
+    if let Some(g) = surf.graphics() {
+        g.clear_transparent_and_setup();
+        let bw = bmp.width().max(1) as f64;
+        let bh = bmp.height().max(1) as f64;
+        let sc = (w as f64 / bw).max(h as f64 / bh);
+        let dw = (bw * sc).round() as i32;
+        let dh = (bh * sc).round() as i32;
+        let dx = (w - dw) / 2;
+        let dy = (h - dh) / 2;
+        g.draw_image_rect(&bmp, RectI::new(dx, dy, dw, dh));
+    }
+    let mut out = Vec::with_capacity((w as usize) * (h as usize));
+    for &px in surf.pixels() {
+        out.push(px | 0xFF00_0000);
+    }
+    Some(out)
+}
+
+fn solid_desktop_color_bgra() -> u32 {
+    const COLOR_DESKTOP: i32 = 1;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSysColor(n_index: i32) -> u32;
+    }
+    let cr = unsafe { GetSysColor(COLOR_DESKTOP) };
+    let r = cr & 0xFF;
+    let g = (cr >> 8) & 0xFF;
+    let b = (cr >> 16) & 0xFF;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
 impl Default for FrostedBackdrop {
@@ -393,6 +691,10 @@ impl FrostedBackdrop {
         self.w > 0 && self.h > 0 && self.raw_bgra.len() == (self.w as usize) * (self.h as usize)
     }
 
+    pub fn mon_bounds(&self) -> RectI {
+        self.mon_bounds
+    }
+
     /// Releases raw & blurred pixel buffers to reclaim RAM when blur is disabled or overlay is closed.
     pub fn clear(&mut self) {
         self.raw_bgra.clear();
@@ -407,8 +709,10 @@ impl FrostedBackdrop {
         self.last_radius = -1;
     }
 
-    /// Captures a 1/5-resolution snapshot of `mon` from the live screen DC.
-    /// Call right before showing a hidden window so the window never captures itself.
+    /// Captures a 1/5-resolution Mica snapshot of the clean desktop wallpaper layer for `mon`
+    /// (`WorkerW` / `Progman` via `PrintWindow(PW_RENDERFULLCONTENT)`, falling back to the
+    /// Windows wallpaper image file or desktop solid color — never foreground apps like Discord).
+    /// Safe to call while the host window is already visible with zero window hide/flash.
     pub fn capture_monitor(&mut self, mon: RectI) {
         if mon.width <= 0 || mon.height <= 0 {
             return;
@@ -416,71 +720,30 @@ impl FrostedBackdrop {
         let w = (mon.width / 5).clamp(64, 768);
         let h = (mon.height / 5).clamp(64, 768);
 
-        unsafe {
-            let screen_dc = GetDC(HWND::default());
-            if screen_dc.0.is_null() {
-                return;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.0.is_null() {
-                let _ = ReleaseDC(HWND::default(), screen_dc);
-                return;
-            }
+        let mut pixels: Option<Vec<u32>> = None;
 
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            };
-
-            let mut bits: *mut c_void = null_mut();
-            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            if let Ok(hbmp) = hbmp {
-                if !hbmp.is_invalid() && !bits.is_null() {
-                    let old = SelectObject(mem_dc, hbmp);
-                    let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
-                    let ok = StretchBlt(
-                        mem_dc,
-                        0,
-                        0,
-                        w,
-                        h,
-                        screen_dc,
-                        mon.x,
-                        mon.y,
-                        mon.width,
-                        mon.height,
-                        SRCCOPY,
-                    )
-                    .as_bool();
-                    if ok {
-                        let count = (w as usize) * (h as usize);
-                        let src_slice = std::slice::from_raw_parts(bits as *const u32, count);
-                        self.raw_bgra.clear();
-                        self.raw_bgra.reserve(count);
-                        for &px in src_slice {
-                            self.raw_bgra.push(px | 0xFF00_0000);
-                        }
-                        self.mon_bounds = mon;
-                        self.w = w;
-                        self.h = h;
-                        self.blurred_bmp = None;
-                        self.last_radius = -1;
-                    }
-                    let _ = SelectObject(mem_dc, old);
-                    let _ = DeleteObject(hbmp);
-                } else if !hbmp.is_invalid() {
-                    let _ = DeleteObject(hbmp);
-                }
+        for hwnd in find_wallpaper_layer_candidates() {
+            if let Some(cap) = try_capture_wallpaper_hwnd(hwnd, mon, w, h) {
+                pixels = Some(cap);
+                break;
             }
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
         }
+
+        if pixels.is_none() {
+            pixels = try_capture_spi_wallpaper_file(w, h);
+        }
+
+        let final_pixels = pixels.unwrap_or_else(|| {
+            let count = (w as usize) * (h as usize);
+            vec![solid_desktop_color_bgra(); count]
+        });
+
+        self.raw_bgra = final_pixels;
+        self.mon_bounds = mon;
+        self.w = w;
+        self.h = h;
+        self.blurred_bmp = None;
+        self.last_radius = -1;
     }
 
     fn ensure_blurred(&mut self, strength: u8) -> Option<&Bitmap> {
@@ -2033,6 +2296,21 @@ extern "system" {
     fn timeEndPeriod(u_period: u32) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> HANDLE;
+    fn SetProcessWorkingSetSize(h_process: HANDLE, min_size: usize, max_size: usize) -> BOOL;
+}
+
+/// Hints Windows to reclaim freed pages (e.g., after closing Spotlight Fast Preview or hiding
+/// an overlay module) so working-set RAM drops immediately instead of staying parked.
+pub fn trim_process_working_set() {
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc_h, usize::MAX, usize::MAX);
+    }
+}
+
 /// Scoped 1ms Windows multimedia timer resolution guard.
 /// Call `acquire()` ONLY while a slide/fade animation is actively running and `release()` as soon
 /// as it ends — gives silky 120Hz+ timer pacing during animations with zero idle battery/CPU impact.
@@ -2364,6 +2642,82 @@ pub fn read_json_with_retry_and_corrupt_backup<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Parses a Windows `REG_MULTI_SZ` / double-NUL-terminated UTF-16 string list.
+fn parse_multi_sz_utf16(buf: &[u16]) -> Vec<String> {
+    let mut out = Vec::new();
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let s = String::from_utf16_lossy(slice);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Queries Windows for the user's preferred UI display languages in priority order
+/// (`GetUserPreferredUILanguages(MUI_LANGUAGE_NAME)`), followed by the user's
+/// regional locale (`GetUserDefaultLocaleName`) as a fallback.
+pub fn detect_system_ui_locales() -> Vec<String> {
+    const MUI_LANGUAGE_NAME: u32 = 0x08;
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserPreferredUILanguages(
+            dwFlags: u32,
+            pulNumLanguages: *mut u32,
+            pwszLanguagesBuffer: *mut u16,
+            pcchLanguagesBuffer: *mut u32,
+        ) -> i32;
+        fn GetUserDefaultLocaleName(lpLocaleName: *mut u16, cchLocaleName: i32) -> i32;
+    }
+
+    let mut locales = Vec::new();
+
+    unsafe {
+        let mut num_langs: u32 = 0;
+        let mut buf_len: u32 = 0;
+        if GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut num_langs,
+            std::ptr::null_mut(),
+            &mut buf_len,
+        ) != 0
+            && buf_len > 1
+        {
+            let mut buf = vec![0u16; buf_len as usize];
+            if GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut num_langs,
+                buf.as_mut_ptr(),
+                &mut buf_len,
+            ) != 0
+            {
+                locales.extend(parse_multi_sz_utf16(&buf));
+            }
+        }
+
+        let mut locale_buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+        let written = GetUserDefaultLocaleName(locale_buf.as_mut_ptr(), locale_buf.len() as i32);
+        if written > 1 {
+            let loc = from_wide_nul(&locale_buf);
+            let trimmed = loc.trim();
+            if !trimmed.is_empty() && !locales.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                locales.push(trimmed.to_string());
+            }
+        }
+    }
+
+    locales
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2483,5 +2837,56 @@ mod tests {
 
         // Lone low surrogate is safely discarded
         assert_eq!(decode_wm_char_utf16(&mut pending, 0xDFA8), None);
+    }
+
+    #[test]
+    fn parse_multi_sz_utf16_extracts_ordered_locales() {
+        let mut raw: Vec<u16> = "uk-UA".encode_utf16().collect();
+        raw.push(0);
+        raw.extend("en-US".encode_utf16());
+        raw.push(0);
+        raw.push(0);
+        raw.extend("de-DE".encode_utf16()); // past double-NUL terminator
+        assert_eq!(parse_multi_sz_utf16(&raw), vec!["uk-UA", "en-US"]);
+
+        let detected = detect_system_ui_locales();
+        assert!(
+            !detected.is_empty(),
+            "Windows should report at least one UI/user locale"
+        );
+    }
+
+    #[test]
+    fn wallpaper_crop_handles_multi_monitor_and_rejects_disjoint_windows() {
+        let virtual_desktop = RECT {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            compute_wallpaper_crop(virtual_desktop, RectI::new(-1920, 0, 1920, 1080)),
+            Some((0, 0, 1920, 1080))
+        );
+        assert_eq!(
+            compute_wallpaper_crop(virtual_desktop, RectI::new(0, 0, 1920, 1080)),
+            Some((1920, 0, 1920, 1080))
+        );
+        // Disjoint monitor returns None
+        assert_eq!(
+            compute_wallpaper_crop(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080
+                },
+                RectI::new(1920, 0, 1920, 1080)
+            ),
+            None
+        );
+
+        assert!(!has_non_black_pixels(&[0xFF00_0000; 64]));
+        assert!(has_non_black_pixels(&[0xFFCA_5200; 64]));
     }
 }

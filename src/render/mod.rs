@@ -14,7 +14,7 @@ pub mod d2d;
 pub mod gdiplus;
 
 pub use canvas::{Brush, Canvas, CanvasExt, RenderBackend, TextAlign, TextStyle};
-pub use d2d::Direct2DCanvas;
+pub use d2d::{release_thread_caches as release_render_caches, Direct2DCanvas};
 pub use gdiplus::GdiPlusCanvas;
 
 use crate::gdip::{Bitmap, Graphics, LayeredSurface};

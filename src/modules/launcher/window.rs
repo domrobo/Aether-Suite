@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
     WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
@@ -379,21 +378,10 @@ impl LauncherApp {
             self.vm.state.suite_cfg.launcher_blur_strength,
             Some((card, self.s(14.0))),
         );
-        // Keep existing backdrop cached while Launcher is open so rapidly toggling between
-        // Opaque / Translucent / Blur is instant with zero window hide/flash or re-capture!
-        if self.vm.state.suite_cfg.launcher_surface_mode == 2 && !self.backdrop.has_capture() {
+        // Capture clean wallpaper layer (Mica) without hiding/flashing the Launcher window.
+        if self.vm.state.suite_cfg.launcher_surface_mode == 2 {
             let mon = self.current_monitor_bounds();
-            if self.is_shown_on_screen() {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                    let _ = DwmFlush();
-                }
-                self.backdrop.capture_monitor(mon);
-                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                }
-            } else {
+            if !self.backdrop.has_capture() || self.backdrop.mon_bounds() != mon {
                 self.backdrop.capture_monitor(mon);
                 self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
             }
@@ -1929,7 +1917,15 @@ unsafe extern "system" fn launcher_wnd_proc(
                         || next_theme != app.theme;
                     app.vm.state.dash_cfg = dash_cfg;
                     app.theme = next_theme;
-                    if changed && app.is_shown_on_screen() {
+                    let mut backdrop_refreshed = false;
+                    if app.vm.state.suite_cfg.launcher_surface_mode == 2 && app.is_shown_on_screen()
+                    {
+                        let mon = app.current_monitor_bounds();
+                        app.backdrop.capture_monitor(mon);
+                        app.backdrop_rev = app.backdrop_rev.wrapping_add(1);
+                        backdrop_refreshed = true;
+                    }
+                    if (changed || backdrop_refreshed) && app.is_shown_on_screen() {
                         app.render();
                     }
                 });
@@ -1961,7 +1957,7 @@ pub fn run_launcher(start_minimized: bool) {
     let widget_store = JsonFileStore::<WidgetConfig>::new(WidgetConfig::path());
     let dash_store = JsonFileStore::<DashboardConfig>::new(DashboardConfig::path());
 
-    let suite_cfg = suite_store.load();
+    let suite_cfg = SuiteConfig::load_or_init_first_launch();
     // Ensure enabled modules are spawned right away
     sync_modules_with_config(&suite_cfg);
 

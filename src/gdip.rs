@@ -644,6 +644,14 @@ impl Bitmap {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes_scaled(bytes, 0).map(|(bmp, _, _)| bmp)
+    }
+
+    /// Decodes an image from memory into a standalone 32bpp ARGB `Bitmap`, optionally downscaling
+    /// directly onto a bounded `max_dim` canvas (`max_dim <= 0` keeps full resolution).
+    /// Returns `(bitmap, original_width, original_height)` so previews can show true dimensions
+    /// without allocating 50–130 MB full-resolution 4K/8K buffers in RAM.
+    pub fn from_bytes_scaled(bytes: &[u8], max_dim: i32) -> Option<(Self, i32, i32)> {
         ensure_init();
         if bytes.is_empty() {
             return None;
@@ -679,16 +687,28 @@ impl Bitmap {
                     frame_count / 2,
                 );
             }
+            let orig_w = w as i32;
+            let orig_h = h as i32;
+            let (dst_w, dst_h) = if max_dim > 0 && (orig_w > max_dim || orig_h > max_dim) {
+                let sc = (max_dim as f64) / (orig_w.max(orig_h) as f64);
+                (
+                    ((orig_w as f64) * sc).round().max(1.0) as i32,
+                    ((orig_h as f64) * sc).round().max(1.0) as i32,
+                )
+            } else {
+                (orig_w, orig_h)
+            };
             // Render onto a fresh 32bpp ARGB bitmap so indexed GIFs, 24bpp BMP/JPG, and PNGs
             // all decode with valid alpha channels into a standalone buffer independent of IStream.
-            if let Some(dst) = Self::new_argb(w as i32, h as i32) {
+            if let Some(dst) = Self::new_argb(dst_w, dst_h) {
                 if let Some(g) = Graphics::from_bitmap(&dst) {
                     let _ = GdipGraphicsClear(g.ptr, 0);
-                    let _ = GdipDrawImageRectI(g.ptr, src as *mut GpImage, 0, 0, w as i32, h as i32);
+                    let _ = GdipSetInterpolationMode(g.ptr, INTERPOLATION_HIGH_QUALITY_BICUBIC);
+                    let _ = GdipDrawImageRectI(g.ptr, src as *mut GpImage, 0, 0, dst_w, dst_h);
                 }
                 let _ = GdipDisposeImage(src as *mut GpImage);
                 drop(stream);
-                return Some(dst);
+                return Some((dst, orig_w, orig_h));
             }
             let _ = GdipDisposeImage(src as *mut GpImage);
             drop(stream);
@@ -699,6 +719,17 @@ impl Bitmap {
     pub fn from_file(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         Self::from_bytes(&bytes)
+    }
+
+    /// Loads an image file downscaled to at most `max_dim` px (skipping huge > 24 MiB files so
+    /// callers can fall back to Windows Shell thumbnails without spiking RAM).
+    pub fn from_file_scaled(path: &Path, max_dim: i32) -> Option<(Self, i32, i32)> {
+        let len = std::fs::metadata(path).ok()?.len();
+        if len == 0 || len > 24 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        Self::from_bytes_scaled(&bytes, max_dim)
     }
 
     /// Creates a GDI+ `Bitmap` copy from a Win32 `HBITMAP` (e.g. `CF_BITMAP` clipboard screenshot).

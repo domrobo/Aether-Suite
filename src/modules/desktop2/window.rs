@@ -969,7 +969,7 @@ impl AppState {
         self.lasso_active = false;
         self.pin_hover_idx = None;
         self.hover_idx = None;
-        self.quick_look = None;
+        self.close_quick_look();
 
         self.redraw_layered_surface_with_alpha(-self.screen_h, 1);
         self.hires_timer.acquire();
@@ -992,6 +992,18 @@ impl AppState {
         self.anim_opening = true;
         self.anim_start = Instant::now();
         self.is_animating = true;
+    }
+
+    fn close_quick_look(&mut self) {
+        let had_ql = self.quick_look.take().is_some();
+        self.ql_worker.cancel_pending();
+        self.ql_worker.clear_cache();
+        if had_ql {
+            crate::render::release_render_caches();
+            if !self.suite_cfg.single_process_mode {
+                crate::win_utils::trim_process_working_set();
+            }
+        }
     }
 
     fn open_quick_look(&mut self, idx: usize) {
@@ -1541,9 +1553,14 @@ impl AppState {
                 unsafe {
                     let _ = ShowWindow(self.veil_hwnd, SW_HIDE);
                 }
+                self.close_quick_look();
                 self.surface = None;
                 self.bg_cache.clear();
                 self.backdrop.clear();
+                crate::render::release_render_caches();
+                if !self.suite_cfg.single_process_mode {
+                    crate::win_utils::trim_process_working_set();
+                }
                 self.update_sensor_visibility_now();
             } else if let Some(ref surf) = self.surface {
                 surf.present_pos_alpha(self.veil_hwnd, self.mon_work_x, self.mon_work_y, 255);
@@ -1876,7 +1893,7 @@ unsafe extern "system" fn veil_wnd_proc(
                     };
                     match act {
                         QlClick::Close => {
-                            app.quick_look = None;
+                            app.close_quick_look();
                             app.redraw_layered_surface(0);
                         }
                         QlClick::Back => app.quick_look_go_back(),
@@ -2013,7 +2030,7 @@ unsafe extern "system" fn veil_wnd_proc(
                     return;
                 }
                 if app.quick_look.is_some() {
-                    app.quick_look = None;
+                    app.close_quick_look();
                     app.redraw_layered_surface(0);
                     return;
                 }
@@ -2085,7 +2102,7 @@ unsafe extern "system" fn veil_wnd_proc(
 
                 if vk == VK_SPACE.0 && app.type_buffer.is_empty() {
                     if app.quick_look.is_some() {
-                        app.quick_look = None;
+                        app.close_quick_look();
                         app.redraw_layered_surface(0);
                     } else if let Some(target_idx) = app.selected_idx.or(app.hover_idx) {
                         app.selected_idx = Some(target_idx);
@@ -2096,7 +2113,7 @@ unsafe extern "system" fn veil_wnd_proc(
 
                 if vk == VK_ESCAPE.0 {
                     if app.quick_look.is_some() {
-                        app.quick_look = None;
+                        app.close_quick_look();
                         app.redraw_layered_surface(0);
                     } else if !app.type_buffer.is_empty() {
                         app.type_buffer.clear();
@@ -2119,6 +2136,10 @@ unsafe extern "system" fn veil_wnd_proc(
                                 .map(|i| i.parsing_path.clone())
                                 .unwrap_or_default()
                         };
+                        drop(ql);
+                        app.ql_worker.cancel_pending();
+                        app.ql_worker.clear_cache();
+                        crate::render::release_render_caches();
                         app.launch_path_async(p, false);
                     } else if let Some(sel) = app.selected_idx {
                         app.launch_item_async(sel, false);
@@ -2134,10 +2155,10 @@ unsafe extern "system" fn veil_wnd_proc(
                     app.update_quick_search_match();
                     app.redraw_layered_surface(0);
                 } else if vk == VK_F2.0 {
-                    app.quick_look = None;
+                    app.close_quick_look();
                     app.start_rename_selected();
                 } else if vk == VK_DELETE.0 {
-                    app.quick_look = None;
+                    app.close_quick_look();
                     let paths = app.collect_selected_recycle_paths();
                     if !paths.is_empty() {
                         deferred = DeferredD2Op::RecyclePaths(paths);
@@ -2193,7 +2214,7 @@ unsafe extern "system" fn veil_wnd_proc(
                 if ch == ' ' && app.type_buffer.is_empty() {
                     return;
                 }
-                app.quick_look = None;
+                app.close_quick_look();
                 app.type_buffer.push(ch);
                 let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
                 let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);

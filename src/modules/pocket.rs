@@ -263,6 +263,10 @@ impl PocketApp {
         self.drag_arm = None;
         self.surface = None;
         self.backdrop.clear();
+        crate::render::release_render_caches();
+        if !self.suite_cfg.single_process_mode {
+            crate::win_utils::trim_process_working_set();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }

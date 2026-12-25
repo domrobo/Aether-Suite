@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
     D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -65,7 +65,11 @@ struct FormatKey {
     ellipsis: bool,
 }
 
-const MAX_CACHED_D2D_BITMAPS: usize = 192;
+const MAX_CACHED_D2D_BITMAPS: usize = 96;
+const MAX_CACHED_D2D_BITMAP_BYTES: usize = 8 * 1024 * 1024;
+/// Bitmaps larger than 1 MiB (preview photos, PDF pages, backdrops) occupy a single dedicated
+/// slot instead of accumulating inside the icon HashMap.
+const LARGE_D2D_BITMAP_THRESHOLD_BYTES: usize = 1024 * 1024;
 
 struct D2dThreadCtx {
     factory: Option<ID2D1Factory>,
@@ -74,6 +78,8 @@ struct D2dThreadCtx {
     round_stroke: Option<ID2D1StrokeStyle>,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
     bitmaps: HashMap<u64, (i32, i32, ID2D1Bitmap)>,
+    bitmaps_bytes: usize,
+    last_large_bitmap: Option<(u64, i32, i32, ID2D1Bitmap)>,
 }
 
 impl D2dThreadCtx {
@@ -103,7 +109,9 @@ impl D2dThreadCtx {
             rt: None,
             round_stroke,
             formats: HashMap::with_capacity(32),
-            bitmaps: HashMap::with_capacity(64),
+            bitmaps: HashMap::with_capacity(32),
+            bitmaps_bytes: 0,
+            last_large_bitmap: None,
         }
     }
 
@@ -112,7 +120,10 @@ impl D2dThreadCtx {
         let dwrite = self.dwrite.as_ref()?.clone();
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                // `ID2D1DCRenderTarget` always targets a CPU-memory GDI `DIBSection` for
+                // `UpdateLayeredWindow`. Using `SOFTWARE` avoids loading a ~50 MB D3D11/GPU
+                // driver context per process while preserving identical Direct2D + DirectWrite AA.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -136,6 +147,8 @@ impl D2dThreadCtx {
     fn invalidate_rt(&mut self) {
         self.rt = None;
         self.bitmaps.clear();
+        self.bitmaps_bytes = 0;
+        self.last_large_bitmap = None;
     }
 
     fn get_text_format(&mut self, style: &TextStyle<'_>, dpi_scale: f32) -> Option<IDWriteTextFormat> {
@@ -207,6 +220,16 @@ impl D2dThreadCtx {
 
 thread_local! {
     static D2D_CTX: RefCell<D2dThreadCtx> = RefCell::new(D2dThreadCtx::new());
+}
+
+/// Drops the thread-local Direct2D DC render target and cached bitmap textures while a
+/// window is hidden so idle modules keep minimal working-set RAM.
+pub fn release_thread_caches() {
+    D2D_CTX.with(|c| {
+        if let Ok(mut ctx) = c.try_borrow_mut() {
+            ctx.invalidate_rt();
+        }
+    });
 }
 
 fn resolve_font_weight(family: &str) -> (&str, DWRITE_FONT_WEIGHT) {
@@ -409,11 +432,19 @@ impl Direct2DCanvas {
             return None;
         }
         let bmp_id = bmp.cache_id();
+        let pixel_bytes = (bw as usize).saturating_mul(bh as usize).saturating_mul(4);
+        let is_large = pixel_bytes > LARGE_D2D_BITMAP_THRESHOLD_BYTES;
         if let Some(cached) = D2D_CTX.with(|c| {
-            c.borrow()
-                .bitmaps
-                .get(&bmp_id)
-                .and_then(|(w, h, tex)| (*w == bw && *h == bh).then(|| tex.clone()))
+            let ctx = c.borrow();
+            if is_large {
+                ctx.last_large_bitmap
+                    .as_ref()
+                    .and_then(|(id, w, h, tex)| (*id == bmp_id && *w == bw && *h == bh).then(|| tex.clone()))
+            } else {
+                ctx.bitmaps
+                    .get(&bmp_id)
+                    .and_then(|(w, h, tex)| (*w == bw && *h == bh).then(|| tex.clone()))
+            }
         }) {
             return Some(cached);
         }
@@ -461,10 +492,21 @@ impl Direct2DCanvas {
 
         D2D_CTX.with(|c| {
             let mut ctx = c.borrow_mut();
-            if ctx.bitmaps.len() >= MAX_CACHED_D2D_BITMAPS {
-                ctx.bitmaps.clear();
+            if is_large {
+                // Single-slot cache for large preview/PDF/backdrop bitmaps: switching files
+                // immediately frees the previous texture instead of growing to 200+ MB.
+                ctx.last_large_bitmap = Some((bmp_id, bw, bh, created.clone()));
+            } else {
+                if ctx.bitmaps.len() >= MAX_CACHED_D2D_BITMAPS
+                    || ctx.bitmaps_bytes.saturating_add(pixel_bytes) > MAX_CACHED_D2D_BITMAP_BYTES
+                {
+                    ctx.bitmaps.clear();
+                    ctx.bitmaps_bytes = 0;
+                }
+                if ctx.bitmaps.insert(bmp_id, (bw, bh, created.clone())).is_none() {
+                    ctx.bitmaps_bytes = ctx.bitmaps_bytes.saturating_add(pixel_bytes);
+                }
             }
-            ctx.bitmaps.insert(bmp_id, (bw, bh, created.clone()));
         });
         Some(created)
     }

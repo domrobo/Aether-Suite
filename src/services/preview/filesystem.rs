@@ -222,8 +222,15 @@ impl PreviewProvider for ImagePreviewProvider {
             .unwrap_or("")
             .to_ascii_lowercase();
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let bmp = Bitmap::from_file(path)?;
-        let dims = format!("{} × {} px", bmp.width(), bmp.height());
+        // Decode directly to <= 1024px preview canvas (saving 30–130 MB per 4K/8K photo),
+        // falling back to Shell thumbnail for huge > 24 MiB images.
+        let (bmp, dims) = if let Some((scaled, ow, oh)) = Bitmap::from_file_scaled(path, 1024) {
+            (scaled, format!("{} × {} px", ow, oh))
+        } else {
+            let thumb = extract_shell_thumbnail(path, 1024)?;
+            let d = format!("{} × {} px", thumb.width(), thumb.height());
+            (thumb, d)
+        };
         Some((
             file_subtitle(path, &ext, file_size),
             PreviewContent::Image { bmp, dims },

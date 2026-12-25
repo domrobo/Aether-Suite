@@ -173,7 +173,7 @@ pub fn extract_zip_image_bytes(archive_path: &Path, entry_name: &str) -> Option<
 
 pub fn load_zip_image_bitmap(archive_path: &Path, entry_name: &str) -> Option<Bitmap> {
     let bytes = extract_zip_image_bytes(archive_path, entry_name)?;
-    Bitmap::from_bytes(&bytes)
+    Bitmap::from_bytes_scaled(&bytes, 1024).map(|(b, _, _)| b)
 }
 
 pub struct ZipArchiveProvider;

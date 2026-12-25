@@ -403,6 +403,7 @@ impl WidgetApp {
                 self.surface = None;
                 self.shell_cache.clear();
                 self.backdrop.clear();
+                crate::render::release_render_caches();
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(false));
                 return;
             }
@@ -478,6 +479,7 @@ impl WidgetApp {
                 self.surface = None;
                 self.shell_cache.clear();
                 self.backdrop.clear();
+                crate::render::release_render_caches();
                 self.dispatch_cmd(WidgetCmd::SetAutoHiddenByApp(true));
             }
         }
@@ -1128,7 +1130,13 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
             if thm != 0 && msg == thm {
-                with_app(|app| app.dispatch_cmd(WidgetCmd::ReloadTheme(load_active_theme())));
+                with_app(|app| {
+                    if app.vm.state.suite_cfg.acrylic_blur_enabled && app.was_visible_on_screen {
+                        app.backdrop.capture_monitor(app.vm.state.mon_bounds);
+                        app.backdrop_rev = app.backdrop_rev.wrapping_add(1);
+                    }
+                    app.dispatch_cmd(WidgetCmd::ReloadTheme(load_active_theme()));
+                });
                 return LRESULT(0);
             }
             let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);

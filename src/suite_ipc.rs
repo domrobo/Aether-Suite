@@ -104,7 +104,7 @@ pub struct SuiteConfig {
     pub enable_pocket: bool,
     pub enable_spotlight: bool,
     pub launcher_hotkey_alt_a: bool,
-    /// UI language: `"uk"` (Ukrainian) or `"en-GB"` (British English)
+    /// UI language BCP-47 code (one of 30 supported locales; auto-detected from Windows UI on first launch)
     pub language: String,
     /// `-1` = monitor with active cursor, `0..N` = specific display index (0 = primary)
     pub target_monitor: i32,
@@ -177,8 +177,44 @@ impl SuiteConfig {
         exe_dir().join("suite_config.json")
     }
 
+    /// Creates a default configuration pre-populated with the user's Windows UI language.
+    pub fn default_with_system_language() -> Self {
+        Self {
+            language: crate::i18n::Lang::detect_system().code().to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Loads `SuiteConfig` from `path`.
+    /// When the config file does not exist yet (first launch), auto-detects the Windows UI
+    /// language and optionally persists the initialized config so all spawned modules start
+    /// in the same locale without overwriting any existing user choice.
+    pub fn load_from_path(path: &std::path::Path, persist_first_launch: bool) -> Self {
+        if let Some(mut cfg) =
+            crate::win_utils::read_json_with_retry_and_corrupt_backup::<Self>(path)
+        {
+            if cfg.language.trim().is_empty() {
+                cfg.language = crate::i18n::Lang::detect_system().code().to_string();
+            }
+            return cfg;
+        }
+        let cfg = Self::default_with_system_language();
+        if persist_first_launch && !path.exists() {
+            if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                let _ = crate::win_utils::atomic_write_file(path, json.as_bytes());
+            }
+        }
+        cfg
+    }
+
     pub fn load() -> Self {
-        crate::win_utils::read_json_with_retry_and_corrupt_backup(&Self::path()).unwrap_or_default()
+        Self::load_from_path(&Self::path(), false)
+    }
+
+    /// First-launch entry point used by Launcher startup: detects and saves the Windows
+    /// system language when `suite_config.json` does not exist yet.
+    pub fn load_or_init_first_launch() -> Self {
+        Self::load_from_path(&Self::path(), true)
     }
 
     pub fn save(&self) {
@@ -1130,5 +1166,33 @@ mod tests {
 
         // Invalid existing JSONC must return Err rather than overwriting:
         assert!(merge_vscode_preset_jsonc(Some("{ broken json "), preset).is_err());
+    }
+
+    #[test]
+    fn suite_config_first_launch_persists_system_language_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether_suite_first_launch_lang_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("suite_config.json");
+
+        // 1. First launch (file absent): detects system language and writes suite_config.json
+        let expected_sys = crate::i18n::Lang::detect_system();
+        let first = SuiteConfig::load_from_path(&cfg_path, true);
+        assert_eq!(first.lang(), expected_sys);
+        assert_eq!(first.language, expected_sys.code());
+        assert!(cfg_path.is_file());
+
+        // 2. Subsequent launches preserve an explicit user choice (e.g. Japanese)
+        let mut custom = first.clone();
+        custom.language = crate::i18n::Lang::Ja.code().to_string();
+        let json = serde_json::to_string_pretty(&custom).unwrap();
+        crate::win_utils::atomic_write_file(&cfg_path, json.as_bytes()).unwrap();
+
+        let reloaded = SuiteConfig::load_from_path(&cfg_path, true);
+        assert_eq!(reloaded.lang(), crate::i18n::Lang::Ja);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -633,6 +633,10 @@ impl DashApp {
                 self.surface = None;
                 self.shell_cache.clear();
                 self.backdrop.clear();
+                crate::render::release_render_caches();
+                if !self.vm.state.suite_cfg.single_process_mode {
+                    crate::win_utils::trim_process_working_set();
+                }
             } else {
                 if let Some(ref surf) = self.surface {
                     surf.present_pos_alpha(self.hwnd, ox, ty, 255);

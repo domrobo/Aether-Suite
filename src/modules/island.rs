@@ -198,6 +198,10 @@ impl IslandApp {
         self.anim_t = 0.0;
         self.surface = None;
         self.backdrop.clear();
+        crate::render::release_render_caches();
+        if !self.suite_cfg.single_process_mode {
+            crate::win_utils::trim_process_working_set();
+        }
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
             let _ = KillTimer(self.hwnd, TIMER_ANIM);

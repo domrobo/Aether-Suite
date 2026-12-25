@@ -293,8 +293,11 @@ struct PageCacheKey {
     key: String,
 }
 
+const PAGE_LRU_MAX_BYTES: usize = 12 * 1024 * 1024;
+
 pub struct PageLruCache {
     cap: usize,
+    total_bytes: usize,
     entries: VecDeque<(PageCacheKey, Vec<u8>)>,
 }
 
@@ -302,8 +305,14 @@ impl PageLruCache {
     pub fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
+            total_bytes: 0,
             entries: VecDeque::with_capacity(cap.max(1)),
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
     }
 
     pub fn get(&mut self, path: &Path, key: &str) -> Option<&[u8]> {
@@ -325,11 +334,23 @@ impl PageLruCache {
             .iter()
             .position(|(k, _)| k.path == path && k.key == key)
         {
-            self.entries.remove(pos);
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
         }
-        if self.entries.len() >= self.cap {
-            self.entries.pop_front();
+        let add_len = bytes.len();
+        if add_len > PAGE_LRU_MAX_BYTES {
+            return;
         }
+        while self.entries.len() >= self.cap
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(add_len) > PAGE_LRU_MAX_BYTES)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(add_len);
         self.entries
             .push_back((PageCacheKey { path, key }, bytes));
     }
@@ -364,6 +385,7 @@ pub enum PreviewJob {
         img_index: usize,
         prefetch: bool,
     },
+    ClearCache,
 }
 
 pub enum PreviewResult {
@@ -413,7 +435,7 @@ impl QuickLookWorker {
             .name("aether-quicklook".to_string())
             .spawn(move || {
                 let _com = crate::win_utils::ComInitGuard::init_mta();
-                let mut lru = PageLruCache::new(6);
+                let mut lru = PageLruCache::new(3);
 
                 let post_res = |res: PreviewResult| {
                     if let Ok(mut q) = res_writer.lock() {
@@ -586,7 +608,7 @@ impl QuickLookWorker {
                                 continue;
                             }
                             if let Some(bytes) = bytes_opt {
-                                if let Some(bmp) = Bitmap::from_bytes(&bytes) {
+                                if let Some((bmp, _, _)) = Bitmap::from_bytes_scaled(&bytes, 1024) {
                                     post_res(PreviewResult::ZipImageReady {
                                         req_id,
                                         img_index,
@@ -594,6 +616,9 @@ impl QuickLookWorker {
                                     });
                                 }
                             }
+                        }
+                        PreviewJob::ClearCache => {
+                            lru.clear();
                         }
                     }
                 }
@@ -613,6 +638,13 @@ impl QuickLookWorker {
 
     pub fn cancel_pending(&self) {
         self.latest_req.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut q) = self.results.lock() {
+            q.clear();
+        }
+    }
+
+    pub fn clear_cache(&self) {
+        let _ = self.tx.send(PreviewJob::ClearCache);
     }
 
     pub fn current_request_id(&self) -> u64 {

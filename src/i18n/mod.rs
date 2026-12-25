@@ -89,44 +89,78 @@ impl Lang {
         Lang::Vi,
     ];
 
-    pub fn from_code(code: &str) -> Self {
-        let lower = code.trim().to_ascii_lowercase().replace('_', "-");
-        match lower.as_str() {
-            "uk" | "uk-ua" | "ua" => Self::Uk,
-            "en-gb" | "en-uk" => Self::EnGb,
-            "en-us" => Self::EnUs,
-            "pt-br" => Self::PtBr,
-            "zh-cn" | "zh-hans" => Self::ZhCn,
-            s if s.starts_with("en") => Self::EnGb,
-            s if s.starts_with("de") => Self::De,
-            s if s.starts_with("fr") => Self::Fr,
-            s if s.starts_with("es") => Self::Es,
-            s if s.starts_with("it") => Self::It,
-            s if s.starts_with("pt") => Self::PtBr,
-            s if s.starts_with("pl") => Self::Pl,
-            s if s.starts_with("nl") => Self::Nl,
-            s if s.starts_with("cs") => Self::Cs,
-            s if s.starts_with("sk") => Self::Sk,
-            s if s.starts_with("ro") => Self::Ro,
-            s if s.starts_with("hu") => Self::Hu,
-            s if s.starts_with("sv") => Self::Sv,
-            s if s.starts_with("no") || s.starts_with("nb") || s.starts_with("nn") => Self::No,
-            s if s.starts_with("da") => Self::Da,
-            s if s.starts_with("fi") => Self::Fi,
-            s if s.starts_with("el") => Self::El,
-            s if s.starts_with("bg") => Self::Bg,
-            s if s.starts_with("hr") => Self::Hr,
-            s if s.starts_with("sr") => Self::Sr,
-            s if s.starts_with("lt") => Self::Lt,
-            s if s.starts_with("lv") => Self::Lv,
-            s if s.starts_with("et") => Self::Et,
-            s if s.starts_with("tr") => Self::Tr,
-            s if s.starts_with("ja") => Self::Ja,
-            s if s.starts_with("ko") => Self::Ko,
-            s if s.starts_with("zh") => Self::ZhCn,
-            s if s.starts_with("vi") => Self::Vi,
-            _ => Self::Uk,
+    /// Matches a BCP-47 / Windows locale tag (e.g. `"uk-UA"`, `"en-US"`, `"nb-NO"`, `"zh-Hans-CN"`)
+    /// to one of Aether Suite's 30 supported languages, returning `None` if unsupported.
+    pub fn try_from_locale(locale: &str) -> Option<Self> {
+        let normalized = locale.trim().to_ascii_lowercase().replace('_', "-");
+        if normalized.is_empty() {
+            return None;
         }
+        let mut parts = normalized.split('-');
+        let primary = parts.next()?;
+        let rest: Vec<&str> = parts.collect();
+        match primary {
+            "uk" | "ua" => Some(Self::Uk),
+            "en" => {
+                let is_us = rest
+                    .iter()
+                    .any(|&p| matches!(p, "us" | "ca" | "ph" | "pr" | "um"));
+                if is_us {
+                    Some(Self::EnUs)
+                } else {
+                    Some(Self::EnGb)
+                }
+            }
+            "de" => Some(Self::De),
+            "fr" => Some(Self::Fr),
+            "es" => Some(Self::Es),
+            "it" => Some(Self::It),
+            "pt" => Some(Self::PtBr),
+            "pl" => Some(Self::Pl),
+            "nl" => Some(Self::Nl),
+            "cs" => Some(Self::Cs),
+            "sk" => Some(Self::Sk),
+            "ro" => Some(Self::Ro),
+            "hu" => Some(Self::Hu),
+            "sv" => Some(Self::Sv),
+            "no" | "nb" | "nn" => Some(Self::No),
+            "da" => Some(Self::Da),
+            "fi" => Some(Self::Fi),
+            "el" => Some(Self::El),
+            "bg" => Some(Self::Bg),
+            "hr" => Some(Self::Hr),
+            "sr" => Some(Self::Sr),
+            "lt" => Some(Self::Lt),
+            "lv" => Some(Self::Lv),
+            "et" => Some(Self::Et),
+            "tr" => Some(Self::Tr),
+            "ja" => Some(Self::Ja),
+            "ko" => Some(Self::Ko),
+            "zh" => Some(Self::ZhCn),
+            "vi" => Some(Self::Vi),
+            _ => None,
+        }
+    }
+
+    /// Selects the first supported language from an ordered Windows preferred locale list,
+    /// falling back to `Lang::EnGb` if none of the user's OS locales are supported.
+    pub fn resolve_from_preferred_locales<S: AsRef<str>>(locales: &[S]) -> Self {
+        for loc in locales {
+            if let Some(lang) = Self::try_from_locale(loc.as_ref()) {
+                return lang;
+            }
+        }
+        Self::EnGb
+    }
+
+    /// Detects the best matching supported Aether Suite language from Windows UI language settings.
+    pub fn detect_system() -> Self {
+        let locales = crate::win_utils::detect_system_ui_locales();
+        Self::resolve_from_preferred_locales(&locales)
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        Self::try_from_locale(code).unwrap_or(Self::Uk)
     }
 
     pub fn code(self) -> &'static str {
@@ -492,5 +526,43 @@ mod tests {
         assert_eq!(tr(Lang::Ko, "Налаштування", "Settings"), "설정");
         assert_eq!(tr(Lang::ZhCn, "Налаштування", "Settings"), "设置");
         assert_eq!(tr(Lang::El, "Налаштування", "Settings"), "Ρυθμίσεις");
+    }
+
+    #[test]
+    fn system_locale_matching_handles_bcp47_variants_and_fallbacks() {
+        assert_eq!(Lang::try_from_locale("uk-UA"), Some(Lang::Uk));
+        assert_eq!(Lang::try_from_locale("uk_UA"), Some(Lang::Uk));
+        assert_eq!(Lang::try_from_locale("en-US"), Some(Lang::EnUs));
+        assert_eq!(Lang::try_from_locale("en-CA"), Some(Lang::EnUs));
+        assert_eq!(Lang::try_from_locale("en-GB"), Some(Lang::EnGb));
+        assert_eq!(Lang::try_from_locale("en-AU"), Some(Lang::EnGb));
+        assert_eq!(Lang::try_from_locale("en"), Some(Lang::EnGb));
+        assert_eq!(Lang::try_from_locale("de-AT"), Some(Lang::De));
+        assert_eq!(Lang::try_from_locale("nb-NO"), Some(Lang::No));
+        assert_eq!(Lang::try_from_locale("nn-NO"), Some(Lang::No));
+        assert_eq!(Lang::try_from_locale("zh-Hans-CN"), Some(Lang::ZhCn));
+        assert_eq!(Lang::try_from_locale("sr-Latn-RS"), Some(Lang::Sr));
+        assert_eq!(Lang::try_from_locale("pt-PT"), Some(Lang::PtBr));
+
+        // Ensure primary subtag boundary prevents false prefix matches (e.g. Filipino != Finnish)
+        assert_eq!(Lang::try_from_locale("fil-PH"), None);
+        assert_eq!(Lang::try_from_locale("ar-SA"), None);
+        assert_eq!(Lang::try_from_locale(""), None);
+
+        // Preferred list selects first supported language in priority order
+        assert_eq!(
+            Lang::resolve_from_preferred_locales(&["ar-SA", "pl-PL", "en-US"]),
+            Lang::Pl
+        );
+        assert_eq!(
+            Lang::resolve_from_preferred_locales(&["uk-UA", "en-US"]),
+            Lang::Uk
+        );
+        // Falls back cleanly to English when no OS language is among the 30 supported locales
+        assert_eq!(
+            Lang::resolve_from_preferred_locales(&["ar-SA", "hi-IN"]),
+            Lang::EnGb
+        );
+        assert_eq!(Lang::resolve_from_preferred_locales::<&str>(&[]), Lang::EnGb);
     }
 }
