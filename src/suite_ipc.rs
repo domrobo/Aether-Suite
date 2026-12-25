@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_WRITE, REG_SZ,
@@ -180,15 +178,12 @@ impl SuiteConfig {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::win_utils::read_json_with_retry_and_corrupt_backup(&Self::path()).unwrap_or_default()
     }
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = crate::win_utils::atomic_write_file(&Self::path(), json.as_bytes());
         }
     }
 }
@@ -223,21 +218,21 @@ impl VeilConfig {
     }
 
     pub fn load() -> Self {
-        if let Ok(raw) = std::fs::read_to_string(Self::path()) {
-            if let Ok(mut c) = serde_json::from_str::<Self>(&raw) {
-                if c.backdrop_alpha <= 0 {
-                    c.backdrop_alpha = 135;
-                }
-                c.backdrop_alpha = c.backdrop_alpha.clamp(2, 245);
-                return c;
+        if let Some(mut c) =
+            crate::win_utils::read_json_with_retry_and_corrupt_backup::<Self>(&Self::path())
+        {
+            if c.backdrop_alpha <= 0 {
+                c.backdrop_alpha = 135;
             }
+            c.backdrop_alpha = c.backdrop_alpha.clamp(2, 245);
+            return c;
         }
         Self::default()
     }
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = crate::win_utils::atomic_write_file(&Self::path(), json.as_bytes());
         }
     }
 }
@@ -274,18 +269,18 @@ impl WidgetConfig {
     }
 
     pub fn load() -> Self {
-        if let Ok(raw) = std::fs::read_to_string(Self::path()) {
-            if let Ok(mut c) = serde_json::from_str::<Self>(&raw) {
-                c.card_alpha = c.card_alpha.clamp(30, 230);
-                return c;
-            }
+        if let Some(mut c) =
+            crate::win_utils::read_json_with_retry_and_corrupt_backup::<Self>(&Self::path())
+        {
+            c.card_alpha = c.card_alpha.clamp(30, 230);
+            return c;
         }
         Self::default()
     }
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = crate::win_utils::atomic_write_file(&Self::path(), json.as_bytes());
         }
     }
 }
@@ -365,19 +360,19 @@ impl DashboardConfig {
     }
 
     pub fn load() -> Self {
-        if let Ok(raw) = std::fs::read_to_string(Self::path()) {
-            if let Ok(mut c) = serde_json::from_str::<Self>(&raw) {
-                c.theme_index = c.theme_index.min(5);
-                c.normalize_blocks();
-                return c;
-            }
+        if let Some(mut c) =
+            crate::win_utils::read_json_with_retry_and_corrupt_backup::<Self>(&Self::path())
+        {
+            c.theme_index = c.theme_index.min(5);
+            c.normalize_blocks();
+            return c;
         }
         Self::default()
     }
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = crate::win_utils::atomic_write_file(&Self::path(), json.as_bytes());
         }
     }
 }
@@ -418,7 +413,7 @@ impl SuiteProfile {
 
     pub fn export_to(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        crate::win_utils::atomic_write_file(path, json.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn import_from(path: &Path) -> Result<Self, String> {
@@ -858,7 +853,7 @@ pub fn create_desktop_shortcut() -> bool {
     let work_dir = exe_dir().to_string_lossy().into_owned();
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = crate::win_utils::ComInitGuard::init_sta();
         let Ok(link): Result<IShellLinkW, _> =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
         else {
@@ -901,6 +896,100 @@ pub fn find_repo_asset_dir(sub: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_vscode_visual_theme_key(key: &str) -> bool {
+    matches!(
+        key,
+        "workbench.colorTheme"
+            | "workbench.iconTheme"
+            | "workbench.productIconTheme"
+            | "workbench.colorCustomizations"
+            | "editor.tokenColorCustomizations"
+            | "editor.semanticTokenColorCustomizations"
+            | "window.titleBarStyle"
+            | "workbench.list.smoothScrolling"
+            | "workbench.tree.indent"
+            | "workbench.tree.renderIndentGuides"
+            | "editor.cursorBlinking"
+            | "editor.cursorSmoothCaretAnimation"
+            | "editor.cursorStyle"
+            | "editor.cursorWidth"
+            | "editor.smoothScrolling"
+            | "editor.bracketPairColorization.enabled"
+            | "editor.guides.bracketPairs"
+            | "editor.guides.indentation"
+            | "editor.renderLineHighlight"
+            | "editor.scrollbar.verticalScrollbarSize"
+            | "editor.scrollbar.horizontalScrollbarSize"
+            | "terminal.integrated.smoothScrolling"
+    ) || key.starts_with("catppuccin.")
+        || key.starts_with("material-icon-theme.")
+}
+
+fn is_vscode_optional_font_key(key: &str) -> bool {
+    matches!(
+        key,
+        "editor.fontFamily"
+            | "editor.fontLigatures"
+            | "editor.lineHeight"
+            | "editor.letterSpacing"
+            | "editor.padding"
+            | "terminal.integrated.fontFamily"
+    )
+}
+
+/// Non-destructively merges visual theme keys from `preset_raw` into an existing user
+/// `settings.json` (with full JSONC comment & trailing-comma support), preserving all
+/// unrelated IDE/SDK/proxy/extension settings.
+pub(crate) fn merge_vscode_preset_jsonc(
+    existing_raw: Option<&str>,
+    preset_raw: &str,
+) -> Result<String, String> {
+    use serde_json::Value;
+
+    let preset_val = crate::win_utils::parse_jsonc_value(preset_raw)
+        .map_err(|e| format!("Invalid preset JSON: {}", e))?;
+    let Some(preset_obj) = preset_val.as_object() else {
+        return Err("Preset root must be a JSON object".to_string());
+    };
+
+    let mut target_val = match existing_raw {
+        Some(raw) if !raw.trim().is_empty() => crate::win_utils::parse_jsonc_value(raw)
+            .map_err(|e| format!("Existing settings.json has invalid JSONC syntax: {}", e))?,
+        _ => Value::Object(serde_json::Map::new()),
+    };
+    let Some(target_obj) = target_val.as_object_mut() else {
+        return Err("Existing settings.json root is not a JSON object".to_string());
+    };
+
+    for (k, v) in preset_obj {
+        if matches!(
+            k.as_str(),
+            "workbench.colorCustomizations"
+                | "editor.tokenColorCustomizations"
+                | "editor.semanticTokenColorCustomizations"
+        ) {
+            if let Some(src_map) = v.as_object() {
+                let dst_entry = target_obj
+                    .entry(k.clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(dst_map) = dst_entry.as_object_mut() {
+                    for (sub_k, sub_v) in src_map {
+                        dst_map.insert(sub_k.clone(), sub_v.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        if is_vscode_visual_theme_key(k) {
+            target_obj.insert(k.clone(), v.clone());
+        } else if is_vscode_optional_font_key(k) && !target_obj.contains_key(k) {
+            target_obj.insert(k.clone(), v.clone());
+        }
+    }
+
+    serde_json::to_string_pretty(&target_val).map_err(|e| e.to_string())
+}
+
 pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
     let lang = SuiteConfig::load().lang();
     let Some(presets_dir) = find_repo_asset_dir("vscode\\presets") else {
@@ -920,20 +1009,37 @@ pub fn apply_vscode_preset(preset_id: &str) -> Result<String, String> {
             crate::i18n::tr(lang, "не знайдено", "not found")
         ));
     }
+    let preset_raw = std::fs::read_to_string(&preset_file).map_err(|e| e.to_string())?;
+
     let Ok(appdata) = std::env::var("APPDATA") else {
         return Err(
             crate::i18n::tr(lang, "Не знайдено %APPDATA%", "%APPDATA% not found").to_string(),
         );
     };
     let vsc_user = PathBuf::from(appdata).join("Code").join("User");
-    let _ = std::fs::create_dir_all(&vsc_user);
+    std::fs::create_dir_all(&vsc_user).map_err(|e| e.to_string())?;
     let settings_path = vsc_user.join("settings.json");
 
-    if settings_path.is_file() {
+    let existing_raw = if settings_path.is_file() {
         let bak = vsc_user.join(format!("settings.backup_{}.json", unix_millis_stamp()));
-        let _ = std::fs::copy(&settings_path, &bak);
-    }
-    std::fs::copy(&preset_file, &settings_path).map_err(|e| {
+        std::fs::copy(&settings_path, &bak).map_err(|e| {
+            format!(
+                "{}: {}",
+                crate::i18n::tr(
+                    lang,
+                    "Не вдалося створити резервну копію settings.json",
+                    "Failed to create settings.json backup"
+                ),
+                e
+            )
+        })?;
+        Some(std::fs::read_to_string(&settings_path).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let merged_json = merge_vscode_preset_jsonc(existing_raw.as_deref(), &preset_raw)?;
+    crate::win_utils::atomic_write_file(&settings_path, merged_json.as_bytes()).map_err(|e| {
         format!(
             "{}: {}",
             crate::i18n::tr(lang, "Помилка запису", "Write error"),
@@ -967,5 +1073,62 @@ mod tests {
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains(r"<Command>C:\Users\Богдан\A&amp;B\AetherSuite.exe</Command>"));
         assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+    }
+
+    #[test]
+    fn merge_vscode_preset_preserves_user_settings_and_supports_jsonc() {
+        let existing = r##"{
+            // User's custom SDK & proxy settings
+            "rust-analyzer.server.path": "C:\\cargo\\bin\\rust-analyzer.exe",
+            "http.proxy": "http://127.0.0.1:7890",
+            "github.copilot.enable": { "*": true },
+            "editor.fontFamily": "JetBrains Mono",
+            "workbench.colorCustomizations": {
+                "[Solarized Dark]": { "editor.background": "#002b36" },
+            }, /* trailing comma above */
+        }"##;
+        let preset = r##"{
+            "github.copilot.enable": { "*": false },
+            "files.autoSave": "afterDelay",
+            "workbench.colorTheme": "Catppuccin Mocha",
+            "editor.fontFamily": "Cascadia Code",
+            "editor.lineHeight": 1.6,
+            "workbench.colorCustomizations": {
+                "[Catppuccin Mocha]": { "editor.background": "#0f0c18" }
+            }
+        }"##;
+
+        let merged = merge_vscode_preset_jsonc(Some(existing), preset).expect("JSONC merge");
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+
+        // User settings untouched:
+        assert_eq!(
+            parsed["rust-analyzer.server.path"].as_str(),
+            Some(r"C:\cargo\bin\rust-analyzer.exe")
+        );
+        assert_eq!(parsed["http.proxy"].as_str(), Some("http://127.0.0.1:7890"));
+        assert_eq!(parsed["github.copilot.enable"]["*"].as_bool(), Some(true));
+        assert!(parsed.get("files.autoSave").is_none());
+        // User's explicit font preserved, missing lineHeight added:
+        assert_eq!(parsed["editor.fontFamily"].as_str(), Some("JetBrains Mono"));
+        assert_eq!(parsed["editor.lineHeight"].as_f64(), Some(1.6));
+        // Theme updated and colorCustomizations deep-merged:
+        assert_eq!(
+            parsed["workbench.colorTheme"].as_str(),
+            Some("Catppuccin Mocha")
+        );
+        assert_eq!(
+            parsed["workbench.colorCustomizations"]["[Solarized Dark]"]["editor.background"]
+                .as_str(),
+            Some("#002b36")
+        );
+        assert_eq!(
+            parsed["workbench.colorCustomizations"]["[Catppuccin Mocha]"]["editor.background"]
+                .as_str(),
+            Some("#0f0c18")
+        );
+
+        // Invalid existing JSONC must return Err rather than overwriting:
+        assert!(merge_vscode_preset_jsonc(Some("{ broken json "), preset).is_err());
     }
 }

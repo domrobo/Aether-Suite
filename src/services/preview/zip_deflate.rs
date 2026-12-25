@@ -12,6 +12,7 @@ pub struct ZipEntryMeta {
     pub name: String,
     pub is_dir: bool,
     pub method: u16,
+    pub crc32: u32,
     pub compressed_size: u32,
     pub uncompressed_size: u32,
     pub local_header_offset: u32,
@@ -65,6 +66,7 @@ pub fn zip_list_entries_from_file(path: &Path) -> Option<Vec<ZipEntryMeta>> {
             break;
         }
         let method = read_u16_le(&cd, pos + 10)?;
+        let crc32 = read_u32_le(&cd, pos + 16)?;
         let compressed_size = read_u32_le(&cd, pos + 20)?;
         let uncompressed_size = read_u32_le(&cd, pos + 24)?;
         let name_len = read_u16_le(&cd, pos + 28)? as usize;
@@ -79,6 +81,7 @@ pub fn zip_list_entries_from_file(path: &Path) -> Option<Vec<ZipEntryMeta>> {
             name,
             is_dir,
             method,
+            crc32,
             compressed_size,
             uncompressed_size,
             local_header_offset,
@@ -88,15 +91,12 @@ pub fn zip_list_entries_from_file(path: &Path) -> Option<Vec<ZipEntryMeta>> {
     Some(out)
 }
 
-pub fn zip_extract_entry_from_file_with_entries(
+fn read_zip_entry_compressed(
     path: &Path,
-    entries: &[ZipEntryMeta],
-    target: &str,
+    entry: &ZipEntryMeta,
+    max_compressed: usize,
 ) -> Option<Vec<u8>> {
-    let entry = entries
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(target))?;
-    if entry.compressed_size > 24 * 1024 * 1024 {
+    if (entry.compressed_size as usize) > max_compressed {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
@@ -113,9 +113,51 @@ pub fn zip_extract_entry_from_file_with_entries(
     f.seek(SeekFrom::Start(data_start)).ok()?;
     let mut comp = vec![0u8; entry.compressed_size as usize];
     f.read_exact(&mut comp).ok()?;
+    Some(comp)
+}
+
+pub fn zip_extract_entry_from_file_with_entries(
+    path: &Path,
+    entries: &[ZipEntryMeta],
+    target: &str,
+) -> Option<Vec<u8>> {
+    let entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(target))?;
+    let comp = read_zip_entry_compressed(path, entry, 24 * 1024 * 1024)?;
     match entry.method {
         0 => Some(comp),
-        8 => inflate_raw(&comp, (entry.uncompressed_size as usize).min(12 * 1024 * 1024)),
+        8 => inflate_raw(&comp, (entry.uncompressed_size as usize).min(6 * 1024 * 1024)),
+        _ => None,
+    }
+}
+
+/// Strictly extracts and verifies a ZIP entry without Quick Look's 6 MiB preview truncation.
+/// Validates both exact `uncompressed_size` and IEEE `CRC-32` against the Central Directory.
+pub fn zip_extract_entry_verified(
+    path: &Path,
+    entries: &[ZipEntryMeta],
+    target: &str,
+    max_uncompressed: usize,
+) -> Option<Vec<u8>> {
+    let entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(target))?;
+    let expected_size = entry.uncompressed_size as usize;
+    if expected_size > max_uncompressed {
+        return None;
+    }
+    let comp = read_zip_entry_compressed(path, entry, max_uncompressed.saturating_add(65_536))?;
+    match entry.method {
+        0 => {
+            if comp.len() != expected_size
+                || crate::win_utils::crc32_ieee(&comp) != entry.crc32
+            {
+                return None;
+            }
+            Some(comp)
+        }
+        8 => inflate_raw_exact(&comp, expected_size, entry.crc32, max_uncompressed),
         _ => None,
     }
 }
@@ -308,8 +350,35 @@ impl HuffmanTree {
     }
 }
 
+/// Quick Look preview decompressor (caps output at 6 MiB for fast text/XML inspection).
 pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
-    const MAX_OUT: usize = 6 * 1024 * 1024;
+    const PREVIEW_MAX_OUT: usize = 6 * 1024 * 1024;
+    inflate_raw_inner(input, hint_cap, PREVIEW_MAX_OUT, true)
+}
+
+/// Exact, non-truncating DEFLATE decompressor that verifies exact output length and IEEE CRC-32.
+pub fn inflate_raw_exact(
+    input: &[u8],
+    expected_size: usize,
+    expected_crc32: u32,
+    max_limit: usize,
+) -> Option<Vec<u8>> {
+    if expected_size > max_limit {
+        return None;
+    }
+    let out = inflate_raw_inner(input, expected_size, expected_size, false)?;
+    if out.len() != expected_size || crate::win_utils::crc32_ieee(&out) != expected_crc32 {
+        return None;
+    }
+    Some(out)
+}
+
+fn inflate_raw_inner(
+    input: &[u8],
+    hint_cap: usize,
+    max_out: usize,
+    allow_truncate: bool,
+) -> Option<Vec<u8>> {
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -330,7 +399,7 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
     ];
 
     let mut br = BitReader::new(input);
-    let mut out = Vec::with_capacity(hint_cap.min(MAX_OUT));
+    let mut out = Vec::with_capacity(hint_cap.min(max_out));
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -343,7 +412,12 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
                 if (len as u16) != !nlen {
                     return None;
                 }
-                if out.len() + len > MAX_OUT {
+                if out.len() + len > max_out {
+                    if allow_truncate {
+                        let remain = max_out.saturating_sub(out.len());
+                        br.read_aligned_bytes(remain, &mut out)?;
+                        return Some(out);
+                    }
                     return None;
                 }
                 br.read_aligned_bytes(len, &mut out)?;
@@ -365,8 +439,8 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
                     let hdist = br.read_bits(5)? as usize + 1;
                     let hclen = br.read_bits(4)? as usize + 4;
                     let mut cl_lens = [0u8; 19];
-                    for i in 0..hclen {
-                        cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+                    for &slot in CL_ORDER.iter().take(hclen) {
+                        cl_lens[slot] = br.read_bits(3)? as u8;
                     }
                     let cl_tree = HuffmanTree::from_lengths(&cl_lens)?;
                     let mut lengths = Vec::with_capacity(hlit + hdist);
@@ -402,8 +476,8 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
                 loop {
                     let sym = lit_tree.decode(&mut br)?;
                     if sym < 256 {
-                        if out.len() >= MAX_OUT {
-                            return Some(out);
+                        if out.len() >= max_out {
+                            return if allow_truncate { Some(out) } else { None };
                         }
                         out.push(sym as u8);
                     } else if sym == 256 {
@@ -425,8 +499,8 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
                             return None;
                         }
                         for _ in 0..length {
-                            if out.len() >= MAX_OUT {
-                                return Some(out);
+                            if out.len() >= max_out {
+                                return if allow_truncate { Some(out) } else { None };
                             }
                             let b = out[out.len() - dist];
                             out.push(b);
@@ -441,4 +515,55 @@ pub fn inflate_raw(input: &[u8], hint_cap: usize) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_stored_deflate_stream(payload: &[u8]) -> Vec<u8> {
+        let mut stream = Vec::with_capacity(payload.len() + (payload.len() / 65535 + 1) * 5);
+        let chunks: Vec<&[u8]> = if payload.is_empty() {
+            vec![&[][..]]
+        } else {
+            payload.chunks(65_535).collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            stream.push(if is_last { 0x01 } else { 0x00 }); // BFINAL + BTYPE=00 (stored)
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            stream.extend_from_slice(&len.to_le_bytes());
+            stream.extend_from_slice(&nlen.to_le_bytes());
+            stream.extend_from_slice(chunk);
+        }
+        stream
+    }
+
+    #[test]
+    fn inflate_raw_exact_decompresses_above_6mib_and_verifies_crc32() {
+        // 7 MiB > 6 MiB preview limit
+        let size = 7 * 1024 * 1024 + 321;
+        let mut payload = vec![0u8; size];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
+        let crc = crate::win_utils::crc32_ieee(&payload);
+        let deflate = encode_stored_deflate_stream(&payload);
+
+        // Preview decompressor caps at 6 MiB:
+        let preview = inflate_raw(&deflate, size).expect("preview ok");
+        assert_eq!(preview.len(), 6 * 1024 * 1024);
+
+        // Exact decompressor extracts full 7 MiB and validates CRC-32:
+        let exact =
+            inflate_raw_exact(&deflate, size, crc, 16 * 1024 * 1024).expect("exact 7 MiB ok");
+        assert_eq!(exact.len(), size);
+        assert_eq!(exact, payload);
+
+        // Corrupted CRC-32 must be rejected:
+        assert!(inflate_raw_exact(&deflate, size, crc ^ 1, 16 * 1024 * 1024).is_none());
+        // Wrong expected size must be rejected:
+        assert!(inflate_raw_exact(&deflate, size - 1, crc, 16 * 1024 * 1024).is_none());
+    }
 }

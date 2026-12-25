@@ -17,8 +17,10 @@ use crate::services::preview::{file_subtitle, format_size, PreviewContent, Previ
 use crate::smtc::wait_winrt_op;
 
 fn wait_winrt_action(action: IAsyncAction, timeout_ms: u64) -> bool {
-    if action.Status().ok() == Some(AsyncStatus::Completed) {
-        return action.GetResults().is_ok();
+    match action.Status().ok() {
+        Some(AsyncStatus::Completed) => return action.GetResults().is_ok(),
+        Some(AsyncStatus::Canceled | AsyncStatus::Error) => return false,
+        _ => {}
     }
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair2 = Arc::clone(&pair);
@@ -29,15 +31,24 @@ fn wait_winrt_action(action: IAsyncAction, timeout_ms: u64) -> bool {
         }
         Ok(())
     }));
-    if action.Status().ok() == Some(AsyncStatus::Completed) {
-        return action.GetResults().is_ok();
+    match action.Status().ok() {
+        Some(AsyncStatus::Completed) => return action.GetResults().is_ok(),
+        Some(AsyncStatus::Canceled | AsyncStatus::Error) => return false,
+        _ => {}
     }
     if let Ok(guard) = pair.0.lock() {
         let _ = pair
             .1
             .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |done| !*done);
     }
-    action.Status().ok() == Some(AsyncStatus::Completed) && action.GetResults().is_ok()
+    match action.Status().ok() {
+        Some(AsyncStatus::Completed) => action.GetResults().is_ok(),
+        Some(AsyncStatus::Started) => {
+            let _ = action.Cancel();
+            false
+        }
+        _ => false,
+    }
 }
 
 pub fn render_pdf_page_bytes(path: &Path, page_index: u32, max_dim: u32) -> Option<(Vec<u8>, u32)> {
@@ -57,36 +68,50 @@ pub fn render_pdf_page_bytes(path: &Path, page_index: u32, max_dim: u32) -> Opti
         }
         let idx = page_index.min(count - 1);
         let page = doc.GetPage(idx).ok()?;
-        let sz = page.Size().ok()?;
-        let w = sz.Width.max(1.0) as f64;
-        let h = sz.Height.max(1.0) as f64;
-        let scale = (max_dim as f64 / w.max(h)).clamp(0.25, 3.0);
-        let dst_w = (w * scale).round().max(64.0) as u32;
-        let dst_h = (h * scale).round().max(64.0) as u32;
+        let page_res = (|| -> Option<(Vec<u8>, u32)> {
+            let sz = page.Size().ok()?;
+            let w = sz.Width.max(1.0) as f64;
+            let h = sz.Height.max(1.0) as f64;
+            let scale = (max_dim as f64 / w.max(h)).clamp(0.25, 3.0);
+            let dst_w = (w * scale).round().max(64.0) as u32;
+            let dst_h = (h * scale).round().max(64.0) as u32;
 
-        let opts = PdfPageRenderOptions::new().ok()?;
-        let _ = opts.SetDestinationWidth(dst_w);
-        let _ = opts.SetDestinationHeight(dst_h);
+            let opts = PdfPageRenderOptions::new().ok()?;
+            let _ = opts.SetDestinationWidth(dst_w);
+            let _ = opts.SetDestinationHeight(dst_h);
 
-        let stream = InMemoryRandomAccessStream::new().ok()?;
-        let action = page.RenderWithOptionsToStreamAsync(&stream, &opts).ok()?;
-        if !wait_winrt_action(action, 3500) {
-            return None;
-        }
-        let size = stream.Size().ok()?;
-        if size == 0 || size > 32 * 1024 * 1024 {
-            return None;
-        }
-        let input = stream.GetInputStreamAt(0).ok()?;
-        let reader = DataReader::CreateDataReader(&input).ok()?;
-        let load_op: IAsyncOperation<u32> = reader.LoadAsync(size as u32).ok()?.cast().ok()?;
-        let loaded = wait_winrt_op(load_op, 2500)?;
-        if loaded == 0 {
-            return None;
-        }
-        let mut bytes = vec![0u8; loaded as usize];
-        reader.ReadBytes(&mut bytes).ok()?;
-        Some((bytes, count))
+            let stream = InMemoryRandomAccessStream::new().ok()?;
+            let stream_res = (|| -> Option<(Vec<u8>, u32)> {
+                let action = page.RenderWithOptionsToStreamAsync(&stream, &opts).ok()?;
+                if !wait_winrt_action(action, 3500) {
+                    return None;
+                }
+                let size = stream.Size().ok()?;
+                if size == 0 || size > 32 * 1024 * 1024 {
+                    return None;
+                }
+                let input = stream.GetInputStreamAt(0).ok()?;
+                let reader = DataReader::CreateDataReader(&input).ok()?;
+                let read_res = (|| -> Option<Vec<u8>> {
+                    let load_op: IAsyncOperation<u32> =
+                        reader.LoadAsync(size as u32).ok()?.cast().ok()?;
+                    let loaded = wait_winrt_op(load_op, 2500)?;
+                    if loaded == 0 {
+                        return None;
+                    }
+                    let mut bytes = vec![0u8; loaded as usize];
+                    reader.ReadBytes(&mut bytes).ok()?;
+                    Some(bytes)
+                })();
+                let _ = reader.Close();
+                let _ = input.Close();
+                Some((read_res?, count))
+            })();
+            let _ = stream.Close();
+            stream_res
+        })();
+        let _ = page.Close();
+        page_res
     });
 
     handle.join().ok().flatten()

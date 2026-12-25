@@ -15,7 +15,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,12 +28,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
-    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gdip::{
@@ -46,8 +47,8 @@ use crate::services::ole_drop::{
     register_file_drop_target, revoke_file_drop_target, start_ole_drag_files,
 };
 use crate::services::share_prep::{
-    convert_image_to_jpeg_temp, drain_pocket_inbox, is_supported_image_ext,
-    pack_pocket_items_to_temp_zip, strip_image_metadata_to_temp,
+    cleanup_stale_pocket_temp_files, convert_image_to_jpeg_temp, drain_pocket_inbox,
+    is_supported_image_ext, pack_pocket_items_to_temp_zip, strip_image_metadata_to_temp,
 };
 use crate::suite_ipc::{
     SuiteConfig, ACT_MODULE_QUIT, ACT_POCKET_INGEST_INBOX, MSG_POCKET_ACTION, MSG_POCKET_RELOAD,
@@ -76,6 +77,16 @@ const HOTKEY_ID: i32 = 9088;
 const TIMER_EDGE_POLL: usize = 1;
 const WM_APP_FILE_DRAG_ENTER: u32 = WM_APP + 70;
 const WM_APP_STRIP_FILES_DROPPED: u32 = WM_APP + 71;
+const WM_APP_PREP_DONE: u32 = WM_APP + 72;
+
+enum PocketPrepResult {
+    ZipDone(Result<(String, usize), ()>),
+    ReplacedPaths {
+        paths: Vec<String>,
+        changed_count: usize,
+        is_jpg: bool,
+    },
+}
 
 // ============================================================================
 // Pocket Shelf State & Liquid Glass UI
@@ -106,8 +117,11 @@ struct PocketApp {
     r_prep_zip: RectI,
     r_prep_jpg: RectI,
     r_prep_exif: RectI,
-    r_rows: Vec<(RectI, RectI)>, // (row_rect, remove_btn_rect)
+    r_rows: Vec<(usize, RectI, RectI)>, // (item_index, row_rect, remove_btn_rect)
+    scroll_offset: usize,
     status_msg: String,
+    prep_busy: bool,
+    prep_slot: Arc<Mutex<Option<PocketPrepResult>>>,
     hover_id: i32,               // 1=close, 2=clear, 3=drag_all, 4=paste, 5=zip, 6=jpg, 7=exif, 100+i=row, 200+i=remove
     drag_arm: Option<(i32, PointI)>, // (0=all, 1+idx=single)
     tracking_mouse: bool,
@@ -288,6 +302,11 @@ impl PocketApp {
         if self.items.len() > 24 {
             self.items.remove(0);
         }
+        if self.items.len() > 6 {
+            self.scroll_offset = self.items.len() - 6;
+        } else {
+            self.scroll_offset = 0;
+        }
     }
 
     /// Pastes copied files (`CF_HDROP`), screenshots/images (`CF_BITMAP`), or file path text
@@ -352,17 +371,21 @@ impl PocketApp {
             } else if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).as_bool() {
                 let raw = GetClipboardData(CF_UNICODETEXT_FMT);
                 if !raw.is_null() {
-                    let ptr = GlobalLock(HGLOBAL(raw)) as *const u16;
-                    if !ptr.is_null() {
-                        let mut len = 0usize;
-                        while len < 1024 && *ptr.add(len) != 0 {
-                            len += 1;
-                        }
-                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                        let _ = GlobalUnlock(HGLOBAL(raw));
-                        let trimmed = s.trim().trim_matches('"');
-                        if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
-                            added_paths.push(trimmed.to_string());
+                    let max_u16 = (GlobalSize(HGLOBAL(raw)) / 2).min(1024);
+                    if max_u16 > 0 {
+                        let ptr = GlobalLock(HGLOBAL(raw)) as *const u16;
+                        if !ptr.is_null() {
+                            let mut len = 0usize;
+                            while len < max_u16 && *ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let s =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                            let _ = GlobalUnlock(HGLOBAL(raw));
+                            let trimmed = s.trim().trim_matches('"');
+                            if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
+                                added_paths.push(trimmed.to_string());
+                            }
                         }
                     }
                 }
@@ -408,89 +431,163 @@ impl PocketApp {
     }
 
     fn action_pack_zip(&mut self) {
-        if self.items.is_empty() {
+        if self.items.is_empty() || self.prep_busy {
+            return;
+        }
+        let paths: Vec<String> = self.items.iter().map(|i| i.path.clone()).collect();
+        let count = paths.len();
+        let lang = self.suite_cfg.lang();
+        self.prep_busy = true;
+        self.status_msg = tr(lang, "Пакування ZIP...", "Packing ZIP...").to_string();
+        self.render();
+
+        let slot = Arc::clone(&self.prep_slot);
+        let hwnd_val = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = match pack_pocket_items_to_temp_zip(&paths) {
+                Ok(zip_path) => Ok((zip_path.to_string_lossy().into_owned(), count)),
+                Err(_) => Err(()),
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(PocketPrepResult::ZipDone(outcome));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut c_void),
+                    WM_APP_PREP_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn action_convert_jpg(&mut self) {
+        if self.items.is_empty() || self.prep_busy {
             return;
         }
         let paths: Vec<String> = self.items.iter().map(|i| i.path.clone()).collect();
         let lang = self.suite_cfg.lang();
-        match pack_pocket_items_to_temp_zip(&paths) {
-            Ok(zip_path) => {
-                let count = paths.len();
-                self.items.clear();
-                self.add_file(zip_path.to_string_lossy().into_owned());
-                self.status_msg = format!(
-                    "ZIP ({} {})",
-                    count,
-                    tr(lang, "файл.", "files")
+        self.prep_busy = true;
+        self.status_msg = tr(lang, "Конвертація JPG...", "Converting JPG...").to_string();
+        self.render();
+
+        let slot = Arc::clone(&self.prep_slot);
+        let hwnd_val = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut changed_count = 0usize;
+            let mut out_paths = Vec::with_capacity(paths.len());
+            for src in paths {
+                let p = PathBuf::from(&src);
+                if is_supported_image_ext(&p) {
+                    if let Some(jpg_path) = convert_image_to_jpeg_temp(&p, 82) {
+                        out_paths.push(jpg_path.to_string_lossy().into_owned());
+                        changed_count += 1;
+                        continue;
+                    }
+                }
+                out_paths.push(src);
+            }
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(PocketPrepResult::ReplacedPaths {
+                    paths: out_paths,
+                    changed_count,
+                    is_jpg: true,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut c_void),
+                    WM_APP_PREP_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
                 );
             }
-            Err(_) => {
-                self.status_msg = tr(lang, "Помилка ZIP", "ZIP error").to_string();
-            }
-        }
-        self.render();
-    }
-
-    fn action_convert_jpg(&mut self) {
-        let lang = self.suite_cfg.lang();
-        let mut converted = 0usize;
-        let mut next_items: Vec<PocketItem> = Vec::with_capacity(self.items.len());
-        for it in self.items.drain(..) {
-            let p = PathBuf::from(&it.path);
-            if is_supported_image_ext(&p) {
-                if let Some(jpg_path) = convert_image_to_jpeg_temp(&p, 82) {
-                    let s = jpg_path.to_string_lossy().into_owned();
-                    let name = jpg_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&s)
-                        .to_string();
-                    let icon = load_file_icon(&s);
-                    next_items.push(PocketItem { path: s, name, icon });
-                    converted += 1;
-                    continue;
-                }
-            }
-            next_items.push(it);
-        }
-        self.items = next_items;
-        self.status_msg = if converted > 0 {
-            format!("{} → JPG (82%)", converted)
-        } else {
-            tr(lang, "Немає зображень", "No images").to_string()
-        };
-        self.render();
+        });
     }
 
     fn action_strip_exif(&mut self) {
+        if self.items.is_empty() || self.prep_busy {
+            return;
+        }
+        let paths: Vec<String> = self.items.iter().map(|i| i.path.clone()).collect();
         let lang = self.suite_cfg.lang();
-        let mut cleaned = 0usize;
-        let mut next_items: Vec<PocketItem> = Vec::with_capacity(self.items.len());
-        for it in self.items.drain(..) {
-            let p = PathBuf::from(&it.path);
-            if is_supported_image_ext(&p) {
-                if let Some(clean_path) = strip_image_metadata_to_temp(&p) {
-                    let s = clean_path.to_string_lossy().into_owned();
-                    let name = clean_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&s)
-                        .to_string();
-                    let icon = load_file_icon(&s);
-                    next_items.push(PocketItem { path: s, name, icon });
-                    cleaned += 1;
-                    continue;
+        self.prep_busy = true;
+        self.status_msg = tr(lang, "Очищення EXIF...", "Stripping EXIF...").to_string();
+        self.render();
+
+        let slot = Arc::clone(&self.prep_slot);
+        let hwnd_val = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut changed_count = 0usize;
+            let mut out_paths = Vec::with_capacity(paths.len());
+            for src in paths {
+                let p = PathBuf::from(&src);
+                if is_supported_image_ext(&p) {
+                    if let Some(clean_path) = strip_image_metadata_to_temp(&p) {
+                        out_paths.push(clean_path.to_string_lossy().into_owned());
+                        changed_count += 1;
+                        continue;
+                    }
+                }
+                out_paths.push(src);
+            }
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(PocketPrepResult::ReplacedPaths {
+                    paths: out_paths,
+                    changed_count,
+                    is_jpg: false,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut c_void),
+                    WM_APP_PREP_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn apply_prep_result(&mut self) {
+        self.prep_busy = false;
+        let Some(res) = self.prep_slot.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let lang = self.suite_cfg.lang();
+        match res {
+            PocketPrepResult::ZipDone(Ok((zip_path, count))) => {
+                self.items.clear();
+                self.add_file(zip_path);
+                self.status_msg = format!("ZIP ({} {})", count, tr(lang, "файл.", "files"));
+            }
+            PocketPrepResult::ZipDone(Err(())) => {
+                self.status_msg = tr(lang, "Помилка ZIP", "ZIP error").to_string();
+            }
+            PocketPrepResult::ReplacedPaths {
+                paths,
+                changed_count,
+                is_jpg,
+            } => {
+                if changed_count > 0 {
+                    self.items.clear();
+                    for p in paths {
+                        self.add_file(p);
+                    }
+                    self.status_msg = if is_jpg {
+                        format!("{} → JPG (82%)", changed_count)
+                    } else {
+                        format!("{} {}", changed_count, tr(lang, "без EXIF", "EXIF stripped"))
+                    };
+                } else {
+                    self.status_msg = tr(lang, "Немає зображень", "No images").to_string();
                 }
             }
-            next_items.push(it);
         }
-        self.items = next_items;
-        self.status_msg = if cleaned > 0 {
-            format!("{} {}", cleaned, tr(lang, "без EXIF", "EXIF stripped"))
-        } else {
-            tr(lang, "Немає зображень", "No images").to_string()
-        };
-        self.render();
+        if self.is_open {
+            self.render();
+        }
     }
 
     fn render(&mut self) {
@@ -687,14 +784,28 @@ impl PocketApp {
                     );
                 } else {
                     let row_h = self.s(34.0);
+                    let row_step = row_h + self.s(4.0);
+                    let max_vis = (((list_bot - list_top + self.s(4.0)) / row_step).max(1)) as usize;
+                    let max_scroll = self.items.len().saturating_sub(max_vis);
+                    if self.scroll_offset > max_scroll {
+                        self.scroll_offset = max_scroll;
+                    }
+                    let show_sb = self.items.len() > max_vis;
+                    let row_w = card.width - self.s(if show_sb { 32.0 } else { 24.0 });
                     let mut ry = list_top;
-                    for (i, it) in self.items.iter().take(6).enumerate() {
+                    for (i, it) in self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .skip(self.scroll_offset)
+                        .take(max_vis)
+                    {
                         if ry + row_h > list_bot {
                             break;
                         }
-                        let rr = RectI::new(card.x + self.s(12.0), ry, card.width - self.s(24.0), row_h);
+                        let rr = RectI::new(card.x + self.s(12.0), ry, row_w, row_h);
                         let rm_r = RectI::new(rr.right() - self.s(24.0), rr.y + self.s(7.0), self.s(20.0), self.s(20.0));
-                        self.r_rows.push((rr, rm_r));
+                        self.r_rows.push((i, rr, rm_r));
 
                         let hov_row = self.hover_id == (100 + i as i32);
                         let hov_rm = self.hover_id == (200 + i as i32);
@@ -727,7 +838,31 @@ impl PocketApp {
                             g.fill_ellipse_i(&rmb, rm_r);
                         }
                         g.draw_string("✕", &f_sub, if hov_rm { &wb } else { &sub_b }, RectF::from_rect(rm_r), &sf_c);
-                        ry += row_h + self.s(4.0);
+                        ry += row_step;
+                    }
+                    if show_sb {
+                        let sb_x = card.right() - self.s(14.0);
+                        let sb_w = self.s(4.0).max(3);
+                        let track_h = (list_bot - list_top - self.s(4.0)).max(24);
+                        let track_r = RectI::new(sb_x, list_top, sb_w, track_h);
+                        if let Some(tp) = GraphicsPath::round_rect(track_r, sb_w) {
+                            let tb = SolidBrush::new(SuiteTheme::with_alpha(th.sub_rim, 40));
+                            g.fill_path(&tb, &tp);
+                        }
+                        let thumb_h = ((track_h * max_vis as i32) / (self.items.len() as i32))
+                            .clamp(self.s(18.0), track_h);
+                        let travel = (track_h - thumb_h).max(0);
+                        let thumb_y = list_top
+                            + if max_scroll > 0 {
+                                (travel * self.scroll_offset as i32) / (max_scroll as i32)
+                            } else {
+                                0
+                            };
+                        let thumb_r = RectI::new(sb_x, thumb_y, sb_w, thumb_h);
+                        if let Some(thp) = GraphicsPath::round_rect(thumb_r, sb_w) {
+                            let thb = SolidBrush::new(SuiteTheme::with_alpha(th.accent1, 165));
+                            g.fill_path(&thb, &thp);
+                        }
                     }
                 }
 
@@ -860,12 +995,12 @@ impl PocketApp {
         if !self.r_prep_exif.is_empty() && self.r_prep_exif.contains_pt(pt) {
             return 7;
         }
-        for (i, (rr, rm)) in self.r_rows.iter().enumerate() {
+        for &(real_idx, rr, rm) in &self.r_rows {
             if rm.contains_pt(pt) {
-                return 200 + i as i32;
+                return 200 + real_idx as i32;
             }
             if rr.contains_pt(pt) {
-                return 100 + i as i32;
+                return 100 + real_idx as i32;
             }
         }
         0
@@ -946,6 +1081,10 @@ unsafe extern "system" fn pocket_wnd_proc(
                     app.open_shelf();
                 }
             });
+            return LRESULT(0);
+        }
+        WM_APP_PREP_DONE => {
+            with_app(|app| app.apply_prep_result());
             return LRESULT(0);
         }
         WM_DROPFILES => {
@@ -1040,6 +1179,7 @@ unsafe extern "system" fn pocket_wnd_proc(
                     1 => app.close_shelf(),
                     2 => {
                         app.items.clear();
+                        app.scroll_offset = 0;
                         app.status_msg.clear();
                         app.render();
                     }
@@ -1062,6 +1202,10 @@ unsafe extern "system" fn pocket_wnd_proc(
                         let idx = (h - 200) as usize;
                         if idx < app.items.len() {
                             app.items.remove(idx);
+                            let max_s = app.items.len().saturating_sub(6);
+                            if app.scroll_offset > max_s {
+                                app.scroll_offset = max_s;
+                            }
                             app.render();
                         }
                     }
@@ -1072,6 +1216,25 @@ unsafe extern "system" fn pocket_wnd_proc(
         }
         WM_LBUTTONUP => {
             with_app(|app| app.drag_arm = None);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.is_open || app.items.len() <= 6 {
+                    return;
+                }
+                let max_scroll = app.items.len().saturating_sub(6);
+                let next = if delta > 0 {
+                    app.scroll_offset.saturating_sub(1)
+                } else {
+                    (app.scroll_offset + 1).min(max_scroll)
+                };
+                if next != app.scroll_offset {
+                    app.scroll_offset = next;
+                    app.render();
+                }
+            });
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -1151,7 +1314,7 @@ unsafe extern "system" fn pocket_wnd_proc(
                 return LRESULT(0);
             }
             if (am != 0 && msg == am && wparam.0 == ACT_MODULE_QUIT) || (qm != 0 && msg == qm) {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
         }
@@ -1283,7 +1446,10 @@ pub fn run() {
             r_prep_jpg: RectI::empty(),
             r_prep_exif: RectI::empty(),
             r_rows: Vec::new(),
+            scroll_offset: 0,
             status_msg: String::new(),
+            prep_busy: false,
+            prep_slot: Arc::new(Mutex::new(None)),
             hover_id: 0,
             drag_arm: None,
             tracking_mouse: false,
@@ -1293,6 +1459,10 @@ pub fn run() {
 
         APP.with(|c| *c.borrow_mut() = Some(app));
         with_app(|app| app.ingest_inbox_files());
+        std::thread::spawn(|| {
+            let empty = std::collections::HashSet::new();
+            cleanup_stale_pocket_temp_files(&empty);
+        });
         let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 80, None);
 
         let mut msg = MSG::default();
@@ -1300,6 +1470,20 @@ pub fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        // Revoke OLE IDropTarget, destroy windows, and drop GDI+/surface state BEFORE OleUninitialize!
+        let _ = KillTimer(hwnd, TIMER_EDGE_POLL);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        APP.with(|c| {
+            if let Some(mut app) = c.borrow_mut().take() {
+                if !app.strip_hwnd.0.is_null() {
+                    revoke_file_drop_target(app.strip_hwnd);
+                    let _ = DestroyWindow(app.strip_hwnd);
+                    app.strip_hwnd = HWND::default();
+                }
+            }
+        });
+        let _ = DestroyWindow(hwnd);
         OleUninitialize();
     }
 }

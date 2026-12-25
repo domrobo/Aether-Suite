@@ -11,8 +11,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, ShellLink,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, ShellLink,
+    SHFILEINFOW, SHGFI_SYSICONINDEX, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 
 use crate::gdip::Bitmap;
@@ -96,6 +96,37 @@ pub fn extract_shell_thumbnail(path: &Path, size: i32) -> Option<Bitmap> {
             .GetImage(
                 SIZE { cx: size, cy: size },
                 SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+        let bmp = Bitmap::from_hbitmap(hbmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        bmp
+    }
+}
+
+/// Extracts a high-DPI transparent application or file icon for Fast Preview cards.
+pub fn extract_shell_icon(path: &Path) -> Option<Bitmap> {
+    let w = to_wide(&path.to_string_lossy());
+    unsafe {
+        let mut shfi = SHFILEINFOW::default();
+        if SHGetFileInfoW(
+            PCWSTR(w.as_ptr()),
+            Default::default(),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        ) != 0
+        {
+            if let Some(bmp) = crate::services::explorer_sync::extract_from_image_list(shfi.iIcon) {
+                return Some(bmp);
+            }
+        }
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: 96, cy: 96 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
             .ok()?;
         let bmp = Bitmap::from_hbitmap(hbmp);

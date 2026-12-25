@@ -43,6 +43,55 @@ type EvQueryFn = unsafe extern "system" fn(BOOL) -> BOOL;
 type EvGetNumResultsFn = unsafe extern "system" fn() -> u32;
 type EvGetResultFullPathNameFn = unsafe extern "system" fn(u32, *mut u16, u32);
 
+#[derive(Clone, Copy)]
+struct EverythingApi {
+    set_search: EvSetSearchFn,
+    set_max: EvSetMaxFn,
+    run_query: EvQueryFn,
+    get_num: EvGetNumResultsFn,
+    get_path: EvGetResultFullPathNameFn,
+}
+
+fn everything_api() -> Option<&'static (EverythingApi, std::sync::Mutex<()>)> {
+    static CACHE: std::sync::OnceLock<Option<(EverythingApi, std::sync::Mutex<()>)>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| unsafe {
+            let candidates = [
+                exe_dir().join("Everything64.dll"),
+                PathBuf::from("Everything64.dll"),
+                PathBuf::from(r"C:\Program Files\Everything\Everything64.dll"),
+                PathBuf::from(r"C:\Program Files (x86)\Everything\Everything32.dll"),
+            ];
+            let mut hmod = None;
+            for c in &candidates {
+                let w = to_wide(&c.to_string_lossy());
+                if let Ok(m) = LoadLibraryW(PCWSTR(w.as_ptr())) {
+                    hmod = Some(m);
+                    break;
+                }
+            }
+            let hmod = hmod?;
+            let p_set = GetProcAddress(hmod, PCSTR(b"Everything_SetSearchW\0".as_ptr()))?;
+            let p_max = GetProcAddress(hmod, PCSTR(b"Everything_SetMax\0".as_ptr()))?;
+            let p_query = GetProcAddress(hmod, PCSTR(b"Everything_QueryW\0".as_ptr()))?;
+            let p_num = GetProcAddress(hmod, PCSTR(b"Everything_GetNumResults\0".as_ptr()))?;
+            let p_path =
+                GetProcAddress(hmod, PCSTR(b"Everything_GetResultFullPathNameW\0".as_ptr()))?;
+            Some((
+                EverythingApi {
+                    set_search: std::mem::transmute(p_set),
+                    set_max: std::mem::transmute(p_max),
+                    run_query: std::mem::transmute(p_query),
+                    get_num: std::mem::transmute(p_num),
+                    get_path: std::mem::transmute(p_path),
+                },
+                std::sync::Mutex::new(()),
+            ))
+        })
+        .as_ref()
+}
+
 /// Queries a running Voidtools Everything instance if `Everything64.dll` is available
 /// next to `AetherSuite.exe`, in `PATH`, or in `C:\Program Files\Everything\`.
 pub fn try_query_everything_sdk(query: &str, max_results: usize) -> Option<Vec<SpotlightItem>> {
@@ -50,47 +99,17 @@ pub fn try_query_everything_sdk(query: &str, max_results: usize) -> Option<Vec<S
     if q.len() < 2 {
         return None;
     }
-    let candidates = [
-        exe_dir().join("Everything64.dll"),
-        PathBuf::from("Everything64.dll"),
-        PathBuf::from(r"C:\Program Files\Everything\Everything64.dll"),
-        PathBuf::from(r"C:\Program Files (x86)\Everything\Everything32.dll"),
-    ];
+    let (api, lock) = everything_api()?;
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
     unsafe {
-        let mut hmod = None;
-        for c in &candidates {
-            let w = to_wide(&c.to_string_lossy());
-            if let Ok(m) = LoadLibraryW(PCWSTR(w.as_ptr())) {
-                hmod = Some(m);
-                break;
-            }
-        }
-        let hmod = hmod?;
-
-        let (Some(p_set), Some(p_max), Some(p_query), Some(p_num), Some(p_path)) = (
-            GetProcAddress(hmod, PCSTR(b"Everything_SetSearchW\0".as_ptr())),
-            GetProcAddress(hmod, PCSTR(b"Everything_SetMax\0".as_ptr())),
-            GetProcAddress(hmod, PCSTR(b"Everything_QueryW\0".as_ptr())),
-            GetProcAddress(hmod, PCSTR(b"Everything_GetNumResults\0".as_ptr())),
-            GetProcAddress(hmod, PCSTR(b"Everything_GetResultFullPathNameW\0".as_ptr())),
-        ) else {
-            return None;
-        };
-
-        let set_search: EvSetSearchFn = std::mem::transmute(p_set);
-        let set_max: EvSetMaxFn = std::mem::transmute(p_max);
-        let run_query: EvQueryFn = std::mem::transmute(p_query);
-        let get_num: EvGetNumResultsFn = std::mem::transmute(p_num);
-        let get_path: EvGetResultFullPathNameFn = std::mem::transmute(p_path);
-
         let qw = to_wide(q);
-        set_search(qw.as_ptr());
-        set_max(max_results as u32);
-        if !run_query(BOOL(1)).as_bool() {
+        (api.set_search)(qw.as_ptr());
+        (api.set_max)(max_results as u32);
+        if !(api.run_query)(BOOL(1)).as_bool() {
             return None;
         }
-        let count = (get_num() as usize).min(max_results);
+        let count = ((api.get_num)() as usize).min(max_results);
         if count == 0 {
             return Some(Vec::new());
         }
@@ -98,7 +117,7 @@ pub fn try_query_everything_sdk(query: &str, max_results: usize) -> Option<Vec<S
         let mut buf = vec![0u16; 1024];
         for i in 0..count {
             buf[0] = 0;
-            get_path(i as u32, buf.as_mut_ptr(), buf.len() as u32);
+            (api.get_path)(i as u32, buf.as_mut_ptr(), buf.len() as u32);
             let full = from_wide_nul(&buf);
             if full.is_empty() {
                 continue;

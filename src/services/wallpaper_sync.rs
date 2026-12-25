@@ -20,7 +20,7 @@ use crate::theme::{
     broadcast_theme_sync, crystal_glass_adaptive_theme, save_adaptive_theme,
     try_build_adaptive_theme_from_bitmap, try_build_adaptive_theme_from_samples, SuiteTheme,
 };
-use crate::win_utils::{my_pictures_dir, primary_screen_bounds, reg_read_hkcu_string, unix_millis_stamp};
+use crate::win_utils::{my_pictures_dir, reg_read_hkcu_string, unix_millis_stamp};
 
 pub fn find_wallpaper_engine_dir() -> Option<PathBuf> {
     if let Some(inst) = reg_read_hkcu_string("Software\\WallpaperEngine", "installDirectory") {
@@ -345,8 +345,9 @@ pub fn load_best_wallpaper_bitmap(active_file: &str) -> Option<Bitmap> {
 }
 
 fn wait_winrt_action(act: IAsyncAction, timeout_ms: u64) {
-    if act.Status().ok() == Some(AsyncStatus::Completed) {
-        return;
+    match act.Status().ok() {
+        Some(AsyncStatus::Completed | AsyncStatus::Canceled | AsyncStatus::Error) => return,
+        _ => {}
     }
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair2 = Arc::clone(&pair);
@@ -357,14 +358,18 @@ fn wait_winrt_action(act: IAsyncAction, timeout_ms: u64) {
         }
         Ok(())
     }));
-    if act.Status().ok() == Some(AsyncStatus::Completed) {
-        return;
+    match act.Status().ok() {
+        Some(AsyncStatus::Completed | AsyncStatus::Canceled | AsyncStatus::Error) => return,
+        _ => {}
     }
     if let Ok(guard) = pair.0.lock() {
         let _ = pair
             .1
             .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |d| !*d);
-    };
+    }
+    if act.Status().ok() == Some(AsyncStatus::Started) {
+        let _ = act.Cancel();
+    }
 }
 
 pub fn save_and_apply_lock_screen_bitmap(bmp: &Bitmap) {
@@ -375,7 +380,8 @@ pub fn save_and_apply_lock_screen_bitmap(bmp: &Bitmap) {
     let _ = std::fs::create_dir_all(&ls_dir);
     let out_path = ls_dir.join(format!("lockscreen_{}.jpg", unix_millis_stamp()));
 
-    let mon = primary_screen_bounds();
+    let target_idx = crate::suite_ipc::SuiteConfig::load().target_monitor;
+    let mon = crate::win_utils::resolve_target_monitor(target_idx).bounds;
     let target_w = mon.width.max(1920);
     let target_h = mon.height.max(1080);
 

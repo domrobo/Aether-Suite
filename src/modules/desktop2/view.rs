@@ -165,6 +165,9 @@ impl AppState {
             let dpi = self.dpi;
 
             for (idx, it) in self.items.iter_mut().enumerate() {
+                if it.hit_rect.is_empty() {
+                    continue;
+                }
                 if self.is_dragging
                     && (self.drag_idx == Some(idx) || (group_drag && self.selected_set.contains(&idx)))
                 {
@@ -196,6 +199,9 @@ impl AppState {
                 if group_drag {
                     for &idx in &self.selected_set {
                         if let Some(it) = self.items.get_mut(idx) {
+                            if it.hit_rect.is_empty() {
+                                continue;
+                            }
                             let drag_rect = RectI::new(
                                 (it.hit_rect.x + group_dx)
                                     .clamp(0, self.screen_w - it.hit_rect.width),

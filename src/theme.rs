@@ -505,13 +505,13 @@ pub fn save_adaptive_theme(t: &SuiteTheme) {
         text_sub: t.text_sub.0,
     };
     if let Ok(json) = serde_json::to_string(&data) {
-        let _ = std::fs::write(adaptive_theme_path(), json);
+        let _ = crate::win_utils::atomic_write_file(&adaptive_theme_path(), json.as_bytes());
     }
 }
 
 pub fn load_adaptive_theme() -> Option<SuiteTheme> {
-    let raw = std::fs::read_to_string(adaptive_theme_path()).ok()?;
-    let d: AdaptiveThemeFile = serde_json::from_str(&raw).ok()?;
+    let d: AdaptiveThemeFile =
+        crate::win_utils::read_json_with_retry_and_corrupt_backup(&adaptive_theme_path())?;
     Some(SuiteTheme {
         name: "Авто (шпалери)",
         swatch_color: Color(d.swatch),

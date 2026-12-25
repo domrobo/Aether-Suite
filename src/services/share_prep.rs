@@ -7,11 +7,13 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::gdip::Bitmap;
-use crate::win_utils::unix_millis_stamp;
+use crate::win_utils::{
+    crc32_ieee_finalize, crc32_ieee_init, crc32_ieee_update, unix_millis_stamp,
+};
 
 pub fn pocket_temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("AetherPocket");
@@ -29,34 +31,73 @@ pub fn enqueue_pocket_inbox(path: &Path) -> bool {
     writeln!(f, "{}", path.to_string_lossy()).is_ok()
 }
 
-/// Drains all queued file paths from the Pocket inbox queue file.
+/// Atomically drains all queued file paths from the Pocket inbox queue file by renaming
+/// `inbox.txt` to an isolated `.drain` file before reading so concurrent Spotlight appends are never lost.
 pub fn drain_pocket_inbox() -> Vec<String> {
-    let inbox = pocket_temp_dir().join("inbox.txt");
-    let Ok(raw) = fs::read_to_string(&inbox) else {
+    static DRAIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let dir = pocket_temp_dir();
+    let inbox = dir.join("inbox.txt");
+    if !inbox.is_file() {
+        return Vec::new();
+    }
+    let seq = DRAIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let drain_path = dir.join(format!("inbox.{}.{}.drain", std::process::id(), seq));
+    let target = if fs::rename(&inbox, &drain_path).is_ok() {
+        drain_path
+    } else {
+        inbox
+    };
+    let Ok(raw) = fs::read_to_string(&target) else {
         return Vec::new();
     };
-    let _ = fs::remove_file(&inbox);
+    let _ = fs::remove_file(&target);
     raw.lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect()
 }
 
+/// Removes temporary screenshots, ZIP archives, and stripped/converted images in `%TEMP%\AetherPocket`
+/// older than 24 hours that are not currently held in `active_paths`.
+pub fn cleanup_stale_pocket_temp_files(active_paths: &HashSet<String>) {
+    let dir = pocket_temp_dir();
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.starts_with("inbox") {
+            continue;
+        }
+        let full_low = p.to_string_lossy().to_lowercase();
+        if active_paths.contains(&full_low) {
+            continue;
+        }
+        let is_stale = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 // ============================================================================
 // 1. Pure-Rust PKZIP Archiver (CRC-32 + UTF-8 flags, Store method 0)
 // ============================================================================
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
 
 fn collect_zip_inputs(
     root: &Path,
@@ -134,42 +175,72 @@ pub fn pack_files_to_zip(paths: &[PathBuf], out_zip: &Path) -> Result<usize, Str
     if let Some(parent) = out_zip.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut f = File::create(out_zip).map_err(|e| e.to_string())?;
+    let raw_out = File::create(out_zip).map_err(|e| e.to_string())?;
+    let mut f = BufWriter::with_capacity(64 * 1024, raw_out);
     let mut central: Vec<u8> = Vec::new();
     let mut offset: u32 = 0;
     let mut used_names: HashSet<String> = HashSet::new();
     let mut count: u16 = 0;
+    let mut copy_buf = vec![0u8; 64 * 1024];
 
     for (raw_name, src_path) in entries {
-        let Ok(data) = fs::read(&src_path) else {
+        let Ok(src_file) = File::open(&src_path) else {
             continue;
         };
-        if data.len() > u32::MAX as usize {
+        let Ok(meta) = src_file.metadata() else {
+            continue;
+        };
+        if meta.len() > (u32::MAX as u64) - 65_536 {
             continue;
         }
+
         let unique_name = make_unique_zip_name(&raw_name.replace('\\', "/"), &mut used_names);
         let name_bytes = unique_name.as_bytes();
         let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-        let data_crc = crc32(&data);
-        let size = data.len() as u32;
         let flags: u16 = 0x0800; // UTF-8 filename encoding
         let method: u16 = 0; // Store
 
-        // Local File Header (30 bytes + name)
+        let lfh_pos = offset as u64;
+        // Write initial Local File Header (CRC-32 & sizes patched after single-pass streaming)
         let mut lfh = [0u8; 30];
         lfh[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
         lfh[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed 2.0
         lfh[6..8].copy_from_slice(&flags.to_le_bytes());
         lfh[8..10].copy_from_slice(&method.to_le_bytes());
-        lfh[14..18].copy_from_slice(&data_crc.to_le_bytes());
-        lfh[18..22].copy_from_slice(&size.to_le_bytes());
-        lfh[22..26].copy_from_slice(&size.to_le_bytes());
         lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
 
         f.write_all(&lfh).map_err(|e| e.to_string())?;
         f.write_all(&name_bytes[..name_len as usize])
             .map_err(|e| e.to_string())?;
-        f.write_all(&data).map_err(|e| e.to_string())?;
+
+        let mut reader = BufReader::with_capacity(64 * 1024, src_file);
+        let mut crc_state = crc32_ieee_init();
+        let mut streamed_bytes: u64 = 0;
+        loop {
+            let n = reader.read(&mut copy_buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            streamed_bytes += n as u64;
+            if streamed_bytes > u32::MAX as u64 {
+                return Err("File exceeds 4 GiB ZIP32 entry limit".to_string());
+            }
+            crc_state = crc32_ieee_update(crc_state, &copy_buf[..n]);
+            f.write_all(&copy_buf[..n]).map_err(|e| e.to_string())?;
+        }
+        let data_crc = crc32_ieee_finalize(crc_state);
+        let size = streamed_bytes as u32;
+
+        let end_pos = f.stream_position().map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(lfh_pos + 14))
+            .map_err(|e| e.to_string())?;
+        let mut patch = [0u8; 12];
+        patch[0..4].copy_from_slice(&data_crc.to_le_bytes());
+        patch[4..8].copy_from_slice(&size.to_le_bytes());
+        patch[8..12].copy_from_slice(&size.to_le_bytes());
+        f.write_all(&patch).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(end_pos))
+            .map_err(|e| e.to_string())?;
 
         // Central Directory Header (46 bytes + name)
         let mut cdh = [0u8; 46];
@@ -209,6 +280,7 @@ pub fn pack_files_to_zip(paths: &[PathBuf], out_zip: &Path) -> Result<usize, Str
     eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
     eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
     f.write_all(&eocd).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
 
     Ok(count as usize)
 }
@@ -393,9 +465,7 @@ pub fn convert_image_to_jpeg_temp(src: &Path, quality: u32) -> Option<PathBuf> {
         .and_then(|s| s.to_str())
         .unwrap_or("image");
     let out = pocket_temp_dir().join(format!("{}_{}.jpg", stem, unix_millis_stamp()));
-    if bmp.save_jpeg_quality(&out, quality.clamp(30, 98)) {
-        Some(out)
-    } else if bmp.save_jpeg(&out) {
+    if bmp.save_jpeg_quality(&out, quality.clamp(30, 98)) || bmp.save_jpeg(&out) {
         Some(out)
     } else {
         None

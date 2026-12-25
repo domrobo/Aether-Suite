@@ -87,6 +87,9 @@ impl D2dCache {
                 return None;
             };
             if hbm.is_invalid() || bits.is_null() {
+                if !hbm.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(hbm.0));
+                }
                 let _ = DeleteDC(mem_dc);
                 return None;
             }

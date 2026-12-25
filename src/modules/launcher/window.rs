@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -21,23 +20,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, IsWindowVisible,
-    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SIZE_MINIMIZED, SIZE_RESTORED,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
 use crate::core::render_cache::PixelLayerCache;
 use crate::ecosystem::{
-    check_github_release, cleanup_old_update_binary, download_and_apply_update, ReleaseInfo,
+    check_github_release, cleanup_old_update_binary, prepare_update_binary, ReleaseInfo,
     APP_VERSION,
 };
 use crate::gdip::{
@@ -64,11 +62,11 @@ use crate::theme::{
 };
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
-    acquire_single_instance, apply_window_blur_clipped, cursor_pos, enumerate_monitors,
-    format_hotkey, get_system_dpi_scale, get_window_dpi_scale, pick_open_profile_path,
-    pick_save_profile_path, primary_screen_bounds, primary_working_area, register_window_message,
-    scale, set_dpi_aware, shell_open_uri, to_wide, toggle_classic_desktop_icons, FrostedBackdrop,
-    MonitorInfo,
+    acquire_single_instance, apply_window_blur_clipped, cursor_pos, decode_wm_char_utf16,
+    enumerate_monitors, exe_dir, format_hotkey, get_window_dpi_scale, pick_open_profile_path,
+    pick_save_profile_path, primary_screen_bounds, register_window_message,
+    resolve_target_monitor, scale, set_dpi_aware, shell_open_uri, to_wide,
+    toggle_classic_desktop_icons, ComInitGuard, FrostedBackdrop, MonitorInfo,
 };
 
 #[link(name = "winmm")]
@@ -92,6 +90,20 @@ const TIMER_SLIDER_COMMIT: usize = 5;
 const TIMER_DRAG_RENDER: usize = 6;
 const WM_APP_TRAY: u32 = WM_APP + 40;
 const WM_APP_UPDATE_RES: u32 = WM_APP + 41;
+const WM_APP_UPDATE_READY_RESTART: u32 = WM_APP + 42;
+const WM_APP_MOD_SYNC_DONE: u32 = WM_APP + 43;
+
+static PENDING_UPDATE_RESTART: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static SINGLE_PROC_QUIT_WAIT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+enum DeferredLauncherOp {
+    None,
+    Minimize,
+    ExportProfile,
+    ImportProfile,
+    QuitSuite,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct LauncherShellKey {
@@ -132,6 +144,7 @@ pub(super) struct LauncherApp {
 
     pub(super) content_viewport: RectI,
     pub(super) recording_in_scroll: bool,
+    pub(super) pending_surrogate: Option<u16>,
     pub(super) theme: SuiteTheme,
 
     pub(super) update_slot: Arc<Mutex<Option<Result<ReleaseInfo, String>>>>,
@@ -745,20 +758,19 @@ impl LauncherApp {
         self.sync_anim_timer();
     }
 
-    fn minimize_to_taskbar(&mut self) {
+    fn prepare_minimize_to_taskbar(&mut self) -> bool {
         if !self.is_visible {
-            return;
+            return false;
         }
         self.hover_hit = None;
         self.drag_slider = DragSlider::None;
         self.dragging_win = false;
+        self.end_drag_blur_session();
         self.anim.hiding_pending = false;
         self.anim.win_alpha = 1.0;
         self.anim.win_alpha_target = 1.0;
         self.sync_anim_timer();
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-        }
+        true
     }
 
     fn hide_to_tray(&mut self) {
@@ -768,6 +780,7 @@ impl LauncherApp {
         self.hover_hit = None;
         self.drag_slider = DragSlider::None;
         self.dragging_win = false;
+        self.end_drag_blur_session();
         self.anim.begin_close();
         self.sync_anim_timer();
     }
@@ -777,6 +790,7 @@ impl LauncherApp {
         self.hover_hit = None;
         self.drag_slider = DragSlider::None;
         self.dragging_win = false;
+        self.end_drag_blur_session();
         self.anim.hiding_pending = false;
         self.anim.win_alpha = 0.0;
         self.anim.win_alpha_target = 0.0;
@@ -851,10 +865,12 @@ impl LauncherApp {
         }
     }
 
-    fn handle_click(&mut self, id: HitId, hit_rect: RectI, pt: PointI) {
+    fn handle_click(&mut self, id: HitId, hit_rect: RectI, pt: PointI) -> DeferredLauncherOp {
         match id {
             HitId::WinMinimize => {
-                self.minimize_to_taskbar();
+                if self.prepare_minimize_to_taskbar() {
+                    return DeferredLauncherOp::Minimize;
+                }
             }
             HitId::WinCloseToTray => {
                 self.hide_to_tray();
@@ -867,10 +883,13 @@ impl LauncherApp {
                 self.sync_anim_timer();
             }
             HitId::QuitEntireSuite => {
-                broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
-                unsafe {
-                    PostQuitMessage(0);
+                if self.vm.state.suite_cfg.single_process_mode {
+                    SINGLE_PROC_QUIT_WAIT.store(true, Ordering::Relaxed);
+                    stop_all_modules();
+                } else {
+                    broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
                 }
+                return DeferredLauncherOp::QuitSuite;
             }
             HitId::ToggleModule(idx) => {
                 let module = match idx {
@@ -923,8 +942,10 @@ impl LauncherApp {
             }
             HitId::ToggleAutostart => {
                 let next = !self.vm.state.autostart_on;
-                set_suite_autostart_enabled(next);
                 self.vm.state.autostart_on = next;
+                std::thread::spawn(move || {
+                    set_suite_autostart_enabled(next);
+                });
                 let lang = self.lang();
                 self.show_toast(
                     if next {
@@ -936,7 +957,7 @@ impl LauncherApp {
                     } else {
                         tr(
                             lang,
-                            "Автозапуск із Windows вимкнено",
+                            "Автозапуск із Windows вимкнуто",
                             "Launch with Windows disabled",
                         )
                     },
@@ -950,10 +971,21 @@ impl LauncherApp {
                 self.vm.state.suite_cfg.single_process_mode =
                     !self.vm.state.suite_cfg.single_process_mode;
                 self.suite_store.save(&self.vm.state.suite_cfg);
-                stop_all_modules();
-                wait_all_modules_stopped(900);
-                sync_modules_with_config(&self.vm.state.suite_cfg);
-                let _ = self.refresh_live_states();
+                let cfg_snapshot = self.vm.state.suite_cfg.clone();
+                let hwnd_val = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    stop_all_modules();
+                    wait_all_modules_stopped(900);
+                    sync_modules_with_config(&cfg_snapshot);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_val as *mut std::ffi::c_void),
+                            WM_APP_MOD_SYNC_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
                 let lang = self.lang();
                 self.show_toast(
                     if self.vm.state.suite_cfg.single_process_mode {
@@ -980,7 +1012,7 @@ impl LauncherApp {
             }
             HitId::CheckUpdate => {
                 if self.vm.state.update_checking {
-                    return;
+                    return DeferredLauncherOp::None;
                 }
                 self.vm.state.update_checking = true;
                 self.vm.state.update_status = tr(
@@ -1009,11 +1041,11 @@ impl LauncherApp {
             }
             HitId::ApplyUpdate => {
                 let Some(info) = self.vm.state.update_info.clone() else {
-                    return;
+                    return DeferredLauncherOp::None;
                 };
                 if let Some(url) = info.exe_download_url {
                     if self.vm.state.update_checking {
-                        return;
+                        return DeferredLauncherOp::None;
                     }
                     self.vm.state.update_checking = true;
                     let lang = self.lang();
@@ -1033,8 +1065,21 @@ impl LauncherApp {
                     );
                     let slot = Arc::clone(&self.update_slot);
                     let hwnd_val = self.hwnd.0 as isize;
-                    std::thread::spawn(move || {
-                        if let Err(err) = download_and_apply_update(&url) {
+                    std::thread::spawn(move || match prepare_update_binary(&url) {
+                        Ok(new_exe_path) => {
+                            if let Ok(mut restart_slot) = PENDING_UPDATE_RESTART.lock() {
+                                *restart_slot = Some(new_exe_path);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_val as *mut std::ffi::c_void),
+                                    WM_APP_UPDATE_READY_RESTART,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        Err(err) => {
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(Err(err));
                             }
@@ -1097,40 +1142,10 @@ impl LauncherApp {
                 self.dispatch_vm(LauncherCmd::ResetHotkeys);
             }
             HitId::ExportProfile => {
-                let lang = self.lang();
-                if let Some(path) = pick_save_profile_path(self.hwnd) {
-                    let prof = self.vm.capture_profile();
-                    match prof.export_to(&path) {
-                        Ok(()) => self.show_toast(
-                            tr(
-                                lang,
-                                "Профіль експортовано",
-                                "Profile exported",
-                            ),
-                            false,
-                        ),
-                        Err(e) => self.show_toast(
-                            format!("{}: {}", tr(lang, "Помилка експорту", "Export error"), e),
-                            true,
-                        ),
-                    }
-                }
+                return DeferredLauncherOp::ExportProfile;
             }
             HitId::ImportProfile => {
-                let lang = self.lang();
-                if let Some(path) = pick_open_profile_path(self.hwnd) {
-                    match SuiteProfile::import_from(&path) {
-                        Ok(_) => {
-                            let repo = JsonFileStore::<SuiteProfile>::new(&path);
-                            let fx = self.vm.import_profile_from_repo(&repo);
-                            self.execute_effects(fx);
-                        }
-                        Err(e) => self.show_toast(
-                            format!("{}: {}", tr(lang, "Помилка імпорту", "Import error"), e),
-                            true,
-                        ),
-                    }
-                }
+                return DeferredLauncherOp::ImportProfile;
             }
             HitId::CreateDesktopShortcut => {
                 let lang = self.lang();
@@ -1349,6 +1364,59 @@ impl LauncherApp {
                 }
             }
         }
+        DeferredLauncherOp::None
+    }
+}
+
+fn run_deferred_launcher_op(hwnd: HWND, op: DeferredLauncherOp) {
+    match op {
+        DeferredLauncherOp::None => {}
+        DeferredLauncherOp::Minimize => unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        DeferredLauncherOp::QuitSuite => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        DeferredLauncherOp::ExportProfile => {
+            if let Some(path) = pick_save_profile_path(hwnd) {
+                with_app(|app| {
+                    let lang = app.lang();
+                    let prof = app.vm.capture_profile();
+                    match prof.export_to(&path) {
+                        Ok(()) => app.show_toast(
+                            tr(lang, "Профіль експортовано", "Profile exported"),
+                            false,
+                        ),
+                        Err(e) => app.show_toast(
+                            format!("{}: {}", tr(lang, "Помилка експорту", "Export error"), e),
+                            true,
+                        ),
+                    }
+                });
+            }
+        }
+        DeferredLauncherOp::ImportProfile => {
+            if let Some(path) = pick_open_profile_path(hwnd) {
+                match SuiteProfile::import_from(&path) {
+                    Ok(_) => {
+                        with_app(|app| {
+                            let repo = JsonFileStore::<SuiteProfile>::new(&path);
+                            let fx = app.vm.import_profile_from_repo(&repo);
+                            app.execute_effects(fx);
+                        });
+                    }
+                    Err(e) => {
+                        with_app(|app| {
+                            let lang = app.lang();
+                            app.show_toast(
+                                format!("{}: {}", tr(lang, "Помилка імпорту", "Import error"), e),
+                                true,
+                            );
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1469,6 +1537,18 @@ unsafe extern "system" fn launcher_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_APP_UPDATE_READY_RESTART => {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        WM_APP_MOD_SYNC_DONE => {
+            with_app(|app| {
+                if app.refresh_live_states() && app.is_visible {
+                    app.render();
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
@@ -1531,17 +1611,26 @@ unsafe extern "system" fn launcher_wnd_proc(
                 ];
 
                 if let Some(cmd) = show_tray_popup_menu(hwnd, &entries) {
+                    let mut quit_now = false;
                     with_app(|app| match cmd {
                         1 => app.show_window(),
                         2 => SuiteModule::Desktop2.trigger_ui(),
                         3 => SuiteModule::Widget.trigger_ui(),
                         4 => SuiteModule::Dashboard.trigger_ui(),
                         9 => {
-                            broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
-                            PostQuitMessage(0);
+                            if app.vm.state.suite_cfg.single_process_mode {
+                                SINGLE_PROC_QUIT_WAIT.store(true, Ordering::Relaxed);
+                                stop_all_modules();
+                            } else {
+                                broadcast_msg(MSG_SUITE_QUIT_ALL, 0);
+                            }
+                            quit_now = true;
                         }
                         _ => {}
                     });
+                    if quit_now {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
             return LRESULT(0);
@@ -1618,12 +1707,13 @@ unsafe extern "system" fn launcher_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = unpack_pt(lparam);
+            let mut deferred = DeferredLauncherOp::None;
             with_app(|app| {
                 if !app.is_visible {
                     return;
                 }
                 if let Some((id, rect)) = app.hit_at(pt) {
-                    app.handle_click(id, rect, pt);
+                    deferred = app.handle_click(id, rect, pt);
                     return;
                 }
                 // Dragging from top bar / sidebar brand area
@@ -1643,10 +1733,10 @@ unsafe extern "system" fn launcher_wnd_proc(
                     let _ = SetCapture(hwnd);
                 }
             });
+            run_deferred_launcher_op(hwnd, deferred);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             with_app(|app| {
                 let was_win_drag = app.dragging_win;
                 let was_dragging = was_win_drag || !matches!(app.drag_slider, DragSlider::None);
@@ -1660,6 +1750,24 @@ unsafe extern "system" fn launcher_wnd_proc(
                         && app.is_visible
                     {
                         app.last_drag_render = Instant::now();
+                        app.render();
+                    }
+                }
+            });
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                let was_dragging = app.dragging_win || !matches!(app.drag_slider, DragSlider::None);
+                app.dragging_win = false;
+                app.drag_slider = DragSlider::None;
+                let had_blur_session =
+                    app.drag_timer_period_on || app.drag_fg_surf.is_some() || app.drag_render_pending;
+                if was_dragging || had_blur_session {
+                    app.flush_deferred_slider_commits();
+                    app.end_drag_blur_session();
+                    if app.is_visible {
                         app.render();
                     }
                 }
@@ -1710,13 +1818,13 @@ unsafe extern "system" fn launcher_wnd_proc(
             }
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    with_app(|app| {
+            with_app(|app| {
+                if let Some(ch) = decode_wm_char_utf16(&mut app.pending_surrogate, wparam.0) {
+                    if !ch.is_control() {
                         app.dispatch_vm(LauncherCmd::PushCityChar(ch));
-                    });
+                    }
                 }
-            }
+            });
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -1727,6 +1835,20 @@ unsafe extern "system" fn launcher_wnd_proc(
                 app.card_h = app.s(564.0);
                 app.width = app.card_w + app.pad * 2;
                 app.height = app.card_h + app.pad * 2;
+                if lparam.0 != 0 {
+                    let suggested = &*(lparam.0 as *const windows::Win32::Foundation::RECT);
+                    app.left = suggested.left;
+                    app.top = suggested.top;
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    app.left,
+                    app.top,
+                    app.width,
+                    app.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 app.surface = None;
                 app.shell_cache.clear();
                 app.refresh_cached_meta();
@@ -1783,7 +1905,7 @@ unsafe extern "system" fn launcher_wnd_proc(
             }
             let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
             if qm != 0 && msg == qm {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
@@ -1832,9 +1954,7 @@ pub fn run_launcher(start_minimized: bool) {
     );
     THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let com_guard = ComInitGuard::init_sta();
 
     let suite_store = JsonFileStore::<SuiteConfig>::new(SuiteConfig::path());
     let veil_store = JsonFileStore::<VeilConfig>::new(VeilConfig::path());
@@ -1845,8 +1965,9 @@ pub fn run_launcher(start_minimized: bool) {
     // Ensure enabled modules are spawned right away
     sync_modules_with_config(&suite_cfg);
 
-    let dpi = get_system_dpi_scale();
-    let wa = primary_working_area();
+    let init_mon = resolve_target_monitor(suite_cfg.target_monitor);
+    let dpi = init_mon.dpi_scale;
+    let wa = init_mon.work_area;
 
     let pad = scale(16.0, dpi);
     let card_w = scale(784.0, dpi);
@@ -1860,7 +1981,7 @@ pub fn run_launcher(start_minimized: bool) {
         let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let app_icon_big = LoadImageW(
             hinst,
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
             IMAGE_ICON,
             0,
             0,
@@ -1871,7 +1992,7 @@ pub fn run_launcher(start_minimized: bool) {
         .unwrap_or_default();
         let app_icon_sm = LoadImageW(
             hinst,
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
             IMAGE_ICON,
             16,
             16,
@@ -1980,6 +2101,7 @@ pub fn run_launcher(start_minimized: bool) {
             vm: LauncherViewModel::new(state),
             content_viewport: RectI::empty(),
             recording_in_scroll: false,
+            pending_surrogate: None,
             theme: load_active_theme(),
             update_slot: Arc::new(Mutex::new(None)),
             hit_zones: Vec::with_capacity(48),
@@ -2039,6 +2161,51 @@ pub fn run_launcher(start_minimized: bool) {
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        // Cleanly drop LauncherApp (removing TrayIcon from Windows shell) and release COM & mutex
+        // BEFORE spawning the updated binary so there is zero self-kill race or mutex collision.
+        APP.with(|cell| {
+            if let Some(mut app) = cell.borrow_mut().take() {
+                app.flush_deferred_slider_commits();
+                app.end_drag_blur_session();
+                if app.anim_timer_on {
+                    let _ = KillTimer(hwnd, TIMER_ANIM);
+                    let _ = timeEndPeriod(1);
+                    app.anim_timer_on = false;
+                }
+            }
+        });
+        let _ = UnregisterHotKey(hwnd, HOTKEY_LAUNCHER_ID);
+        let _ = DestroyWindow(hwnd);
+    }
+
+    drop(com_guard);
+    drop(guard);
+
+    if SINGLE_PROC_QUIT_WAIT.swap(false, Ordering::Relaxed) {
+        wait_all_modules_stopped(1500);
+    }
+
+    let restart_exe = PENDING_UPDATE_RESTART
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(cur_exe) = restart_exe {
+        let spawned = std::process::Command::new(&cur_exe)
+            .current_dir(exe_dir())
+            .spawn();
+        if spawned.is_err() {
+            // Automatic rollback if the newly written binary fails OS process creation
+            let old_exe = cur_exe.with_extension("exe.old");
+            if old_exe.is_file() {
+                let _ = std::fs::remove_file(&cur_exe);
+                if std::fs::rename(&old_exe, &cur_exe).is_ok() {
+                    let _ = std::process::Command::new(&cur_exe)
+                        .current_dir(exe_dir())
+                        .spawn();
+                }
+            }
         }
     }
 }

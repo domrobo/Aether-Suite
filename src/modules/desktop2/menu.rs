@@ -5,9 +5,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, KillTimer, PostQuitMessage, SetForegroundWindow, SetTimer,
-    SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DestroyWindow, KillTimer, SetForegroundWindow, SetTimer, SetWindowPos,
+    HWND_TOPMOST, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gdip::{
@@ -15,24 +14,29 @@ use crate::gdip::{
     PointI, RectF, RectI, SolidBrush, StringFormat, STRING_ALIGN_CENTER, STRING_ALIGN_NEAR,
 };
 use crate::modules::desktop2::model::{AetherMenuRow, MenuAction, MenuState};
-use crate::modules::desktop2::window::{AppState, TIMER_FSW_DEBOUNCE, TIMER_TOAST};
+use crate::modules::desktop2::window::{AppState, DeferredD2Op, TIMER_TOAST};
 use crate::suite_ipc::{
     is_suite_autostart_enabled, open_launcher_window, set_suite_autostart_enabled,
 };
 use crate::theme::SuiteTheme;
 use crate::win_utils::{
-    cursor_pos, scale, shell_select_in_explorer, show_explorer_context_menu, to_wide,
-    toggle_classic_desktop_icons, user_desktop_dir,
+    cursor_pos, scale, shell_select_in_explorer, to_wide, toggle_classic_desktop_icons,
+    user_desktop_dir,
 };
 
 impl AppState {
+    pub(super) fn take_context_menu_hwnd(&mut self) -> Option<HWND> {
+        self.menu_open = false;
+        self.menu
+            .take()
+            .map(|m| m.hwnd)
+            .filter(|h| !h.0.is_null())
+    }
+
     pub(super) fn close_context_menu(&mut self) {
-        if let Some(m) = self.menu.take() {
-            self.menu_open = false;
-            if !m.hwnd.0.is_null() {
-                unsafe {
-                    let _ = DestroyWindow(m.hwnd);
-                }
+        if let Some(mh) = self.take_context_menu_hwnd() {
+            unsafe {
+                let _ = DestroyWindow(mh);
             }
         }
     }
@@ -354,7 +358,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn execute_menu_action(&mut self, act: MenuAction) {
+    pub(super) fn execute_menu_action(&mut self, act: MenuAction) -> DeferredD2Op {
         match act {
             MenuAction::OpenItem => {
                 if let Some(idx) = self.context_item_idx {
@@ -384,7 +388,10 @@ impl AppState {
                         self.selected_set.insert(idx);
                     }
                     self.selected_idx = Some(idx);
-                    self.delete_selected_to_recycle_bin();
+                    let paths = self.collect_selected_recycle_paths();
+                    if !paths.is_empty() {
+                        return DeferredD2Op::RecyclePaths(paths);
+                    }
                 }
             }
             MenuAction::NativeExplorerMenu => {
@@ -394,11 +401,7 @@ impl AppState {
                         let pt = cursor_pos();
                         if !p.is_empty() {
                             self.menu_open = true;
-                            show_explorer_context_menu(self.veil_hwnd, &p, pt);
-                            self.menu_open = false;
-                            unsafe {
-                                let _ = SetTimer(self.veil_hwnd, TIMER_FSW_DEBOUNCE, 600, None);
-                            }
+                            return DeferredD2Op::ExplorerMenu { path: p, pt };
                         }
                     }
                 }
@@ -444,8 +447,10 @@ impl AppState {
                 self.update_sensor_visibility_now();
             }
             MenuAction::ToggleStartup => {
-                let cur = is_suite_autostart_enabled();
-                set_suite_autostart_enabled(!cur);
+                std::thread::spawn(|| {
+                    let cur = is_suite_autostart_enabled();
+                    set_suite_autostart_enabled(!cur);
+                });
             }
             MenuAction::CreateNewFolder => {
                 if let Some(desk) = user_desktop_dir() {
@@ -460,10 +465,7 @@ impl AppState {
                 }
             }
             MenuAction::ResyncExplorer => {
-                self.sync_with_explorer_and_save_cache();
-                if self.is_open {
-                    self.redraw_layered_surface(0);
-                }
+                self.spawn_async_explorer_sync(false, false);
             }
             MenuAction::ToggleClassicIcons => {
                 toggle_classic_desktop_icons();
@@ -472,10 +474,11 @@ impl AppState {
                 self.slide_up();
                 open_launcher_window();
             }
-            MenuAction::ExitApp => unsafe {
-                PostQuitMessage(0);
-            },
+            MenuAction::ExitApp => {
+                return DeferredD2Op::QuitModule;
+            }
         }
+        DeferredD2Op::None
     }
 
     pub(super) fn render_menu(&mut self) {
@@ -884,8 +887,8 @@ impl AppState {
     }
 
     pub(super) fn update_menu_slider(&mut self, mx: i32) {
-        let track = match &self.menu {
-            Some(m) => m.slider_track_rect,
+        let (track, dragging) = match &self.menu {
+            Some(m) => (m.slider_track_rect, m.dragging_slider),
             None => return,
         };
         if track.width <= 0 {
@@ -894,8 +897,13 @@ impl AppState {
         let ratio = (((mx - track.x) as f64) / (track.width as f64)).clamp(0.0, 1.0);
         let pct = (ratio * 100.0).round();
         let alpha = ((245.0 * (1.0 - (pct / 100.0))).round() as i32).clamp(2, 245);
+        if alpha == self.cfg.backdrop_alpha {
+            return;
+        }
         self.cfg.backdrop_alpha = alpha;
-        self.save_config();
+        if !dragging {
+            self.save_config();
+        }
         if self.is_open {
             self.redraw_layered_surface(0);
         }

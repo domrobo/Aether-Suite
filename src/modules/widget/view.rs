@@ -1025,8 +1025,8 @@ impl WidgetApp {
 
         c.push_clip_rect(bounds);
         let gap = self.s(36.0) as f32;
-        let cycle = tw + gap;
-        let off = self.vm.state.marquee_offset % cycle;
+        let cycle = (tw + gap).max(1.0);
+        let off = (self.vm.state.marquee_offset % (cycle as f64)) as f32;
         c.draw_text(
             text,
             style,

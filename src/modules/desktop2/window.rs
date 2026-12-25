@@ -4,12 +4,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -22,13 +22,13 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -46,12 +46,12 @@ use crate::modules::desktop2::model::{
 use crate::modules::desktop2::view::render_sensor_bar;
 use crate::modules::desktop2::viewmodel::compute_renamed_path;
 use crate::quick_preview::{
-    classify_target, format_size, load_zip_image_bitmap, PreviewContent, PreviewJob, PreviewResult,
-    PreviewTarget, QuickLookWorker,
+    classify_target, format_size, PreviewContent, PreviewJob, PreviewResult, PreviewTarget,
+    QuickLookWorker,
 };
 use crate::services::explorer_sync::{
     commit_desktop_item_positions, query_desktop_item_count, query_desktop_spacing,
-    read_desktop_snapshot,
+    read_desktop_snapshot, ExplorerSnapshot,
 };
 use crate::suite_ipc::{
     SuiteConfig, VeilConfig, ACT_D2_RESTORE_BASELINE, ACT_D2_RESYNC, ACT_D2_SAVE_BASELINE,
@@ -60,11 +60,12 @@ use crate::suite_ipc::{
 };
 use crate::theme::{load_active_theme, SuiteTheme};
 use crate::win_utils::{
-    acquire_single_instance, apply_window_blur, cursor_pos, exe_dir, from_wide_nul,
-    get_window_dpi_scale, is_clean_desktop_visible, is_ctrl_down, is_shift_down,
-    public_desktop_dir, register_window_message, resolve_target_monitor, scale,
-    send_to_recycle_bin, set_dpi_aware, shell_launch_item, show_explorer_context_menu,
-    spawn_dir_watcher, to_wide, user_desktop_dir, FrostedBackdrop, HiResTimerGuard,
+    acquire_single_instance, apply_window_blur, cursor_pos, decode_wm_char_utf16,
+    enumerate_monitors, exe_dir, from_wide_nul, get_window_dpi_scale, is_clean_desktop_visible,
+    is_ctrl_down, is_shift_down, public_desktop_dir, register_window_message,
+    resolve_target_monitor, scale, send_to_recycle_bin, set_dpi_aware, shell_launch_item,
+    show_explorer_context_menu, spawn_dir_watcher, to_wide, user_desktop_dir, FrostedBackdrop,
+    HiResTimerGuard,
 };
 
 const HOTKEY_ID: i32 = 9002;
@@ -84,6 +85,7 @@ const WM_APP_FS_CHANGED: u32 = WM_APP + 10;
 const WM_APP_WINEVENT: u32 = WM_APP + 11;
 const WM_APP_COMMIT_POS: u32 = WM_APP + 12;
 const WM_APP_PREVIEW_READY: u32 = WM_APP + 13;
+const WM_APP_EXPLORER_SNAP: u32 = WM_APP + 14;
 
 #[allow(dead_code)]
 pub(super) struct AppState {
@@ -155,11 +157,15 @@ pub(super) struct AppState {
     pub(super) drag_cur_y: i32,
 
     pub(super) type_buffer: String,
+    pub(super) pending_surrogate: Option<u16>,
+    pub(super) monitor_count: usize,
     pub(super) toast_text: String,
     pub(super) quick_look: Option<QuickLookState>,
     pub(super) ql_worker: QuickLookWorker,
 
     pub(super) pending_commits: Vec<(String, i32, i32)>,
+    pub(super) explorer_sync_busy: Arc<AtomicBool>,
+    pub(super) explorer_snap_slot: Arc<Mutex<Option<(ExplorerSnapshot, bool)>>>,
     pub(super) hooks: Vec<HWINEVENTHOOK>,
 }
 
@@ -246,6 +252,8 @@ impl AppState {
     }
 
     fn refresh_monitor_layout(&mut self) {
+        let mons = enumerate_monitors();
+        self.monitor_count = mons.len().max(1);
         let mon = resolve_target_monitor(self.suite_cfg.target_monitor);
         self.mon_bounds = mon.bounds;
         self.mon_work_x = mon.work_area.x;
@@ -256,15 +264,41 @@ impl AppState {
         self.recalc_grid_bounds();
         self.update_all_hit_rects();
 
-        let sensor_w = 560;
-        let sensor_h = 10;
+        let sensor_w = scale(560.0, self.dpi).min((mon.bounds.width - 32).max(160));
+        let sensor_h = scale(10.0, self.dpi).max(8);
         self.sensor.bounds = RectI::new(
             mon.bounds.x + (mon.bounds.width - sensor_w) / 2,
             mon.bounds.y,
             sensor_w,
             sensor_h,
         );
+        let need_sensor_bmps = self
+            .sensor
+            .bmp_idle
+            .as_ref()
+            .is_none_or(|b| b.width() != sensor_w || b.height() != sensor_h);
+        if need_sensor_bmps {
+            self.sensor.bmp_idle =
+                render_sensor_bar(sensor_w, sensor_h, Color::argb(75, 248, 250, 252), 240);
+            self.sensor.bmp_hover = render_sensor_bar(
+                sensor_w,
+                sensor_h,
+                SuiteTheme::with_alpha(self.theme.accent1, 215),
+                340,
+            );
+        }
         if !self.sensor.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.sensor.hwnd,
+                    HWND_TOPMOST,
+                    self.sensor.bounds.x,
+                    self.sensor.bounds.y,
+                    sensor_w,
+                    sensor_h,
+                    SWP_NOACTIVATE,
+                );
+            }
             if let Some(ref b) = self.sensor.bmp_idle {
                 set_layered_bitmap(self.sensor.hwnd, b, self.sensor.bounds.x, self.sensor.bounds.y);
             }
@@ -368,41 +402,21 @@ impl AppState {
         }
     }
 
-    pub(super) fn delete_selected_to_recycle_bin(&mut self) {
+    pub(super) fn collect_selected_recycle_paths(&self) -> Vec<String> {
         let mut indices: Vec<usize> = if !self.selected_set.is_empty() {
             self.selected_set.iter().copied().collect()
         } else if let Some(sel) = self.selected_idx {
             vec![sel]
         } else {
-            return;
+            return Vec::new();
         };
         indices.sort_unstable();
-        let paths: Vec<String> = indices
+        indices
             .iter()
             .filter_map(|&i| self.items.get(i))
             .map(|it| it.parsing_path.clone())
             .filter(|p| !p.is_empty() && !p.starts_with("::"))
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        let cnt = paths.len();
-        if send_to_recycle_bin(&paths) {
-            self.selected_set.clear();
-            self.selected_idx = None;
-            self.sync_with_explorer_and_save_cache();
-            let lang = self.suite_cfg.lang();
-            self.show_toast(if cnt == 1 {
-                crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin").to_string()
-            } else {
-                format!(
-                    "{}: {} {}",
-                    crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin"),
-                    cnt,
-                    crate::i18n::tr(lang, "об'єктів", "items")
-                )
-            });
-        }
+            .collect()
     }
 
     pub(super) fn lasso_rect(&self) -> RectI {
@@ -439,18 +453,49 @@ impl AppState {
         None
     }
 
+    fn is_item_on_target_monitor(&self, phys_x: i32, phys_y: i32) -> bool {
+        if self.monitor_count <= 1 {
+            return true;
+        }
+        let cx = phys_x + 32;
+        let cy = phys_y + 32;
+        let margin = 48;
+        cx >= self.mon_bounds.left() - margin
+            && cx < self.mon_bounds.right() + margin
+            && cy >= self.mon_bounds.top() - margin
+            && cy < self.mon_bounds.bottom() + margin
+    }
+
+    #[inline]
+    fn phys_to_local(&self, phys_x: i32, phys_y: i32) -> (i32, i32) {
+        (phys_x - self.mon_work_x, phys_y - self.mon_work_y)
+    }
+
+    #[inline]
+    fn local_to_phys(&self, local_x: i32, local_y: i32) -> (i32, i32) {
+        (local_x + self.mon_work_x, local_y + self.mon_work_y)
+    }
+
     fn move_selected_group(&mut self, dx: i32, dy: i32) {
         let indices: Vec<usize> = self.selected_set.iter().copied().collect();
         let mut changed = Vec::new();
+        let sw = self.screen_w;
+        let sh = self.screen_h;
+        let wx = self.mon_work_x;
+        let wy = self.mon_work_y;
         for idx in indices {
             if let Some(it) = self.items.get_mut(idx) {
+                if it.hit_rect.is_empty() {
+                    continue;
+                }
                 let hw = it.hit_rect.width;
                 let hh = it.hit_rect.height;
-                let nx = (it.phys_x + dx).clamp(0, (self.screen_w - hw).max(0));
-                let ny = (it.phys_y + dy).clamp(0, (self.screen_h - hh).max(0));
+                let lx = (it.hit_rect.x + dx).clamp(0, (sw - hw).max(0));
+                let ly = (it.hit_rect.y + dy).clamp(0, (sh - hh).max(0));
+                let (nx, ny) = (lx + wx, ly + wy);
                 it.phys_x = nx;
                 it.phys_y = ny;
-                it.hit_rect = RectI::new(nx, ny, hw, hh);
+                it.hit_rect = RectI::new(lx, ly, hw, hh);
                 changed.push((it.parsing_path.clone(), nx, ny));
             }
         }
@@ -473,10 +518,14 @@ impl AppState {
     }
 
     fn compute_hit_rect(&self, phys_x: i32, phys_y: i32) -> RectI {
+        if !self.is_item_on_target_monitor(phys_x, phys_y) {
+            return RectI::empty();
+        }
+        let (lx, ly) = self.phys_to_local(phys_x, phys_y);
         let tile_w = self.s(76.0);
         let tile_h = self.s(84.0);
-        let cx = phys_x.clamp(0, (self.screen_w - tile_w - 4).max(0));
-        let cy = phys_y.clamp(0, (self.screen_h - tile_h - 4).max(0));
+        let cx = lx.clamp(0, (self.screen_w - tile_w - 4).max(0));
+        let cy = ly.clamp(0, (self.screen_h - tile_h - 4).max(0));
         RectI::new(cx, cy, tile_w, tile_h)
     }
 
@@ -561,11 +610,11 @@ impl AppState {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_string(&cache) {
-            let _ = std::fs::write(&self.layout_cache_path, json);
+            let _ = crate::win_utils::atomic_write_file(&self.layout_cache_path, json.as_bytes());
         }
     }
 
-    pub(super) fn sync_with_explorer_and_save_cache(&mut self) {
+    fn apply_explorer_snapshot(&mut self, snap: ExplorerSnapshot, append_baseline: bool) {
         let mut prev_icons: HashMap<String, Bitmap> = HashMap::new();
         for mut old in self.items.drain(..) {
             if let Some(bmp) = old.icon_bitmap.take() {
@@ -576,49 +625,112 @@ impl AppState {
         self.selected_idx = None;
         self.drag_idx = None;
 
+        self.grid_step_x = snap.step_x;
+        self.grid_step_y = snap.step_y;
+        self.items = snap
+            .items
+            .into_iter()
+            .map(|r| {
+                let key_low = r.key.to_lowercase();
+                let icon_bitmap = r.icon_bitmap.or_else(|| prev_icons.remove(&key_low));
+                SpatialDesktopItem {
+                    key: r.key,
+                    display_name: r.display_name,
+                    parsing_path: r.parsing_path,
+                    phys_x: r.phys_x,
+                    phys_y: r.phys_y,
+                    icon_png_name: r.icon_png_name,
+                    icon_bitmap,
+                    hit_rect: RectI::empty(),
+                    tile_bmp: None,
+                    tile_dpi_bits: 0,
+                }
+            })
+            .collect();
+        // Compute target-monitor-local grid origin from items belonging to this monitor
+        let mut local_min_x = i32::MAX;
+        let mut local_min_y = i32::MAX;
+        for it in &self.items {
+            if self.is_item_on_target_monitor(it.phys_x, it.phys_y) {
+                let (lx, ly) = self.phys_to_local(it.phys_x, it.phys_y);
+                if lx >= 0 && lx < local_min_x {
+                    local_min_x = lx;
+                }
+                if ly >= 0 && ly < local_min_y {
+                    local_min_y = ly;
+                }
+            }
+        }
+        if local_min_x < 300 {
+            self.grid_origin_x = local_min_x;
+        }
+        if local_min_y < 300 {
+            self.grid_origin_y = local_min_y;
+        }
+        self.recalc_grid_bounds();
+        self.update_all_hit_rects();
+        self.save_local_disk_cache();
+        if append_baseline {
+            self.append_new_items_to_baseline();
+        }
+    }
+
+    pub(super) fn sync_with_explorer_and_save_cache(&mut self) {
+        let mut prev_icons: HashMap<String, Bitmap> = HashMap::new();
+        for mut old in self.items.drain(..) {
+            if let Some(bmp) = old.icon_bitmap.take() {
+                prev_icons.entry(old.key.to_lowercase()).or_insert(bmp);
+            }
+        }
         let snap = read_desktop_snapshot(
             &self.icon_cache_dir,
             &mut prev_icons,
             self.grid_step_x,
             self.grid_step_y,
         );
-
-        self.grid_step_x = snap.step_x;
-        self.grid_step_y = snap.step_y;
-        self.items = snap
-            .items
-            .into_iter()
-            .map(|r| SpatialDesktopItem {
-                key: r.key,
-                display_name: r.display_name,
-                parsing_path: r.parsing_path,
-                phys_x: r.phys_x,
-                phys_y: r.phys_y,
-                icon_png_name: r.icon_png_name,
-                icon_bitmap: r.icon_bitmap,
-                hit_rect: RectI::empty(),
-                tile_bmp: None,
-                tile_dpi_bits: 0,
-            })
-            .collect();
-        if snap.min_x < 300 {
-            self.grid_origin_x = snap.min_x;
-        }
-        if snap.min_y < 300 {
-            self.grid_origin_y = snap.min_y;
-        }
-        self.recalc_grid_bounds();
-        self.update_all_hit_rects();
-        self.save_local_disk_cache();
+        self.apply_explorer_snapshot(snap, false);
     }
 
-    fn check_if_desktop_count_changed_quietly(&mut self) {
-        if let Some(explorer_count) = query_desktop_item_count() {
-            if explorer_count != self.items.len() {
-                self.sync_with_explorer_and_save_cache();
-                self.append_new_items_to_baseline();
-            }
+    pub(super) fn spawn_async_explorer_sync(&self, append_baseline: bool, check_count_only_first: bool) {
+        if self.explorer_sync_busy.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let busy = Arc::clone(&self.explorer_sync_busy);
+        let slot = Arc::clone(&self.explorer_snap_slot);
+        let cache_dir = self.icon_cache_dir.clone();
+        let step_x = self.grid_step_x;
+        let step_y = self.grid_step_y;
+        let cur_len = self.items.len();
+        let hwnd_val = self.veil_hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            let _com = crate::win_utils::ComInitGuard::init_sta();
+            if check_count_only_first {
+                if let Some(cnt) = query_desktop_item_count() {
+                    if cnt == cur_len {
+                        busy.store(false, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    busy.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            let mut empty_prev = HashMap::new();
+            let snap = read_desktop_snapshot(&cache_dir, &mut empty_prev, step_x, step_y);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((snap, append_baseline));
+            }
+            busy.store(false, Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut c_void),
+                    WM_APP_EXPLORER_SNAP,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     pub(super) fn save_current_as_baseline(&self) {
@@ -632,7 +744,7 @@ impl AppState {
             })
             .collect();
         if let Ok(json) = serde_json::to_string(&snap) {
-            let _ = std::fs::write(&self.baseline_path, json);
+            let _ = crate::win_utils::atomic_write_file(&self.baseline_path, json.as_bytes());
         }
     }
 
@@ -641,10 +753,9 @@ impl AppState {
             self.save_current_as_baseline();
             return;
         }
-        let mut snap: Vec<SavedIconPos> = std::fs::read_to_string(&self.baseline_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut snap: Vec<SavedIconPos> =
+            crate::win_utils::read_json_with_retry_and_corrupt_backup(&self.baseline_path)
+                .unwrap_or_default();
         let mut seen: HashSet<String> = snap.iter().map(|p| p.key.to_lowercase()).collect();
         let mut added = false;
         for it in &self.items {
@@ -659,7 +770,7 @@ impl AppState {
         }
         if added {
             if let Ok(json) = serde_json::to_string(&snap) {
-                let _ = std::fs::write(&self.baseline_path, json);
+                let _ = crate::win_utils::atomic_write_file(&self.baseline_path, json.as_bytes());
             }
         }
     }
@@ -728,13 +839,34 @@ impl AppState {
         }
     }
 
-    fn place_on_grid_with_auto_shift(&mut self, moved_idx: usize, drop_x: i32, drop_y: i32) {
+    fn place_on_grid_with_auto_shift(&mut self, moved_idx: usize, drop_local_x: i32, drop_local_y: i32) {
         let grid = self.current_grid_metrics();
-        let positions: Vec<(i32, i32)> =
-            self.items.iter().map(|it| (it.phys_x, it.phys_y)).collect();
-        let updates = compute_auto_shift_positions(&grid, &positions, moved_idx, drop_x, drop_y);
+        let mut active_indices: Vec<usize> = Vec::with_capacity(self.items.len());
+        let mut local_positions: Vec<(i32, i32)> = Vec::with_capacity(self.items.len());
+        let mut moved_sub_idx: Option<usize> = None;
+        for (i, it) in self.items.iter().enumerate() {
+            if i == moved_idx || self.is_item_on_target_monitor(it.phys_x, it.phys_y) {
+                if i == moved_idx {
+                    moved_sub_idx = Some(active_indices.len());
+                }
+                active_indices.push(i);
+                local_positions.push(self.phys_to_local(it.phys_x, it.phys_y));
+            }
+        }
+        let Some(sub_moved) = moved_sub_idx else {
+            return;
+        };
+        let updates = compute_auto_shift_positions(
+            &grid,
+            &local_positions,
+            sub_moved,
+            drop_local_x,
+            drop_local_y,
+        );
         let mut changed = Vec::new();
-        for (item_idx, nx, ny) in updates {
+        for (sub_idx, nlx, nly) in updates {
+            let item_idx = active_indices[sub_idx];
+            let (nx, ny) = self.local_to_phys(nlx, nly);
             self.items[item_idx].phys_x = nx;
             self.items[item_idx].phys_y = ny;
             self.items[item_idx].hit_rect = self.compute_hit_rect(nx, ny);
@@ -750,11 +882,19 @@ impl AppState {
 
     pub(super) fn align_all_to_grid_now(&mut self) {
         let grid = self.current_grid_metrics();
-        let positions: Vec<(i32, i32)> =
-            self.items.iter().map(|it| (it.phys_x, it.phys_y)).collect();
-        let updates = compute_align_all_positions(&grid, &positions);
+        let mut active_indices: Vec<usize> = Vec::with_capacity(self.items.len());
+        let mut local_positions: Vec<(i32, i32)> = Vec::with_capacity(self.items.len());
+        for (i, it) in self.items.iter().enumerate() {
+            if self.is_item_on_target_monitor(it.phys_x, it.phys_y) {
+                active_indices.push(i);
+                local_positions.push(self.phys_to_local(it.phys_x, it.phys_y));
+            }
+        }
+        let updates = compute_align_all_positions(&grid, &local_positions);
         let mut changed = Vec::new();
-        for (item_idx, nx, ny) in updates {
+        for (sub_idx, nlx, nly) in updates {
+            let item_idx = active_indices[sub_idx];
+            let (nx, ny) = self.local_to_phys(nlx, nly);
             self.items[item_idx].phys_x = nx;
             self.items[item_idx].phys_y = ny;
             self.items[item_idx].hit_rect = self.compute_hit_rect(nx, ny);
@@ -1084,6 +1224,7 @@ impl AppState {
                         prefetch_for = Some(req_id);
                     }
                 }
+                PreviewResult::SpotlightBuilt { .. } => {}
                 PreviewResult::PdfPageReady {
                     req_id,
                     page_index,
@@ -1115,16 +1256,43 @@ impl AppState {
                         continue;
                     }
                     if let Some(ref mut ql) = self.quick_look {
-                        if let PreviewContent::DocxGallery {
-                            bmp: ref mut cur_bmp,
-                            img_index: ref mut cur_idx,
-                            ..
-                        } = ql.content
-                        {
-                            *cur_bmp = bmp.0;
-                            *cur_idx = img_index;
-                            changed = true;
-                            prefetch_for = Some(req_id);
+                        match &mut ql.content {
+                            PreviewContent::DocxGallery {
+                                bmp: cur_bmp,
+                                img_index: cur_idx,
+                                ..
+                            } => {
+                                *cur_bmp = bmp.0;
+                                *cur_idx = img_index;
+                                changed = true;
+                                prefetch_for = Some(req_id);
+                            }
+                            PreviewContent::DocumentText {
+                                lines,
+                                alt_images,
+                                archive_path,
+                                ..
+                            } => {
+                                let caption = lines
+                                    .iter()
+                                    .find(|l| !l.trim().is_empty())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let img_entries = std::mem::take(alt_images);
+                                let arch = std::mem::take(archive_path);
+                                let alt_lines = std::mem::take(lines);
+                                ql.content = PreviewContent::DocxGallery {
+                                    bmp: bmp.0,
+                                    img_index,
+                                    img_entries,
+                                    archive_path: arch,
+                                    caption,
+                                    alt_text_lines: alt_lines,
+                                };
+                                changed = true;
+                                prefetch_for = Some(req_id);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1228,30 +1396,22 @@ impl AppState {
                 archive_path,
                 badge,
             } => {
-                if let Some(first_bmp) = alt_images
-                    .first()
-                    .and_then(|e| load_zip_image_bitmap(&archive_path, e))
-                {
-                    let caption = lines
-                        .iter()
-                        .find(|l| !l.trim().is_empty())
-                        .cloned()
-                        .unwrap_or_default();
-                    PreviewContent::DocxGallery {
-                        bmp: first_bmp,
+                if let Some(first_entry) = alt_images.first().cloned() {
+                    let req_id = self.ql_worker.next_request_id();
+                    let arch_clone = archive_path.clone();
+                    self.ql_worker.submit(PreviewJob::ZipImage {
+                        req_id,
+                        archive_path: arch_clone,
+                        entry_name: first_entry,
                         img_index: 0,
-                        img_entries: alt_images,
-                        archive_path,
-                        caption,
-                        alt_text_lines: lines,
-                    }
-                } else {
-                    PreviewContent::DocumentText {
-                        lines,
-                        badge,
-                        alt_images,
-                        archive_path,
-                    }
+                        prefetch: false,
+                    });
+                }
+                PreviewContent::DocumentText {
+                    lines,
+                    badge,
+                    alt_images,
+                    archive_path,
                 }
             }
             other => other,
@@ -1505,17 +1665,13 @@ unsafe extern "system" fn veil_wnd_proc(
                 TIMER_BOOT_CHECK => {
                     let _ = KillTimer(hwnd, TIMER_BOOT_CHECK);
                     if !app.is_open && app.drag_idx.is_none() {
-                        app.check_if_desktop_count_changed_quietly();
+                        app.spawn_async_explorer_sync(true, true);
                     }
                 }
                 TIMER_FSW_DEBOUNCE => {
                     let _ = KillTimer(hwnd, TIMER_FSW_DEBOUNCE);
                     if app.drag_idx.is_none() {
-                        app.sync_with_explorer_and_save_cache();
-                        app.append_new_items_to_baseline();
-                        if app.is_open {
-                            app.redraw_layered_surface(0);
-                        }
+                        app.spawn_async_explorer_sync(true, false);
                     }
                 }
                 TIMER_SENSOR_VIS => {
@@ -1542,6 +1698,21 @@ unsafe extern "system" fn veil_wnd_proc(
         }
         WM_APP_PREVIEW_READY => {
             with_app(|app| app.handle_preview_results());
+            return LRESULT(0);
+        }
+        WM_APP_EXPLORER_SNAP => {
+            with_app(|app| {
+                if let Some((snap, append_base)) =
+                    app.explorer_snap_slot.lock().ok().and_then(|mut g| g.take())
+                {
+                    if app.drag_idx.is_none() {
+                        app.apply_explorer_snapshot(snap, append_base);
+                        if app.is_open {
+                            app.redraw_layered_surface(0);
+                        }
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1757,7 +1928,6 @@ unsafe extern "system" fn veil_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             with_app(|app| {
                 if app.lasso_down {
                     app.lasso_down = false;
@@ -1790,17 +1960,32 @@ unsafe extern "system" fn veil_wnd_proc(
                         if app.cfg.grid_snap_mode {
                             app.place_on_grid_with_auto_shift(idx, cx, cy);
                         } else {
-                            app.items[idx].phys_x = cx;
-                            app.items[idx].phys_y = cy;
-                            app.items[idx].hit_rect = app.compute_hit_rect(cx, cy);
+                            let (px, py) = app.local_to_phys(cx, cy);
+                            app.items[idx].phys_x = px;
+                            app.items[idx].phys_y = py;
+                            app.items[idx].hit_rect = app.compute_hit_rect(px, py);
                             let ppath = app.items[idx].parsing_path.clone();
                             app.redraw_layered_surface(0);
                             app.save_local_disk_cache();
-                            app.queue_commit_positions(vec![(ppath, cx, cy)]);
+                            app.queue_commit_positions(vec![(ppath, px, py)]);
                         }
                     }
                 } else if app.cfg.single_click_launch {
                     app.launch_item_async(idx, false);
+                }
+            });
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                let was_active = app.lasso_down || app.lasso_active || app.drag_idx.is_some();
+                app.lasso_down = false;
+                app.lasso_active = false;
+                app.drag_idx = None;
+                app.is_dragging = false;
+                if was_active && app.is_open {
+                    app.redraw_layered_surface(0);
                 }
             });
             return LRESULT(0);
@@ -1822,6 +2007,7 @@ unsafe extern "system" fn veil_wnd_proc(
         WM_RBUTTONDOWN => {
             let pt = unpack_pt(lparam);
             let screen_pt = cursor_pos();
+            let mut deferred = DeferredD2Op::None;
             with_app(|app| {
                 if !app.is_open {
                     return;
@@ -1837,17 +2023,17 @@ unsafe extern "system" fn veil_wnd_proc(
                         let ppath = app.items[idx].parsing_path.clone();
                         if !ppath.is_empty() && !ppath.starts_with("::") {
                             app.menu_open = true;
-                            show_explorer_context_menu(hwnd, &ppath, screen_pt);
-                            app.menu_open = false;
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = SetFocus(hwnd);
-                            let _ = SetTimer(hwnd, TIMER_FSW_DEBOUNCE, 600, None);
+                            deferred = DeferredD2Op::ExplorerMenu {
+                                path: ppath,
+                                pt: screen_pt,
+                            };
                             return;
                         }
                     }
                 }
                 app.show_custom_context_menu(hit, screen_pt);
             });
+            run_deferred_d2_op(hwnd, deferred);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -1878,6 +2064,7 @@ unsafe extern "system" fn veil_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            let mut deferred = DeferredD2Op::None;
             with_app(|app| {
                 if !app.is_open {
                     return;
@@ -1951,7 +2138,10 @@ unsafe extern "system" fn veil_wnd_proc(
                     app.start_rename_selected();
                 } else if vk == VK_DELETE.0 {
                     app.quick_look = None;
-                    app.delete_selected_to_recycle_bin();
+                    let paths = app.collect_selected_recycle_paths();
+                    if !paths.is_empty() {
+                        deferred = DeferredD2Op::RecyclePaths(paths);
+                    }
                 } else if vk == VK_LEFT.0 {
                     app.navigate_arrow(-1, 0);
                     if app.quick_look.is_some() {
@@ -1982,34 +2172,34 @@ unsafe extern "system" fn veil_wnd_proc(
                     }
                 }
             });
+            run_deferred_d2_op(hwnd, deferred);
             return LRESULT(0);
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    with_app(|app| {
-                        if !app.is_open {
-                            return;
-                        }
-                        if app.rename_idx.is_some() {
-                            if !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                                app.rename_buffer.push(ch);
-                                app.redraw_layered_surface(0);
-                            }
-                            return;
-                        }
-                        if ch == ' ' && app.type_buffer.is_empty() {
-                            return;
-                        }
-                        app.quick_look = None;
-                        app.type_buffer.push(ch);
-                        let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
-                        let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);
-                        app.update_quick_search_match();
-                        app.redraw_layered_surface(0);
-                    });
+            with_app(|app| {
+                let Some(ch) = decode_wm_char_utf16(&mut app.pending_surrogate, wparam.0) else {
+                    return;
+                };
+                if ch.is_control() || !app.is_open {
+                    return;
                 }
-            }
+                if app.rename_idx.is_some() {
+                    if !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                        app.rename_buffer.push(ch);
+                        app.redraw_layered_surface(0);
+                    }
+                    return;
+                }
+                if ch == ' ' && app.type_buffer.is_empty() {
+                    return;
+                }
+                app.quick_look = None;
+                app.type_buffer.push(ch);
+                let _ = KillTimer(hwnd, TIMER_TYPE_RESET);
+                let _ = SetTimer(hwnd, TIMER_TYPE_RESET, 2400, None);
+                app.update_quick_search_match();
+                app.redraw_layered_surface(0);
+            });
             return LRESULT(0);
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
@@ -2025,6 +2215,7 @@ unsafe extern "system" fn veil_wnd_proc(
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut c_void);
+            let mut copy_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
             if let Some(desk) = user_desktop_dir() {
                 let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
                 for i in 0..count {
@@ -2036,14 +2227,33 @@ unsafe extern "system" fn veil_wnd_proc(
                         let src_path = PathBuf::from(&src_str);
                         if let Some(name) = src_path.file_name() {
                             let dest = desk.join(name);
-                            if src_path.is_file() && !dest.exists() {
-                                let _ = std::fs::copy(&src_path, &dest);
-                            }
+                            copy_jobs.push((src_path, dest));
                         }
                     }
                 }
             }
             DragFinish(hdrop);
+            if !copy_jobs.is_empty() {
+                let hwnd_val = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let mut copied_any = false;
+                    for (src, dest) in copy_jobs {
+                        if src.is_file() && !dest.exists() && std::fs::copy(&src, &dest).is_ok() {
+                            copied_any = true;
+                        }
+                    }
+                    if copied_any {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_val as *mut c_void),
+                                WM_APP_FS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -2127,15 +2337,10 @@ unsafe extern "system" fn veil_wnd_proc(
                         with_app(|app| app.save_current_as_baseline());
                     }
                     ACT_D2_RESYNC => {
-                        with_app(|app| {
-                            app.sync_with_explorer_and_save_cache();
-                            if app.is_open {
-                                app.redraw_layered_surface(0);
-                            }
-                        });
+                        with_app(|app| app.spawn_async_explorer_sync(false, false));
                     }
                     ACT_MODULE_QUIT => {
-                        PostQuitMessage(0);
+                        let _ = DestroyWindow(hwnd);
                     }
                     _ => {}
                 }
@@ -2143,7 +2348,7 @@ unsafe extern "system" fn veil_wnd_proc(
             }
             let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
             if qm != 0 && msg == qm {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
         }
@@ -2296,6 +2501,9 @@ unsafe extern "system" fn menu_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = unpack_pt(lparam);
+            let mut menu_to_destroy: Option<HWND> = None;
+            let mut focus_veil: Option<HWND> = None;
+            let mut deferred = DeferredD2Op::None;
             with_app(|app| {
                 let mut clicked_kind: &'static str = "";
                 let mut clicked_act: Option<MenuAction> = None;
@@ -2355,31 +2563,63 @@ unsafe extern "system" fn menu_wnd_proc(
                     }
                     "toggle" => {
                         if let Some(act) = clicked_act {
-                            app.execute_menu_action(act);
+                            let _ = app.execute_menu_action(act);
                             app.render_menu();
                         }
                     }
                     "action" => {
                         let veil_hwnd = app.veil_hwnd;
-                        app.close_context_menu();
+                        menu_to_destroy = app.take_context_menu_hwnd();
                         if let Some(act) = clicked_act {
-                            app.execute_menu_action(act);
+                            deferred = app.execute_menu_action(act);
                         }
-                        if app.is_open {
-                            let _ = SetForegroundWindow(veil_hwnd);
-                            let _ = SetFocus(veil_hwnd);
+                        if app.is_open && matches!(deferred, DeferredD2Op::None) {
+                            focus_veil = Some(veil_hwnd);
                         }
                     }
                     _ => {}
                 }
             });
+            if let Some(mh) = menu_to_destroy {
+                let _ = DestroyWindow(mh);
+            }
+            if let Some(vh) = focus_veil {
+                let _ = SetForegroundWindow(vh);
+                let _ = SetFocus(vh);
+            }
+            let vh_raw = VEIL_HWND_ATOMIC.load(Ordering::Relaxed);
+            if vh_raw != 0 {
+                run_deferred_d2_op(HWND(vh_raw as *mut c_void), deferred);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             with_app(|app| {
+                let mut finished_drag = false;
                 if let Some(ref mut m) = app.menu {
-                    m.dragging_slider = false;
+                    if m.dragging_slider {
+                        m.dragging_slider = false;
+                        finished_drag = true;
+                    }
+                }
+                if finished_drag {
+                    app.save_config();
+                }
+            });
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                let mut finished_drag = false;
+                if let Some(ref mut m) = app.menu {
+                    if m.dragging_slider {
+                        m.dragging_slider = false;
+                        finished_drag = true;
+                    }
+                }
+                if finished_drag {
+                    app.save_config();
                 }
             });
             return LRESULT(0);
@@ -2397,19 +2637,100 @@ unsafe extern "system" fn menu_wnd_proc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            let mut menu_to_destroy: Option<HWND> = None;
+            let mut focus_veil: Option<HWND> = None;
             with_app(|app| {
                 let veil = app.veil_hwnd;
-                app.close_context_menu();
+                menu_to_destroy = app.take_context_menu_hwnd();
                 if app.is_open {
-                    let _ = SetForegroundWindow(veil);
-                    let _ = SetFocus(veil);
+                    focus_veil = Some(veil);
                 }
             });
+            if let Some(mh) = menu_to_destroy {
+                let _ = DestroyWindow(mh);
+            }
+            if let Some(vh) = focus_veil {
+                let _ = SetForegroundWindow(vh);
+                let _ = SetFocus(vh);
+            }
             return LRESULT(0);
         }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub(super) enum DeferredD2Op {
+    None,
+    ExplorerMenu { path: String, pt: PointI },
+    RecyclePaths(Vec<String>),
+    QuitModule,
+}
+
+fn run_deferred_d2_op(veil_hwnd: HWND, op: DeferredD2Op) {
+    match op {
+        DeferredD2Op::None => {}
+        DeferredD2Op::QuitModule => unsafe {
+            let _ = DestroyWindow(veil_hwnd);
+        },
+        DeferredD2Op::ExplorerMenu { path, pt } => unsafe {
+            show_explorer_context_menu(veil_hwnd, &path, pt);
+            with_app(|app| {
+                app.menu_open = false;
+            });
+            let _ = SetForegroundWindow(veil_hwnd);
+            let _ = SetFocus(veil_hwnd);
+            let _ = SetTimer(veil_hwnd, TIMER_FSW_DEBOUNCE, 600, None);
+        },
+        DeferredD2Op::RecyclePaths(paths) => unsafe {
+            let cnt = paths.len();
+            // Temporarily drop HWND_TOPMOST so any SHFileOperationW confirmation/error dialog
+            // renders above the full-screen Desktop 2.0 curtain rather than trapped behind it.
+            let _ = SetWindowPos(
+                veil_hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let ok = send_to_recycle_bin(&paths);
+            let is_still_open = with_app(|app| app.is_open).unwrap_or(false);
+            if is_still_open {
+                let _ = SetWindowPos(
+                    veil_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetForegroundWindow(veil_hwnd);
+                let _ = SetFocus(veil_hwnd);
+            }
+            if ok {
+                with_app(|app| {
+                    app.selected_set.clear();
+                    app.selected_idx = None;
+                    app.sync_with_explorer_and_save_cache();
+                    let lang = app.suite_cfg.lang();
+                    app.show_toast(if cnt == 1 {
+                        crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin")
+                            .to_string()
+                    } else {
+                        format!(
+                            "{}: {} {}",
+                            crate::i18n::tr(lang, "Переміщено в Кошик", "Moved to Recycle Bin"),
+                            cnt,
+                            crate::i18n::tr(lang, "об'єктів", "items")
+                        )
+                    });
+                });
+            }
+        },
+    }
 }
 
 pub fn run() {
@@ -2429,9 +2750,7 @@ pub fn run() {
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
     THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = crate::win_utils::ComInitGuard::init_sta();
 
     let base_dir = exe_dir();
     let icon_cache_dir = base_dir.join("icon_cache");
@@ -2510,8 +2829,8 @@ pub fn run() {
         DragAcceptFiles(veil_hwnd, true);
         let _ = ShowWindow(veil_hwnd, SW_HIDE);
 
-        let sensor_w = 560;
-        let sensor_h = 10;
+        let sensor_w = scale(560.0, dpi).min((screen_bounds.width - 32).max(160));
+        let sensor_h = scale(10.0, dpi).max(8);
         let sensor_bounds = RectI::new(
             screen_bounds.x + (screen_bounds.width - sensor_w) / 2,
             screen_bounds.y,
@@ -2619,10 +2938,14 @@ pub fn run() {
             drag_cur_x: 0,
             drag_cur_y: 0,
             type_buffer: String::new(),
+            pending_surrogate: None,
+            monitor_count: enumerate_monitors().len().max(1),
             toast_text: String::new(),
             quick_look: None,
             ql_worker: QuickLookWorker::spawn(veil_hwnd, WM_APP_PREVIEW_READY),
             pending_commits: Vec::new(),
+            explorer_sync_busy: Arc::new(AtomicBool::new(false)),
+            explorer_snap_slot: Arc::new(Mutex::new(None)),
             hooks,
         };
 
@@ -2640,12 +2963,10 @@ pub fn run() {
         });
 
         let _ = SetTimer(veil_hwnd, TIMER_BOOT_CHECK, 8000, None);
-        if let Some(d) = user_desktop_dir() {
-            spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false);
-        }
-        if let Some(d) = public_desktop_dir() {
-            spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false);
-        }
+        let dir_watcher_user = user_desktop_dir()
+            .and_then(|d| spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false));
+        let dir_watcher_public = public_desktop_dir()
+            .and_then(|d| spawn_dir_watcher(d, veil_hwnd.0 as isize, WM_APP_FS_CHANGED, false));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -2654,6 +2975,9 @@ pub fn run() {
         }
 
         VEIL_HWND_ATOMIC.store(0, Ordering::Relaxed);
+        drop(dir_watcher_user);
+        drop(dir_watcher_public);
+        let _ = UnregisterHotKey(veil_hwnd, HOTKEY_ID);
         with_app(|app| {
             app.close_context_menu();
             for h in app.hooks.drain(..) {
@@ -2663,8 +2987,10 @@ pub fn run() {
             }
             if !app.sensor.hwnd.0.is_null() {
                 let _ = DestroyWindow(app.sensor.hwnd);
+                app.sensor.hwnd = HWND::default();
             }
         });
+        let _ = DestroyWindow(veil_hwnd);
         APP.with(|cell| {
             *cell.borrow_mut() = None;
         });

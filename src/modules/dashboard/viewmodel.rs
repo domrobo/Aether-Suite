@@ -251,8 +251,12 @@ impl DashboardViewModel {
             }
             DashCmd::SetVolume(pct) => {
                 let p = pct.clamp(0, 100);
+                let muted = p == 0;
+                if p == self.state.vol_pct && muted == self.state.vol_muted {
+                    return effects;
+                }
                 self.state.vol_pct = p;
-                self.state.vol_muted = p == 0;
+                self.state.vol_muted = muted;
                 if can_draw {
                     effects.push(DashEffect::Render);
                 }
@@ -267,6 +271,9 @@ impl DashboardViewModel {
             }
             DashCmd::SetBrightness(pct) => {
                 let p = pct.clamp(0, 100);
+                if p == self.state.bright_pct {
+                    return effects;
+                }
                 self.state.bright_pct = p;
                 self.state.last_bright_write = Some(Instant::now());
                 if can_draw {

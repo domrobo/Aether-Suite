@@ -38,18 +38,12 @@ where
     T: Serialize + DeserializeOwned + Default + Send + Sync,
 {
     fn load(&self) -> T {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<T>(&raw).ok())
-            .unwrap_or_default()
+        crate::win_utils::read_json_with_retry_and_corrupt_backup(&self.path).unwrap_or_default()
     }
 
     fn save(&self, value: &T) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(value) {
-            let _ = std::fs::write(&self.path, json);
+            let _ = crate::win_utils::atomic_write_file(&self.path, json.as_bytes());
         }
     }
 }

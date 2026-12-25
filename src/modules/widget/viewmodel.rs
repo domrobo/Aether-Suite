@@ -282,11 +282,15 @@ impl WidgetViewModel {
                         }
                     }
                     if self.state.snap.is_playing {
-                        self.state.eq_phase += 0.28;
+                        self.state.eq_phase =
+                            (self.state.eq_phase + 0.28).rem_euclid(std::f32::consts::TAU);
                         if self.state.marquee_wait > 0 {
                             self.state.marquee_wait -= 1;
                         } else {
                             self.state.marquee_offset += 1.3;
+                            if self.state.marquee_offset > 1_000_000_000.0 {
+                                self.state.marquee_offset = 0.0;
+                            }
                         }
                     }
                     if self.state.snap.is_playing || fading || ui_anim {

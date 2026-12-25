@@ -10,7 +10,7 @@
 //! - Firefox / Zen / Floorp (`chrome/aether-sync.css` + idempotent `@import` + `user.js`)
 
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -699,7 +699,7 @@ pub fn sync_windows_terminal(p: &SyncPalette) -> usize {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(mut root) = crate::win_utils::parse_jsonc_value(&raw) else {
             continue;
         };
         if let Some(obj) = root.as_object_mut() {
@@ -732,7 +732,7 @@ pub fn sync_windows_terminal(p: &SyncPalette) -> usize {
             }
         }
         if let Ok(out) = serde_json::to_string_pretty(&root) {
-            if std::fs::write(&path, out).is_ok() {
+            if crate::win_utils::atomic_write_file(&path, out.as_bytes()).is_ok() {
                 updated += 1;
             }
         }
@@ -748,7 +748,7 @@ pub fn sync_vscode_accent(p: &SyncPalette) -> bool {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return false;
     };
-    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(mut root) = crate::win_utils::parse_jsonc_value(&raw) else {
         return false;
     };
     let acc_hex = rgb_hex(p.accent);
@@ -785,7 +785,7 @@ pub fn sync_vscode_accent(p: &SyncPalette) -> bool {
         }
     }
     if let Ok(out) = serde_json::to_string_pretty(&root) {
-        return std::fs::write(&path, out).is_ok();
+        return crate::win_utils::atomic_write_file(&path, out.as_bytes()).is_ok();
     }
     false
 }
@@ -833,13 +833,15 @@ pub fn sync_obsidian(p: &SyncPalette, out_dir: &Path) -> usize {
         if std::fs::create_dir_all(&snip_dir).is_err() {
             continue;
         }
-        if std::fs::write(snip_dir.join("aether-sync.css"), &css).is_ok() {
+        if crate::win_utils::atomic_write_file(&snip_dir.join("aether-sync.css"), css.as_bytes())
+            .is_ok()
+        {
             let app_json = obs_dir.join("appearance.json");
             let existing = std::fs::read_to_string(&app_json).unwrap_or_default();
             if let Some(updated) =
                 upsert_json_string_array_entry(&existing, "enabledCssSnippets", "aether-sync")
             {
-                let _ = std::fs::write(&app_json, updated);
+                let _ = crate::win_utils::atomic_write_file(&app_json, updated.as_bytes());
             }
             count += 1;
         }
@@ -876,7 +878,12 @@ pub fn sync_discord(p: &SyncPalette, out_dir: &Path) -> usize {
         if std::fs::create_dir_all(&themes_dir).is_err() {
             continue;
         }
-        if std::fs::write(themes_dir.join("aether-sync.theme.css"), &css).is_ok() {
+        if crate::win_utils::atomic_write_file(
+            &themes_dir.join("aether-sync.theme.css"),
+            css.as_bytes(),
+        )
+        .is_ok()
+        {
             if let Some(rel) = settings_rel {
                 let sp = base.join(rel);
                 if sp.is_file() {
@@ -886,7 +893,7 @@ pub fn sync_discord(p: &SyncPalette, out_dir: &Path) -> usize {
                             "enabledThemes",
                             "aether-sync.theme.css",
                         ) {
-                            let _ = std::fs::write(&sp, updated);
+                            let _ = crate::win_utils::atomic_write_file(&sp, updated.as_bytes());
                         }
                     }
                 }
@@ -997,17 +1004,17 @@ struct EcosystemSyncQueue {
 /// are only notified ONCE after the user finishes picking a theme.
 const ECOSYSTEM_SYNC_DEBOUNCE: Duration = Duration::from_millis(450);
 
-fn ecosystem_sync_queue() -> &'static EcosystemSyncQueue {
-    static QUEUE: OnceLock<EcosystemSyncQueue> = OnceLock::new();
+fn ecosystem_sync_queue() -> &'static Arc<EcosystemSyncQueue> {
+    static QUEUE: OnceLock<Arc<EcosystemSyncQueue>> = OnceLock::new();
     QUEUE.get_or_init(|| {
-        let q = EcosystemSyncQueue {
+        let q = Arc::new(EcosystemSyncQueue {
             state: Mutex::new(None),
             cv: Condvar::new(),
-        };
+        });
+        let q_ref = Arc::clone(&q);
         let _ = std::thread::Builder::new()
             .name("aether-theme-sync".to_string())
             .spawn(move || {
-                let q_ref = QUEUE.get().expect("ecosystem sync queue initialized");
                 let mut last_applied: Option<(SuiteTheme, EcosystemSyncTargets)> = None;
                 let mut guard = q_ref.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -1025,7 +1032,9 @@ fn ecosystem_sync_queue() -> &'static EcosystemSyncQueue {
                         guard = g;
                         continue;
                     }
-                    let job = guard.take().expect("pending sync checked above");
+                    let Some(job) = guard.take() else {
+                        continue;
+                    };
                     drop(guard);
 
                     let key = (job.theme.clone(), job.targets);

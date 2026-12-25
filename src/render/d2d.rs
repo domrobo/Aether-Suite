@@ -65,12 +65,15 @@ struct FormatKey {
     ellipsis: bool,
 }
 
+const MAX_CACHED_D2D_BITMAPS: usize = 192;
+
 struct D2dThreadCtx {
     factory: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
     rt: Option<ID2D1DCRenderTarget>,
     round_stroke: Option<ID2D1StrokeStyle>,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
+    bitmaps: HashMap<u64, (i32, i32, ID2D1Bitmap)>,
 }
 
 impl D2dThreadCtx {
@@ -100,6 +103,7 @@ impl D2dThreadCtx {
             rt: None,
             round_stroke,
             formats: HashMap::with_capacity(32),
+            bitmaps: HashMap::with_capacity(64),
         }
     }
 
@@ -131,6 +135,7 @@ impl D2dThreadCtx {
 
     fn invalidate_rt(&mut self) {
         self.rt = None;
+        self.bitmaps.clear();
     }
 
     fn get_text_format(&mut self, style: &TextStyle<'_>) -> Option<IDWriteTextFormat> {
@@ -395,7 +400,16 @@ impl Direct2DCanvas {
         if bw <= 0 || bh <= 0 {
             return None;
         }
-        let pixels = bmp.copy_pargb_pixels()?;
+        let bmp_id = bmp.cache_id();
+        if let Some(cached) = D2D_CTX.with(|c| {
+            c.borrow()
+                .bitmaps
+                .get(&bmp_id)
+                .and_then(|(w, h, tex)| (*w == bw && *h == bh).then(|| tex.clone()))
+        }) {
+            return Some(cached);
+        }
+
         let size = D2D_SIZE_U {
             width: bw as u32,
             height: bh as u32,
@@ -408,11 +422,43 @@ impl Direct2DCanvas {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        unsafe {
-            self.rt
-                .CreateBitmap(size, Some(pixels.as_ptr() as *const c_void), (bw * 4) as u32, &props)
-                .ok()
-        }
+
+        // Zero-copy upload straight from GDI+ locked scanline buffer whenever stride is top-down (> 0)
+        let created = bmp
+            .with_locked_pargb_read(|scan0, stride| {
+                if stride > 0 {
+                    unsafe {
+                        self.rt
+                            .CreateBitmap(size, Some(scan0), stride as u32, &props)
+                            .ok()
+                    }
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .or_else(|| {
+                let pixels = bmp.copy_pargb_pixels()?;
+                unsafe {
+                    self.rt
+                        .CreateBitmap(
+                            size,
+                            Some(pixels.as_ptr() as *const c_void),
+                            (bw * 4) as u32,
+                            &props,
+                        )
+                        .ok()
+                }
+            })?;
+
+        D2D_CTX.with(|c| {
+            let mut ctx = c.borrow_mut();
+            if ctx.bitmaps.len() >= MAX_CACHED_D2D_BITMAPS {
+                ctx.bitmaps.clear();
+            }
+            ctx.bitmaps.insert(bmp_id, (bw, bh, created.clone()));
+        });
+        Some(created)
     }
 }
 

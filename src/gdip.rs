@@ -552,10 +552,18 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+static NEXT_BITMAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_bitmap_id() -> u64 {
+    NEXT_BITMAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Bitmap {
     ptr: *mut GpBitmap,
     width: i32,
     height: i32,
+    id: std::sync::atomic::AtomicU64,
 }
 
 unsafe impl Send for Bitmap {}
@@ -583,7 +591,12 @@ impl Bitmap {
             if GdipCreateBitmapFromScan0(width, height, 0, format, null_mut(), &mut ptr) == 0
                 && !ptr.is_null()
             {
-                Some(Self { ptr, width, height })
+                Some(Self {
+                    ptr,
+                    width,
+                    height,
+                    id: std::sync::atomic::AtomicU64::new(next_bitmap_id()),
+                })
             } else {
                 None
             }
@@ -706,6 +719,7 @@ impl Bitmap {
                         ptr,
                         width: w as i32,
                         height: h as i32,
+                        id: std::sync::atomic::AtomicU64::new(next_bitmap_id()),
                     })
                 } else {
                     let _ = GdipDisposeImage(ptr as *mut GpImage);
@@ -853,6 +867,17 @@ impl Bitmap {
         }
     }
 
+    #[inline]
+    pub fn cache_id(&self) -> u64 {
+        self.id.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn bump_cache_id(&self) {
+        self.id
+            .store(next_bitmap_id(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn width(&self) -> i32 {
         self.width
     }
@@ -870,6 +895,43 @@ impl Bitmap {
             let mut c: ARGB = 0;
             let _ = GdipBitmapGetPixel(self.ptr, x, y, &mut c);
             Color(c)
+        }
+    }
+
+    /// Locks the bitmap in read-only `PIXEL_FORMAT_32BPP_PARGB` mode and invokes `f(scan0, stride)`
+    /// without allocating an intermediate `Vec<u32>`.
+    pub fn with_locked_pargb_read<R>(&self, f: impl FnOnce(*const c_void, i32) -> R) -> Option<R> {
+        if self.ptr.is_null() || self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let rect = RectI::new(0, 0, self.width, self.height);
+        let mut bd = BitmapData {
+            width: 0,
+            height: 0,
+            stride: 0,
+            pixel_format: 0,
+            scan0: null_mut(),
+            reserved: 0,
+        };
+        unsafe {
+            if GdipBitmapLockBits(
+                self.ptr,
+                &rect,
+                IMAGE_LOCK_MODE_READ,
+                PIXEL_FORMAT_32BPP_PARGB,
+                &mut bd,
+            ) == 0
+            {
+                let res = if !bd.scan0.is_null() {
+                    Some(f(bd.scan0, bd.stride))
+                } else {
+                    None
+                };
+                let _ = GdipBitmapUnlockBits(self.ptr, &mut bd);
+                res
+            } else {
+                None
+            }
         }
     }
 
@@ -1028,6 +1090,7 @@ impl Graphics {
         unsafe {
             let mut ptr: *mut GpGraphics = null_mut();
             if GdipGetImageGraphicsContext(bmp.as_image_ptr(), &mut ptr) == 0 && !ptr.is_null() {
+                bmp.bump_cache_id();
                 Some(Self { ptr })
             } else {
                 None
@@ -1816,6 +1879,9 @@ impl LayeredSurface {
                 return None;
             };
             if hbm.is_invalid() || bits_void.is_null() {
+                if !hbm.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(hbm.0));
+                }
                 let _ = DeleteDC(mem_dc);
                 return None;
             }

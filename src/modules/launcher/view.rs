@@ -1043,8 +1043,8 @@ impl LauncherApp {
                 hk_spot.as_str(),
                 tr(
                     lang,
-                    "Пошук програм/файлів • Tab → у Pocket",
-                    "Search apps & files • Tab → send to Pocket",
+                    "Пошук програм/файлів • Швидкий огляд • Pocket",
+                    "Search apps & files • Fast Preview • Pocket",
                 ),
                 tr(lang, "Відкрити", "Open"),
                 self.suite_cfg.enable_spotlight,

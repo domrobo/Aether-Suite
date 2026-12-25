@@ -137,7 +137,7 @@ pub struct WidgetState {
     pub vol_osd_pct: Option<i32>,
 
     pub eq_phase: f32,
-    pub marquee_offset: f32,
+    pub marquee_offset: f64,
     pub marquee_wait: i32,
 
     pub is_auto_hidden_by_app: bool,

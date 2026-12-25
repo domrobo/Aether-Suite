@@ -11,7 +11,7 @@ use std::ptr::null_mut;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, LPARAM,
-    MAX_PATH, POINT, RECT, SYSTEMTIME, WPARAM,
+    MAX_PATH, POINT, RECT, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
@@ -25,20 +25,26 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, HRGN, LOGPIXELSX, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, MoveFileExW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -467,6 +473,8 @@ impl FrostedBackdrop {
                         self.last_radius = -1;
                     }
                     let _ = SelectObject(mem_dc, old);
+                    let _ = DeleteObject(hbmp);
+                } else if !hbmp.is_invalid() {
                     let _ = DeleteObject(hbmp);
                 }
             }
@@ -1376,7 +1384,7 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, screen_pt: PointI) -> 
         return false;
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComInitGuard::init_sta();
         let pw = to_wide(path);
         let mut pidl_full: *mut ITEMIDLIST = null_mut();
         if SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut pidl_full, 0, None).is_err()
@@ -1447,7 +1455,7 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, screen_pt: PointI) -> 
 
 pub fn pick_save_profile_path(owner: HWND) -> Option<PathBuf> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComInitGuard::init_sta();
         let dlg: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let name_w = to_wide("Aether Suite Profile (*.json)");
@@ -1484,7 +1492,7 @@ pub fn pick_save_profile_path(owner: HWND) -> Option<PathBuf> {
 
 pub fn pick_open_profile_path(owner: HWND) -> Option<PathBuf> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComInitGuard::init_sta();
         let dlg: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let name_w = to_wide("Aether Suite Profile (*.json)");
@@ -1703,11 +1711,51 @@ pub fn shell_select_in_explorer(path: &str) {
     let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
 }
 
-pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include_writes: bool) {
-    if !dir.exists() {
-        return;
+/// RAII handle for an asynchronous `ReadDirectoryChangesW` watcher thread.
+/// Dropping `DirWatcherGuard` signals `stop_event`, cancels pending overlapped directory I/O,
+/// joins the background thread immediately, and closes all Win32 handles (critical for `SingleProcessMode`).
+pub struct DirWatcherGuard {
+    stop_event_raw: isize,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DirWatcherGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.stop_event_raw != 0 {
+                let ev = HANDLE(self.stop_event_raw as *mut c_void);
+                let _ = SetEvent(ev);
+            }
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+        unsafe {
+            if self.stop_event_raw != 0 {
+                let ev = HANDLE(self.stop_event_raw as *mut c_void);
+                let _ = CloseHandle(ev);
+                self.stop_event_raw = 0;
+            }
+        }
     }
-    std::thread::spawn(move || unsafe {
+}
+
+pub fn spawn_dir_watcher(
+    dir: PathBuf,
+    hwnd_val: isize,
+    notify_msg: u32,
+    include_writes: bool,
+) -> Option<DirWatcherGuard> {
+    if !dir.exists() {
+        return None;
+    }
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
+    if stop_event.is_invalid() {
+        return None;
+    }
+    let stop_raw = stop_event.0 as isize;
+
+    let jh = std::thread::spawn(move || unsafe {
         let path_w = to_wide(&dir.to_string_lossy());
         let Ok(handle) = CreateFileW(
             PCWSTR(path_w.as_ptr()),
@@ -1715,7 +1763,7 @@ pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             HANDLE::default(),
         ) else {
             return;
@@ -1723,25 +1771,52 @@ pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include
         if handle.is_invalid() {
             return;
         }
+        let Ok(io_event) = CreateEventW(None, true, false, PCWSTR::null()) else {
+            let _ = CloseHandle(handle);
+            return;
+        };
+        if io_event.is_invalid() {
+            let _ = CloseHandle(handle);
+            return;
+        }
+
+        let stop_ev = HANDLE(stop_raw as *mut c_void);
         let mut filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
         if include_writes {
             filter |= FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
         }
         let mut buf = vec![0u8; 4096];
         loop {
-            let mut bytes_ret: u32 = 0;
-            let ok = ReadDirectoryChangesW(
+            let _ = ResetEvent(io_event);
+            let mut ov = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let issued = ReadDirectoryChangesW(
                 handle,
                 buf.as_mut_ptr() as *mut c_void,
                 buf.len() as u32,
                 false,
                 filter,
-                Some(&mut bytes_ret),
                 None,
+                Some(&mut ov),
                 None,
-            )
-            .is_ok();
-            if !ok || bytes_ret == 0 {
+            );
+            if issued.is_err() {
+                break;
+            }
+
+            let waits = [io_event, stop_ev];
+            let wait_res = WaitForMultipleObjects(&waits, false, INFINITE);
+            if wait_res != WAIT_OBJECT_0 {
+                let _ = CancelIo(handle);
+                let mut transferred = 0u32;
+                let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
+                break;
+            }
+
+            let mut bytes_ret: u32 = 0;
+            if GetOverlappedResult(handle, &ov, &mut bytes_ret, false).is_err() || bytes_ret == 0 {
                 break;
             }
             let hwnd = HWND(hwnd_val as *mut c_void);
@@ -1750,8 +1825,14 @@ pub fn spawn_dir_watcher(dir: PathBuf, hwnd_val: isize, notify_msg: u32, include
             }
             let _ = PostMessageW(hwnd, notify_msg, WPARAM(0), LPARAM(0));
         }
+        let _ = CloseHandle(io_event);
         let _ = CloseHandle(handle);
     });
+
+    Some(DirWatcherGuard {
+        stop_event_raw: stop_raw,
+        join_handle: Some(jh),
+    })
 }
 
 fn window_exists(hwnd: HWND) -> bool {
@@ -1995,6 +2076,294 @@ impl Drop for HiResTimerGuard {
     }
 }
 
+// --- RAII COM Apartment Guard, Table-Driven CRC-32, Atomic File Write & JSONC ---
+
+/// RAII guard balancing `CoInitializeEx` (`S_OK` / `S_FALSE`) with `CoUninitialize`.
+pub struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    pub fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // S_OK (0) or S_FALSE (1) both increment the per-thread COM refcount and MUST be balanced.
+        let should_uninit = hr.is_ok();
+        Self { should_uninit }
+    }
+
+    pub fn init_mta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let should_uninit = hr.is_ok();
+        Self { should_uninit }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+            self.should_uninit = false;
+        }
+    }
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB8_8320;
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+pub fn crc32_ieee_init() -> u32 {
+    0xFFFF_FFFF
+}
+
+#[inline]
+pub fn crc32_ieee_update(mut state: u32, chunk: &[u8]) -> u32 {
+    for &b in chunk {
+        let idx = ((state ^ (b as u32)) & 0xFF) as usize;
+        state = (state >> 8) ^ CRC32_TABLE[idx];
+    }
+    state
+}
+
+#[inline]
+pub fn crc32_ieee_finalize(state: u32) -> u32 {
+    !state
+}
+
+#[inline]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_ieee_finalize(crc32_ieee_update(crc32_ieee_init(), data))
+}
+
+/// Atomically writes `bytes` to `path` by writing + flushing a sibling `.tmp` file and
+/// replacing the destination via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!(".{}.{}.{}.tmp", base_name, pid, seq);
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
+    let src_w = to_wide(&tmp_path.to_string_lossy());
+    let dst_w = to_wide(&path.to_string_lossy());
+    let mut last_err = None;
+    for attempt in 0..4 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(std::io::Error::other(e.to_string()));
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
+/// Strips UTF-8 BOM, `//` line comments, `/* ... */` block comments, and trailing commas
+/// (`,` before `}` or `]`) outside JSON string literals.
+pub fn strip_jsonc(raw: &str) -> String {
+    let src = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let bytes = src.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if b == b'\\' {
+                if i + 1 < bytes.len() {
+                    no_comments.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                break;
+            }
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    // Second pass: remove trailing commas `,` followed only by ASCII whitespace and `}` or `]`.
+    let mut clean = Vec::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    in_str = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            clean.push(b);
+            if b == b'\\' {
+                if j + 1 < no_comments.len() {
+                    clean.push(no_comments[j + 1]);
+                    j += 2;
+                    continue;
+                }
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            clean.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        clean.push(b);
+        j += 1;
+    }
+
+    String::from_utf8(clean).unwrap_or_else(|_| src.to_string())
+}
+
+/// Parses a JSON or JSONC document into `serde_json::Value`.
+pub fn parse_jsonc_value(raw: &str) -> Result<serde_json::Value, String> {
+    let stripped = strip_jsonc(raw);
+    serde_json::from_str::<serde_json::Value>(&stripped).map_err(|e| e.to_string())
+}
+
+/// Decodes Win32 `WM_CHAR` UTF-16 code units, pairing high (`0xD800..=0xDBFF`) and
+/// low (`0xDC00..=0xDFFF`) surrogates into a full Unicode scalar `char` (e.g. emoji / SMP symbols).
+pub fn decode_wm_char_utf16(pending_hi: &mut Option<u16>, wparam_val: usize) -> Option<char> {
+    let unit = (wparam_val & 0xFFFF) as u16;
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending_hi = Some(unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        if let Some(hi) = pending_hi.take() {
+            return char::decode_utf16([hi, unit]).next().and_then(|r| r.ok());
+        }
+        return None;
+    }
+    *pending_hi = None;
+    char::from_u32(unit as u32)
+}
+
+/// Reads and deserializes a JSON config file, retrying once after 15 ms if concurrent I/O
+/// produced a transient parse failure, and preserving `<file>.corrupt.bak` if the file is
+/// genuinely malformed so user customizations are never lost without a backup.
+pub fn read_json_with_retry_and_corrupt_backup<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Option<T> {
+    let raw1 = std::fs::read_to_string(path).ok()?;
+    if raw1.trim().is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<T>(&raw1) {
+        return Some(val);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let raw2 = std::fs::read_to_string(path).unwrap_or(raw1);
+    if raw2.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<T>(&raw2) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            let mut bak_os = path.as_os_str().to_os_string();
+            bak_os.push(".corrupt.bak");
+            let bak_path = PathBuf::from(bak_os);
+            let _ = atomic_write_file(&bak_path, raw2.as_bytes());
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2040,5 +2409,79 @@ mod tests {
         assert_eq!(dst[0], 0x4000_0000);
         assert_eq!(dst[1], 0xFFFF_1020);
         assert_eq!(dst[2], 0xFF20_4080);
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_check_value() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let mut st = crc32_ieee_init();
+        st = crc32_ieee_update(st, b"1234");
+        st = crc32_ieee_update(st, b"56789");
+        assert_eq!(crc32_ieee_finalize(st), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn parse_jsonc_handles_comments_urls_and_trailing_commas() {
+        let doc = "\u{feff}{\n\
+            // User proxy with // inside string must survive!\n\
+            \"http.proxy\": \"http://127.0.0.1:7890\", /* inline block comment */\n\
+            \"nested\": {\n\
+                \"arr\": [1, 2, /* trailing */],\n\
+            },\n\
+        }";
+        let val = parse_jsonc_value(doc).expect("valid JSONC");
+        assert_eq!(
+            val.get("http.proxy").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            val.pointer("/nested/arr")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn atomic_write_file_replaces_existing_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!("aether_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("sample.json");
+        atomic_write_file(&target, b"{\"v\":1}").expect("initial write");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+        atomic_write_file(&target, b"{\"v\":2}").expect("overwrite");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_json_reader_saves_corrupt_bak_before_falling_back() {
+        let dir = std::env::temp_dir().join(format!("aether_corrupt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = dir.join("broken.json");
+        std::fs::write(&cfg, "{ malformed json").unwrap();
+        let parsed: Option<serde_json::Value> = read_json_with_retry_and_corrupt_backup(&cfg);
+        assert!(parsed.is_none());
+        let bak = dir.join("broken.json.corrupt.bak");
+        assert!(bak.is_file());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{ malformed json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_wm_char_utf16_pairs_surrogates_and_handles_bmp() {
+        let mut pending = None;
+        assert_eq!(decode_wm_char_utf16(&mut pending, 'Ї' as usize), Some('Ї'));
+        assert_eq!(pending, None);
+
+        // '🎨' (U+1F3A8) -> UTF-16 surrogate pair 0xD83C, 0xDFA8
+        assert_eq!(decode_wm_char_utf16(&mut pending, 0xD83C), None);
+        assert_eq!(pending, Some(0xD83C));
+        assert_eq!(decode_wm_char_utf16(&mut pending, 0xDFA8), Some('🎨'));
+        assert_eq!(pending, None);
+
+        // Lone low surrogate is safely discarded
+        assert_eq!(decode_wm_char_utf16(&mut pending, 0xDFA8), None);
     }
 }

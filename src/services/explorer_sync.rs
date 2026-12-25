@@ -75,7 +75,11 @@ pub fn with_desktop_folder_view<F: FnOnce(&IFolderView)>(action: F) {
     }
 }
 
-pub fn sh_get_name(pidl: *const ITEMIDLIST, sigdn: SIGDN) -> String {
+/// Reads a shell display/parsing name from a raw `ITEMIDLIST` pointer.
+///
+/// # Safety
+/// `pidl` must be a valid non-null Shell `ITEMIDLIST` pointer allocated by the Shell allocator.
+pub(crate) unsafe fn sh_get_name(pidl: *const ITEMIDLIST, sigdn: SIGDN) -> String {
     unsafe {
         let Ok(pwstr): Result<PWSTR, _> = SHGetNameFromIDList(pidl, sigdn) else {
             return String::new();
@@ -106,7 +110,14 @@ pub fn extract_from_image_list(icon_index: i32) -> Option<Bitmap> {
     }
 }
 
-pub fn extract_icon_bitmap_once(pidl: *const ITEMIDLIST, parse_path: &str) -> Option<Bitmap> {
+/// Extracts an icon bitmap for a Shell `ITEMIDLIST` (with `.url` `IconFile=` shortcut support).
+///
+/// # Safety
+/// `pidl` must be a valid non-null Shell `ITEMIDLIST` pointer allocated by the Shell allocator.
+pub(crate) unsafe fn extract_icon_bitmap_once(
+    pidl: *const ITEMIDLIST,
+    parse_path: &str,
+) -> Option<Bitmap> {
     unsafe {
         if !parse_path.is_empty()
             && parse_path.to_lowercase().ends_with(".url")
@@ -243,12 +254,48 @@ pub fn read_desktop_snapshot(
         }
     });
 
+    if !new_items.is_empty() {
+        prune_orphaned_icon_cache(icon_cache_dir, &new_items);
+    }
+
     ExplorerSnapshot {
         items: new_items,
         step_x,
         step_y,
         min_x,
         min_y,
+    }
+}
+
+/// Deletes cached `.png` icon files in `icon_cache_dir` that are no longer referenced by any
+/// desktop item and haven't been modified in over 7 days.
+fn prune_orphaned_icon_cache(icon_cache_dir: &Path, active_items: &[ExplorerItemRecord]) {
+    let Ok(rd) = std::fs::read_dir(icon_cache_dir) else {
+        return;
+    };
+    let active: std::collections::HashSet<&str> = active_items
+        .iter()
+        .map(|it| it.icon_png_name.as_str())
+        .collect();
+    let max_age = std::time::Duration::from_secs(7 * 24 * 3600);
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".png") || active.contains(fname) {
+            continue;
+        }
+        let is_stale = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 

@@ -15,16 +15,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::gdip::Bitmap;
 use crate::i18n::{tr, Lang};
 
 pub use self::filesystem::{
-    extract_shell_thumbnail, read_folder_entries, resolve_lnk_target, BinaryHexPreviewProvider,
-    FolderPreviewProvider, ImagePreviewProvider, ModernImagePreviewProvider,
-    ShellThumbnailFallbackProvider,
+    extract_shell_icon, extract_shell_thumbnail, read_folder_entries, resolve_lnk_target,
+    BinaryHexPreviewProvider, FolderPreviewProvider, ImagePreviewProvider,
+    ModernImagePreviewProvider, ShellThumbnailFallbackProvider,
 };
 pub use self::office::OfficePreviewProvider;
 pub use self::pdf::{render_pdf_page, render_pdf_page_bytes, PdfPreviewProvider};
@@ -346,6 +345,11 @@ pub enum PreviewJob {
         path: PathBuf,
         lang: Lang,
     },
+    BuildSpotlightPath {
+        req_id: u64,
+        path: PathBuf,
+        lang: Lang,
+    },
     PdfPage {
         req_id: u64,
         pdf_path: PathBuf,
@@ -367,6 +371,13 @@ pub enum PreviewResult {
         req_id: u64,
         path: PathBuf,
         subtitle: String,
+        content: SendPreview,
+    },
+    SpotlightBuilt {
+        req_id: u64,
+        path: PathBuf,
+        subtitle: String,
+        app_icon: Option<SendBitmap>,
         content: SendPreview,
     },
     PdfPageReady {
@@ -401,9 +412,7 @@ impl QuickLookWorker {
         std::thread::Builder::new()
             .name("aether-quicklook".to_string())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com = crate::win_utils::ComInitGuard::init_mta();
                 let mut lru = PageLruCache::new(6);
 
                 let post_res = |res: PreviewResult| {
@@ -436,6 +445,79 @@ impl QuickLookWorker {
                                 req_id,
                                 path,
                                 subtitle,
+                                content: SendPreview(content),
+                            });
+                        }
+                        PreviewJob::BuildSpotlightPath { req_id, path, lang } => {
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            let path_str = path.to_string_lossy().into_owned();
+                            let (resolved_path, subtitle, icon, content) =
+                                match classify_target(&path_str) {
+                                    PreviewTarget::Program => {
+                                        let ext = path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase();
+                                        let lnk_target = if ext == "lnk" {
+                                            resolve_lnk_target(&path)
+                                        } else {
+                                            None
+                                        };
+                                        let inspect_p =
+                                            lnk_target.as_deref().unwrap_or(path.as_path());
+                                        let icon = extract_shell_icon(inspect_p)
+                                            .or_else(|| extract_shell_icon(&path));
+                                        let size_opt =
+                                            std::fs::metadata(inspect_p).map(|m| format_size(m.len())).ok();
+                                        let app_lbl = tr(lang, "Програма", "Application");
+                                        let subtitle = match (&size_opt, ext.is_empty()) {
+                                            (Some(sz), false) => format!("{}  •  .{}  •  {}", app_lbl, ext, sz),
+                                            (Some(sz), true) => format!("{}  •  {}", app_lbl, sz),
+                                            (None, _) => app_lbl.to_string(),
+                                        };
+                                        let mut lines = Vec::with_capacity(4);
+                                        if let Some(ref tp) = lnk_target {
+                                            lines.push(format!("→ {}", tp.to_string_lossy()));
+                                        }
+                                        lines.push(format!(
+                                            "{}: {}",
+                                            tr(lang, "Шлях", "Path"),
+                                            path_str
+                                        ));
+                                        if let Some(sz) = size_opt {
+                                            lines.push(sz);
+                                        }
+                                        lines.push(
+                                            tr(
+                                                lang,
+                                                "Натисни Enter, щоб відкрити",
+                                                "Press Enter to open",
+                                            )
+                                            .to_string(),
+                                        );
+                                        (path, subtitle, icon, PreviewContent::Meta { lines })
+                                    }
+                                    PreviewTarget::Folder(p) | PreviewTarget::File(p) => {
+                                        let (sub, content) = build_preview_for_path(&p, lang);
+                                        let icon = if matches!(content, PreviewContent::Meta { .. }) {
+                                            extract_shell_icon(&p)
+                                        } else {
+                                            None
+                                        };
+                                        (p, sub, icon, content)
+                                    }
+                                };
+                            if req_reader.load(Ordering::Relaxed) != req_id {
+                                continue;
+                            }
+                            post_res(PreviewResult::SpotlightBuilt {
+                                req_id,
+                                path: resolved_path,
+                                subtitle,
+                                app_icon: icon.map(SendBitmap),
                                 content: SendPreview(content),
                             });
                         }

@@ -6,7 +6,6 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -21,11 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, MSG,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -51,7 +50,7 @@ use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur_clipped, cursor_pos, exe_dir, get_window_dpi_scale,
     is_widget_area_clear, register_window_message, resolve_target_monitor, set_dpi_aware, to_wide,
-    FrostedBackdrop,
+    ComInitGuard, FrostedBackdrop,
 };
 
 const HOTKEY_ID: i32 = 9055;
@@ -522,12 +521,17 @@ impl WidgetApp {
         self.vm.notify_cover_replaced(had_old, Some(accent));
     }
 
+    fn take_menu_hwnd(&mut self) -> Option<HWND> {
+        self.menu
+            .take()
+            .map(|m| m.hwnd)
+            .filter(|h| !h.0.is_null())
+    }
+
     fn close_menu(&mut self) {
-        if let Some(m) = self.menu.take() {
-            if !m.hwnd.0.is_null() {
-                unsafe {
-                    let _ = DestroyWindow(m.hwnd);
-                }
+        if let Some(m_hwnd) = self.take_menu_hwnd() {
+            unsafe {
+                let _ = DestroyWindow(m_hwnd);
             }
         }
     }
@@ -732,13 +736,15 @@ impl WidgetApp {
             WidgetMenuAct::ToggleCompact => self.dispatch_cmd(WidgetCmd::ToggleCompact),
             WidgetMenuAct::ToggleAlwaysOnTop => self.dispatch_cmd(WidgetCmd::ToggleAlwaysOnTop),
             WidgetMenuAct::ToggleStartup => {
-                let cur = is_suite_autostart_enabled();
-                set_suite_autostart_enabled(!cur);
+                std::thread::spawn(|| {
+                    let cur = is_suite_autostart_enabled();
+                    set_suite_autostart_enabled(!cur);
+                });
             }
             WidgetMenuAct::OpenLauncher => open_launcher_window(),
             WidgetMenuAct::HideToTray => self.toggle_visibility_now(),
             WidgetMenuAct::ExitWidget => unsafe {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(self.hwnd);
             },
         }
     }
@@ -1049,7 +1055,6 @@ unsafe extern "system" fn widget_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             IS_DRAGGING_ATOMIC.store(false, Ordering::Relaxed);
             with_app(|app| {
                 if app.vm.state.seeking {
@@ -1060,6 +1065,24 @@ unsafe extern "system" fn widget_wnd_proc(
                         app.render_widget();
                     }
                     return;
+                }
+                if app.dragging {
+                    app.dragging = false;
+                    let left = app.vm.state.left;
+                    let top = app.vm.state.top;
+                    app.dispatch_cmd(WidgetCmd::FinishDrag { left, top });
+                }
+            });
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            IS_DRAGGING_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                if app.vm.state.seeking {
+                    app.vm.state.seeking = false;
+                    app.vm.state.seek_preview_frac = None;
+                    app.render_widget();
                 }
                 if app.dragging {
                     app.dragging = false;
@@ -1120,14 +1143,16 @@ unsafe extern "system" fn widget_wnd_proc(
                     ACT_WIDGET_SHOW_PEEK => {
                         with_app(|app| app.dispatch_cmd(WidgetCmd::ShowPeek));
                     }
-                    ACT_MODULE_QUIT => PostQuitMessage(0),
+                    ACT_MODULE_QUIT => {
+                        let _ = DestroyWindow(hwnd);
+                    }
                     _ => {}
                 }
                 return LRESULT(0);
             }
             let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
             if qm != 0 && msg == qm {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
         }
@@ -1203,6 +1228,8 @@ unsafe extern "system" fn menu_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let pt = unpack_pt(lparam);
+            let mut deferred_destroy: Option<HWND> = None;
+            let mut quit_main: Option<HWND> = None;
             with_app(|app| {
                 let mut kind = "";
                 let mut act = None;
@@ -1228,18 +1255,36 @@ unsafe extern "system" fn menu_wnd_proc(
                         }
                     }
                     "action" => {
-                        app.close_menu();
+                        deferred_destroy = app.take_menu_hwnd();
                         if let Some(a) = act {
-                            app.execute_menu_act(a);
+                            if matches!(a, WidgetMenuAct::ExitWidget) {
+                                quit_main = Some(app.hwnd);
+                            } else {
+                                app.execute_menu_act(a);
+                            }
                         }
                     }
                     _ => {}
                 }
             });
+            if let Some(mh) = deferred_destroy {
+                let _ = DestroyWindow(mh);
+            }
+            if let Some(main_h) = quit_main {
+                let _ = DestroyWindow(main_h);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            with_app(|app| {
+                if let Some(ref mut m) = app.menu {
+                    m.dragging_slider = false;
+                }
+            });
             let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
             with_app(|app| {
                 if let Some(ref mut m) = app.menu {
                     m.dragging_slider = false;
@@ -1260,7 +1305,10 @@ unsafe extern "system" fn menu_wnd_proc(
             return LRESULT(0);
         }
         WM_CLOSE => {
-            with_app(|app| app.close_menu());
+            let old_menu = with_app(|app| app.take_menu_hwnd()).flatten();
+            if let Some(mh) = old_menu {
+                let _ = DestroyWindow(mh);
+            }
             return LRESULT(0);
         }
         _ => {}
@@ -1283,9 +1331,7 @@ pub fn run() {
     ACTION_MSG_ATOMIC.store(register_window_message(MSG_WIDGET_ACTION), Ordering::Relaxed);
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = ComInitGuard::init_sta();
 
     let suite_cfg = SuiteConfig::load();
     let mon = resolve_target_monitor(suite_cfg.target_monitor);
@@ -1435,6 +1481,7 @@ pub fn run() {
         }
 
         WIDGET_HWND_ATOMIC.store(0, Ordering::Relaxed);
+        IS_DRAGGING_ATOMIC.store(false, Ordering::Relaxed);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         with_app(|app| {
             app.remove_kb_fallback_hook();

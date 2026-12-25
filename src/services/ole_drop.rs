@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use windows::core::{GUID, HRESULT, Interface};
 use windows::Win32::Foundation::{
-    BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HGLOBAL, HWND, LPARAM, POINTL, S_FALSE, S_OK, WPARAM,
+    GlobalFree, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    DV_E_FORMATETC, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HGLOBAL, HWND, LPARAM, POINTL, S_FALSE,
+    S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{
     IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -172,6 +173,7 @@ fn build_hdrop_for_paths(paths: &[String]) -> Option<HGLOBAL> {
         let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total).ok()?;
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return None;
         }
         let df = DROPFILES {

@@ -9,12 +9,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -22,12 +21,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -45,8 +44,8 @@ use crate::theme::{load_active_theme, SuiteTheme};
 use crate::win_utils::{
     acquire_single_instance, apply_window_blur, get_window_dpi_scale,
     is_fullscreen_game_or_video_active, register_window_message, resolve_target_monitor, scale,
-    set_dpi_aware, to_wide, FrostedBackdrop, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK,
+    set_dpi_aware, to_wide, ComInitGuard, FrostedBackdrop, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 
 const HOTKEY_ID: i32 = 9089;
@@ -700,7 +699,7 @@ unsafe extern "system" fn island_wnd_proc(
                 return LRESULT(0);
             }
             if (am != 0 && msg == am && wparam.0 == ACT_MODULE_QUIT) || (qm != 0 && msg == qm) {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
         }
@@ -714,9 +713,7 @@ pub fn run() {
         return;
     };
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = ComInitGuard::init_sta();
 
     RELOAD_MSG_ATOMIC.store(register_window_message(MSG_ISLAND_RELOAD), Ordering::Relaxed);
     SUITE_RELOAD_MSG_ATOMIC.store(register_window_message(MSG_SUITE_CONFIG_RELOAD), Ordering::Relaxed);
@@ -773,16 +770,26 @@ pub fn run() {
         let pending_event: Arc<Mutex<Option<IslandPayload>>> = Arc::new(Mutex::new(None));
         let ev_writer = Arc::clone(&pending_event);
         let hwnd_val = hwnd.0 as isize;
+        let bt_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let bt_stop_worker = Arc::clone(&bt_stop);
 
         // Lightweight Bluetooth device connect/disconnect watcher (SMTC is handled by shared MediaHub!)
-        std::thread::spawn(move || {
+        let bt_join = std::thread::spawn(move || {
             let mut prev_bt: HashMap<String, bool> = list_bluetooth_devices()
                 .into_iter()
                 .map(|d| (d.name, d.connected))
                 .collect();
 
             loop {
-                std::thread::sleep(Duration::from_secs(8));
+                if let Ok(guard) = bt_stop_worker.0.lock() {
+                    let (g, _) = bt_stop_worker
+                        .1
+                        .wait_timeout_while(guard, Duration::from_secs(8), |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *g {
+                        break;
+                    }
+                }
                 if ISLAND_HWND_ATOMIC.load(Ordering::Relaxed) == 0 {
                     break;
                 }
@@ -800,12 +807,14 @@ pub fn run() {
                                 battery: d.battery_pct,
                             });
                         }
-                        let _ = PostMessageW(
-                            HWND(hwnd_val as *mut c_void),
-                            WM_APP_ISLAND_EVENT,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        if ISLAND_HWND_ATOMIC.load(Ordering::Relaxed) != 0 {
+                            let _ = PostMessageW(
+                                HWND(hwnd_val as *mut c_void),
+                                WM_APP_ISLAND_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
                 prev_bt = devs.into_iter().map(|d| (d.name, d.connected)).collect();
@@ -850,5 +859,24 @@ pub fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        ISLAND_HWND_ATOMIC.store(0, Ordering::Relaxed);
+        if let Ok(mut stopped) = bt_stop.0.lock() {
+            *stopped = true;
+            bt_stop.1.notify_all();
+        }
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        let _ = KillTimer(hwnd, TIMER_HIDE);
+        let _ = KillTimer(hwnd, TIMER_ANIM);
+        APP.with(|c| {
+            if let Some(mut app) = c.borrow_mut().take() {
+                if !app.kb_hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(app.kb_hook);
+                    app.kb_hook = HHOOK::default();
+                }
+            }
+        });
+        let _ = DestroyWindow(hwnd);
+        let _ = bt_join.join();
     }
 }

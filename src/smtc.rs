@@ -103,8 +103,10 @@ impl MediaSnapshot {
 }
 
 pub fn wait_winrt_op<T: RuntimeType>(op: IAsyncOperation<T>, timeout_ms: u64) -> Option<T> {
-    if op.Status().ok() == Some(AsyncStatus::Completed) {
-        return op.GetResults().ok();
+    match op.Status().ok() {
+        Some(AsyncStatus::Completed) => return op.GetResults().ok(),
+        Some(AsyncStatus::Canceled | AsyncStatus::Error) => return None,
+        _ => {}
     }
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair2 = Arc::clone(&pair);
@@ -115,18 +117,23 @@ pub fn wait_winrt_op<T: RuntimeType>(op: IAsyncOperation<T>, timeout_ms: u64) ->
         }
         Ok(())
     }));
-    if op.Status().ok() == Some(AsyncStatus::Completed) {
-        return op.GetResults().ok();
+    match op.Status().ok() {
+        Some(AsyncStatus::Completed) => return op.GetResults().ok(),
+        Some(AsyncStatus::Canceled | AsyncStatus::Error) => return None,
+        _ => {}
     }
     if let Ok(guard) = pair.0.lock() {
         let _ = pair
             .1
             .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |done| !*done);
     }
-    if op.Status().ok() == Some(AsyncStatus::Completed) {
-        op.GetResults().ok()
-    } else {
-        None
+    match op.Status().ok() {
+        Some(AsyncStatus::Completed) => op.GetResults().ok(),
+        Some(AsyncStatus::Started) => {
+            let _ = op.Cancel();
+            None
+        }
+        _ => None,
     }
 }
 
@@ -140,11 +147,9 @@ pub struct SmtcBridge {
     mgr_event_token: Option<EventRegistrationToken>,
     subscribed_session: Option<GlobalSystemMediaTransportControlsSession>,
     subscribed_app_id: String,
-    sess_tokens: Option<(
-        EventRegistrationToken,
-        EventRegistrationToken,
-        EventRegistrationToken,
-    )>,
+    sess_prop_token: Option<EventRegistrationToken>,
+    sess_pb_token: Option<EventRegistrationToken>,
+    sess_tl_token: Option<EventRegistrationToken>,
 }
 
 impl SmtcBridge {
@@ -159,8 +164,29 @@ impl SmtcBridge {
             mgr_event_token: None,
             subscribed_session: None,
             subscribed_app_id: String::new(),
-            sess_tokens: None,
+            sess_prop_token: None,
+            sess_pb_token: None,
+            sess_tl_token: None,
         }
+    }
+
+    fn detach_session_events(&mut self) {
+        if let Some(old_sess) = self.subscribed_session.take() {
+            if let Some(t) = self.sess_prop_token.take() {
+                let _ = old_sess.RemoveMediaPropertiesChanged(t);
+            }
+            if let Some(t) = self.sess_pb_token.take() {
+                let _ = old_sess.RemovePlaybackInfoChanged(t);
+            }
+            if let Some(t) = self.sess_tl_token.take() {
+                let _ = old_sess.RemoveTimelinePropertiesChanged(t);
+            }
+        } else {
+            self.sess_prop_token = None;
+            self.sess_pb_token = None;
+            self.sess_tl_token = None;
+        }
+        self.subscribed_app_id.clear();
     }
 
     /// Attaches WinRT SMTC change notifications (`CurrentSessionChanged`, `MediaPropertiesChanged`,
@@ -199,14 +225,7 @@ impl SmtcBridge {
         }
 
         // Detach old session handlers cleanly
-        if let (Some(old_sess), Some((t_props, t_pb, t_tl))) =
-            (self.subscribed_session.take(), self.sess_tokens.take())
-        {
-            let _ = old_sess.RemoveMediaPropertiesChanged(t_props);
-            let _ = old_sess.RemovePlaybackInfoChanged(t_pb);
-            let _ = old_sess.RemoveTimelinePropertiesChanged(t_tl);
-        }
-        self.subscribed_app_id.clear();
+        self.detach_session_events();
 
         if let Some(sess) = session_opt {
             let cb1 = Arc::clone(notify);
@@ -234,14 +253,15 @@ impl SmtcBridge {
                 Ok(())
             });
 
-            if let (Ok(t1), Ok(t2), Ok(t3)) = (
-                sess.MediaPropertiesChanged(&h_props),
-                sess.PlaybackInfoChanged(&h_pb),
-                sess.TimelinePropertiesChanged(&h_tl),
-            ) {
+            let t1 = sess.MediaPropertiesChanged(&h_props).ok();
+            let t2 = sess.PlaybackInfoChanged(&h_pb).ok();
+            let t3 = sess.TimelinePropertiesChanged(&h_tl).ok();
+            if t1.is_some() || t2.is_some() || t3.is_some() {
                 self.subscribed_session = Some(sess);
                 self.subscribed_app_id = next_id;
-                self.sess_tokens = Some((t1, t2, t3));
+                self.sess_prop_token = t1;
+                self.sess_pb_token = t2;
+                self.sess_tl_token = t3;
             }
         }
     }
@@ -559,25 +579,41 @@ impl SmtcBridge {
     }
 }
 
+impl Drop for SmtcBridge {
+    fn drop(&mut self) {
+        self.detach_session_events();
+        if let (Some(mgr), Some(tok)) = (self.manager.take(), self.mgr_event_token.take()) {
+            let _ = mgr.RemoveCurrentSessionChanged(tok);
+        }
+    }
+}
+
 fn read_thumbnail_bytes(thumb_ref: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
     let stream = wait_winrt_op(thumb_ref.OpenReadAsync().ok()?, 1100)?;
-    let size = stream.Size().ok()?;
-    if size == 0 || size > 8 * 1024 * 1024 {
-        return None;
-    }
-    let len = size as u32;
-    let input = stream.GetInputStreamAt(0).ok()?;
-    let reader = DataReader::CreateDataReader(&input).ok()?;
-    let load_op: IAsyncOperation<u32> = reader.LoadAsync(len).ok()?.cast().ok()?;
-    let loaded = wait_winrt_op(load_op, 1100)?;
-    if loaded == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; loaded as usize];
-    reader.ReadBytes(&mut buf).ok()?;
-    let _ = reader.Close();
+    let res = (|| -> Option<Vec<u8>> {
+        let size = stream.Size().ok()?;
+        if size == 0 || size > 8 * 1024 * 1024 {
+            return None;
+        }
+        let len = size as u32;
+        let input = stream.GetInputStreamAt(0).ok()?;
+        let reader = DataReader::CreateDataReader(&input).ok()?;
+        let read_res = (|| -> Option<Vec<u8>> {
+            let load_op: IAsyncOperation<u32> = reader.LoadAsync(len).ok()?.cast().ok()?;
+            let loaded = wait_winrt_op(load_op, 1100)?;
+            if loaded == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; loaded as usize];
+            reader.ReadBytes(&mut buf).ok()?;
+            Some(buf)
+        })();
+        let _ = reader.Close();
+        let _ = input.Close();
+        read_res
+    })();
     let _ = stream.Close();
-    Some(buf)
+    res
 }
 
 fn format_source_app(app_id: &str, detailed: bool) -> String {

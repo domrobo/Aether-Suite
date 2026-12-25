@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
@@ -19,12 +19,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, MSLLHOOKSTRUCT,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::core::config_store::{ConfigRepository, JsonFileStore};
@@ -62,9 +63,9 @@ use crate::theme::{broadcast_theme_sync, load_all_themes_with_adaptive};
 use crate::tray::{show_tray_popup_menu, TrayIcon, TrayMenuEntry};
 use crate::win_utils::{
     acquire_single_instance, any_mouse_button_down, apply_window_blur_clipped, cursor_pos, exe_dir,
-    get_window_dpi_scale, is_fullscreen_game_or_video_active, register_window_message,
-    resolve_target_monitor, set_dpi_aware, shell_open_uri, spawn_dir_watcher, to_wide,
-    FrostedBackdrop, HiResTimerGuard, LocalClock,
+    get_window_dpi_scale, is_fullscreen_game_or_video_active, is_widget_area_clear,
+    register_window_message, resolve_target_monitor, set_dpi_aware, shell_open_uri,
+    spawn_dir_watcher, to_wide, ComInitGuard, FrostedBackdrop, HiResTimerGuard, LocalClock,
 };
 
 const HOTKEY_ID: i32 = 9077;
@@ -77,7 +78,7 @@ const TIMER_WE_POLL: usize = 4;
 const TIMER_WP_DEBOUNCE: usize = 5;
 const TIMER_GAUGE_ANIM: usize = 6;
 const TIMER_THEME_BROADCAST: usize = 7;
-const TIMER_CORNER_POLL: usize = 8;
+const TIMER_HZ_VIS: usize = 9;
 const TIMER_CORNER_DWELL: usize = 10;
 
 const WM_APP_TRAY: u32 = WM_APP + 40;
@@ -87,6 +88,7 @@ const WM_APP_ADAPTIVE_THEME: u32 = WM_APP + 43;
 const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 44;
 const WM_APP_WE_FS_EVENT: u32 = WM_APP + 45;
 const WM_APP_MEDIA_HUB: u32 = WM_APP + 46;
+const WM_APP_WINEVENT: u32 = WM_APP + 47;
 
 pub(super) struct HotZoneState {
     pub hwnd: HWND,
@@ -129,6 +131,7 @@ pub(super) struct DashApp {
     pub wallpaper_sync: WallpaperSyncService,
 
     pub mouse_hook: HHOOK,
+    pub win_hooks: Vec<HWINEVENTHOOK>,
     pub backdrop: FrostedBackdrop,
 }
 
@@ -252,9 +255,25 @@ impl DashApp {
         self.vm.state.dpi = mon.dpi_scale;
         self.recalc_dimensions();
 
-        let hz_w = 18;
-        let hz_h = 14;
+        let hz_w = self.s(18.0).max(12);
+        let hz_h = self.s(14.0).max(10);
         self.hot_zone.bounds = RectI::new(mon.bounds.right() - hz_w, mon.bounds.y, hz_w, hz_h);
+        if self
+            .hot_zone
+            .hit_bmp
+            .as_ref()
+            .is_none_or(|b| b.width() != hz_w || b.height() != hz_h)
+        {
+            let bmp = Bitmap::new(hz_w, hz_h);
+            if let Some(ref b) = bmp {
+                if let Some(g) = Graphics::from_bitmap(b) {
+                    g.clear_transparent_and_setup();
+                    let br = SolidBrush::new(Color::argb(1, 0, 0, 0));
+                    g.fill_rect_i(&br, RectI::new(0, 0, hz_w, hz_h));
+                }
+            }
+            self.hot_zone.hit_bmp = bmp;
+        }
         if !self.hot_zone.hwnd.0.is_null() {
             if let Some(ref b) = self.hot_zone.hit_bmp {
                 set_layered_bitmap(
@@ -264,6 +283,7 @@ impl DashApp {
                     self.hot_zone.bounds.y,
                 );
             }
+            self.update_hotzone_visibility_now();
         }
     }
 
@@ -435,9 +455,6 @@ impl DashApp {
             self.vm.state.cover_dirty = false;
         }
 
-        let (v, m) = get_master_volume();
-        self.vm.state.vol_pct = v;
-        self.vm.state.vol_muted = m;
         self.vm.state.disp_cpu = 0.0;
         self.vm.state.disp_ram = 0.0;
         self.vm.state.disp_bat = 0.0;
@@ -462,6 +479,7 @@ impl DashApp {
 
         self.vm.state.is_open = true;
         DASH_OPEN_ATOMIC.store(true, Ordering::Relaxed);
+        self.update_hotzone_visibility_now();
         self.vm.state.anim_opening = true;
         self.anim_start = Instant::now();
         self.vm.state.is_animating = true;
@@ -491,40 +509,28 @@ impl DashApp {
             self.hot_zone.corner_triggered = true;
             self.hot_zone.corner_enter_at = None;
         }
+        self.update_hotzone_visibility_now();
     }
 
-    fn poll_top_right_corner(&mut self) {
-        let pt = cursor_pos();
-        let inside = self.hot_zone.bounds.contains_pt(pt);
-        if !inside {
-            self.hot_zone.corner_enter_at = None;
-            self.hot_zone.corner_triggered = false;
+    /// Event-driven corner hot-zone visibility: keeps `hot_zone.hwnd` active only when the top-right
+    /// corner is not covered by a maximized/fullscreen window (preserving maximized `✕` close buttons)
+    /// and while Control Center is closed — zero background polling timers (`0%` idle CPU).
+    fn update_hotzone_visibility_now(&self) {
+        if self.hot_zone.hwnd.0.is_null() {
             return;
         }
-        if self.vm.state.is_open || self.vm.state.is_animating || any_mouse_button_down() {
-            self.hot_zone.corner_enter_at = None;
-            return;
-        }
-        if self.hot_zone.corner_triggered {
-            return;
-        }
-        let now = Instant::now();
-        match self.hot_zone.corner_enter_at {
-            None => {
-                self.hot_zone.corner_enter_at = Some(now);
-            }
-            Some(entered) if now.duration_since(entered) >= Duration::from_millis(180) => {
-                if !is_fullscreen_game_or_video_active(
-                    self.hwnd,
-                    self.hot_zone.hwnd,
-                    self.vm.state.mon_bounds,
-                ) {
-                    self.hot_zone.corner_triggered = true;
-                    self.hot_zone.corner_enter_at = None;
-                    self.slide_open();
-                }
-            }
-            Some(_) => {}
+        let should_show = !self.vm.state.is_open
+            && is_widget_area_clear(self.hwnd, self.hot_zone.bounds)
+            && !is_fullscreen_game_or_video_active(
+                self.hwnd,
+                self.hot_zone.hwnd,
+                self.vm.state.mon_bounds,
+            );
+        unsafe {
+            let _ = ShowWindow(
+                self.hot_zone.hwnd,
+                if should_show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
         }
     }
 
@@ -689,6 +695,29 @@ unsafe extern "system" fn low_level_mouse_proc(
     CallNextHookEx(next_hook, n_code, wparam, lparam)
 }
 
+unsafe extern "system" fn dash_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_obj: i32,
+    _id_child: i32,
+    _thr: u32,
+    _time: u32,
+) {
+    if id_obj != 0 || hwnd.0.is_null() {
+        return;
+    }
+    let target = DASH_HWND_ATOMIC.load(Ordering::Relaxed);
+    if target != 0 && hwnd.0 as isize != target {
+        let _ = PostMessageW(
+            HWND(target as *mut std::ffi::c_void),
+            WM_APP_WINEVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
 fn unpack_pt(lparam: LPARAM) -> PointI {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -727,7 +756,16 @@ unsafe extern "system" fn hotzone_wnd_proc(
             });
             return LRESULT(0);
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN => {
+            let _ = KillTimer(hwnd, TIMER_CORNER_DWELL);
+            with_app(|app| {
+                if !app.vm.state.is_open {
+                    app.slide_open();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let _ = KillTimer(hwnd, TIMER_CORNER_DWELL);
             return LRESULT(0);
         }
@@ -818,7 +856,10 @@ unsafe extern "system" fn dash_wnd_proc(
                     app.spawn_wallpaper_sync();
                 }
                 TIMER_GAUGE_ANIM => app.step_gauge_anim(),
-                TIMER_CORNER_POLL => app.poll_top_right_corner(),
+                TIMER_HZ_VIS => {
+                    let _ = KillTimer(hwnd, TIMER_HZ_VIS);
+                    app.update_hotzone_visibility_now();
+                }
                 TIMER_THEME_BROADCAST => {
                     let _ = KillTimer(hwnd, TIMER_THEME_BROADCAST);
                     broadcast_theme_sync();
@@ -830,6 +871,11 @@ unsafe extern "system" fn dash_wnd_proc(
         WM_APP_WE_FS_EVENT => {
             let _ = KillTimer(hwnd, TIMER_WP_DEBOUNCE);
             let _ = SetTimer(hwnd, TIMER_WP_DEBOUNCE, 650, None);
+            return LRESULT(0);
+        }
+        WM_APP_WINEVENT => {
+            let _ = KillTimer(hwnd, TIMER_HZ_VIS);
+            let _ = SetTimer(hwnd, TIMER_HZ_VIS, 65, None);
             return LRESULT(0);
         }
         WM_APP_LIVE_DATA => {
@@ -935,17 +981,23 @@ unsafe extern "system" fn dash_wnd_proc(
                 });
 
                 if let Some(cmd) = show_tray_popup_menu(hwnd, &entries) {
+                    let mut quit_now = false;
                     with_app(|app| match cmd {
                         1 => app.toggle_open(),
                         2 => {
-                            let cur = is_suite_autostart_enabled();
-                            set_suite_autostart_enabled(!cur);
+                            std::thread::spawn(|| {
+                                let cur = is_suite_autostart_enabled();
+                                set_suite_autostart_enabled(!cur);
+                            });
                         }
-                        3 => PostQuitMessage(0),
+                        3 => quit_now = true,
                         4 => open_launcher_window(),
                         100..=105 => app.dispatch_cmd(DashCmd::SelectTheme((cmd - 100) as usize)),
                         _ => {}
                     });
+                    if quit_now {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
             return LRESULT(0);
@@ -1091,7 +1143,14 @@ unsafe extern "system" fn dash_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            DRAG_SLIDER_ATOMIC.store(false, Ordering::Relaxed);
+            with_app(|app| {
+                app.vm.state.drag_slider = 0;
+            });
             let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
             DRAG_SLIDER_ATOMIC.store(false, Ordering::Relaxed);
             with_app(|app| {
                 app.vm.state.drag_slider = 0;
@@ -1141,13 +1200,13 @@ unsafe extern "system" fn dash_wnd_proc(
             let am = ACTION_MSG_ATOMIC.load(Ordering::Relaxed);
             if am != 0 && msg == am {
                 if wparam.0 == ACT_MODULE_QUIT {
-                    PostQuitMessage(0);
+                    let _ = DestroyWindow(hwnd);
                 }
                 return LRESULT(0);
             }
             let qm = QUIT_ALL_MSG_ATOMIC.load(Ordering::Relaxed);
             if qm != 0 && msg == qm {
-                PostQuitMessage(0);
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             let thm = THEME_SYNC_MSG_ATOMIC.load(Ordering::Relaxed);
@@ -1188,9 +1247,7 @@ pub fn run() {
     QUIT_ALL_MSG_ATOMIC.store(register_window_message(MSG_SUITE_QUIT_ALL), Ordering::Relaxed);
     THEME_SYNC_MSG_ATOMIC.store(register_window_message(MSG_THEME_SYNC), Ordering::Relaxed);
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = ComInitGuard::init_sta();
 
     let suite_cfg = SuiteConfig::load();
     let target_mon = resolve_target_monitor(suite_cfg.target_monitor);
@@ -1277,12 +1334,12 @@ pub fn run() {
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
 
-        let hz_w = 18;
-        let hz_h = 14;
+        let hz_w = crate::win_utils::scale(18.0, dpi).max(12);
+        let hz_h = crate::win_utils::scale(14.0, dpi).max(10);
         let hz_bounds = RectI::new(mon.right() - hz_w, mon.y, hz_w, hz_h);
         let hz_title = to_wide("");
         let hz_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             PCWSTR(hz_cls.as_ptr()),
             PCWSTR(hz_title.as_ptr()),
             WS_POPUP,
@@ -1341,13 +1398,36 @@ pub fn run() {
             let mut last_audio = get_default_audio_device_name();
             let mut sample_tick: u32 = 0;
 
-            while let Ok(cmd) = worker_rx.recv() {
+            let mut pending_q: std::collections::VecDeque<WorkerCmd> =
+                std::collections::VecDeque::with_capacity(16);
+
+            loop {
+                let cmd = if let Some(queued) = pending_q.pop_front() {
+                    queued
+                } else {
+                    match worker_rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
+                while let Ok(extra) = worker_rx.try_recv() {
+                    pending_q.push_back(extra);
+                }
+
                 let mut wifi_list = None;
                 let mut bt_list = None;
                 let mut dev_env = None;
                 match &cmd {
                     WorkerCmd::SetVol(v) => {
-                        set_master_volume(*v);
+                        let mut latest_v = *v;
+                        pending_q.retain(|item| match item {
+                            WorkerCmd::SetVol(newer) => {
+                                latest_v = *newer;
+                                false
+                            }
+                            _ => true,
+                        });
+                        set_master_volume(latest_v);
                         continue;
                     }
                     WorkerCmd::ToggleMute => {
@@ -1355,7 +1435,16 @@ pub fn run() {
                         continue;
                     }
                     WorkerCmd::SetBright(b) => {
-                        set_laptop_brightness(*b);
+                        // Coalesce all backlogged DDC/CI / WMI brightness writes into a single latest transaction!
+                        let mut latest_b = *b;
+                        pending_q.retain(|item| match item {
+                            WorkerCmd::SetBright(newer) => {
+                                latest_b = *newer;
+                                false
+                            }
+                            _ => true,
+                        });
+                        set_laptop_brightness(latest_b);
                         continue;
                     }
                     WorkerCmd::ToggleWifi => {
@@ -1461,6 +1550,14 @@ pub fn run() {
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
 
+        let we_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let win_hooks = vec![
+            SetWinEventHook(0x0003, 0x0003, None, Some(dash_win_event_proc), 0, 0, we_flags),
+            SetWinEventHook(0x0016, 0x0017, None, Some(dash_win_event_proc), 0, 0, we_flags),
+            SetWinEventHook(0x8002, 0x8003, None, Some(dash_win_event_proc), 0, 0, we_flags),
+            SetWinEventHook(0x800B, 0x800B, None, Some(dash_win_event_proc), 0, 0, we_flags),
+        ];
+
         let mut app = DashApp {
             hwnd,
             toggle_msg: instance_guard.toggle_msg,
@@ -1493,10 +1590,12 @@ pub fn run() {
             last_we_cfg_mtime,
             wallpaper_sync: WallpaperSyncService::new(we_dir.clone()),
             mouse_hook: HHOOK::default(),
+            win_hooks,
             backdrop: FrostedBackdrop::new(),
         };
 
         app.recalc_dimensions();
+        app.update_hotzone_visibility_now();
         app.spawn_weather_fetch();
         app.spawn_wallpaper_sync();
 
@@ -1504,14 +1603,12 @@ pub fn run() {
             *cell.borrow_mut() = Some(app);
         });
 
-        let _ = SetTimer(hwnd, TIMER_CORNER_POLL, 85, None);
         let _ = SetTimer(hwnd, TIMER_WEATHER, 20 * 60 * 1000, None);
         if we_dir.is_some() {
             let _ = SetTimer(hwnd, TIMER_WE_POLL, 5000, None);
         }
-        if let Some(d) = we_dir {
-            spawn_dir_watcher(d, hwnd.0 as isize, WM_APP_WE_FS_EVENT, true);
-        }
+        let dir_watcher =
+            we_dir.and_then(|d| spawn_dir_watcher(d, hwnd.0 as isize, WM_APP_WE_FS_EVENT, true));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -1520,12 +1617,23 @@ pub fn run() {
         }
 
         DASH_HWND_ATOMIC.store(0, Ordering::Relaxed);
+        DASH_OPEN_ATOMIC.store(false, Ordering::Relaxed);
+        DRAG_SLIDER_ATOMIC.store(false, Ordering::Relaxed);
+        drop(dir_watcher);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
         with_app(|app| {
             app.remove_outside_click_hook();
+            for h in app.win_hooks.drain(..) {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
             if !app.hot_zone.hwnd.0.is_null() {
                 let _ = DestroyWindow(app.hot_zone.hwnd);
+                app.hot_zone.hwnd = HWND::default();
             }
         });
+        let _ = DestroyWindow(hwnd);
         APP.with(|cell| {
             *cell.borrow_mut() = None;
         });

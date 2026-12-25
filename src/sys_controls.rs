@@ -27,9 +27,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoTaskMemFree, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
+    CoCreateInstance, CoSetProxyBlanket, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
@@ -44,13 +43,15 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use crate::i18n::{forecast_day_label, weather_wmo_label, Lang};
 use crate::smtc::wait_winrt_op;
-use crate::win_utils::{enumerate_monitors, from_wide_nul, pwstr_to_string, to_wide};
+use crate::win_utils::{
+    enumerate_monitors, from_wide_nul, pwstr_to_string, to_wide, ComInitGuard,
+};
 
 // --- CoreAudio Master Volume & Output Device Switcher ---
 
 fn with_audio_endpoint<F: FnOnce(&IAudioEndpointVolume)>(f: F) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::init_mta();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -161,7 +162,7 @@ pub fn shorten_audio_name(full: &str) -> String {
 
 pub fn get_default_audio_device_name() -> String {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::init_mta();
         let lang = crate::suite_ipc::SuiteConfig::load().lang();
         let Ok(en): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -177,7 +178,7 @@ pub fn get_default_audio_device_name() -> String {
 
 pub fn cycle_audio_output_device() -> Option<String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::init_mta();
         let en: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let cur_id = en
@@ -348,7 +349,6 @@ fn set_ddcci_brightness(pct: i32) {
 
 fn connect_wmi_root() -> Option<IWbemServices> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
         let ns = BSTR::from("ROOT\\WMI");
@@ -379,6 +379,7 @@ fn connect_wmi_root() -> Option<IWbemServices> {
 
 fn get_wmi_brightness() -> Option<i32> {
     unsafe {
+        let _com = ComInitGuard::init_mta();
         let svc = connect_wmi_root()?;
         let enumerator = svc
             .ExecQuery(
@@ -412,6 +413,7 @@ fn get_wmi_brightness() -> Option<i32> {
 fn set_wmi_brightness(pct: i32) -> bool {
     let val = pct.clamp(0, 100) as u8;
     unsafe {
+        let _com = ComInitGuard::init_mta();
         let Some(svc) = connect_wmi_root() else {
             return false;
         };
