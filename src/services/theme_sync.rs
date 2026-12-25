@@ -14,15 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_NOTIMEOUTIFNOTHUNG,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_SETTINGCHANGE,
+    KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 
 use crate::gdip::Color;
@@ -610,13 +606,112 @@ fn reg_read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
     }
 }
 
+fn reg_write_hkcu_sz(subkey: &str, name: &str, val: &str) {
+    unsafe {
+        let sk = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_WRITE, &mut hkey).is_ok() {
+            let vn = to_wide(name);
+            let data_w = to_wide(val);
+            let bytes =
+                std::slice::from_raw_parts(data_w.as_ptr() as *const u8, data_w.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn reg_write_hkcu_binary(subkey: &str, name: &str, bytes: &[u8]) {
+    unsafe {
+        let sk = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_WRITE, &mut hkey).is_ok() {
+            let vn = to_wide(name);
+            let _ = RegSetValueExW(hkey, PCWSTR(vn.as_ptr()), 0, REG_BINARY, Some(bytes));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+/// Builds Windows 11's 32-byte `Explorer\Accent\AccentPalette` (8 × RGBA shades from Light3 to Dark3).
+fn build_windows_accent_palette(accent: (u8, u8, u8)) -> [u8; 32] {
+    let shades: [(u8, u8, u8); 8] = [
+        mix_rgb(accent, (255, 255, 255), 0.72), // 0: SystemAccentLight3
+        mix_rgb(accent, (255, 255, 255), 0.50), // 1: SystemAccentLight2
+        mix_rgb(accent, (255, 255, 255), 0.24), // 2: SystemAccentLight1
+        accent,                                 // 3: SystemAccent
+        mix_rgb(accent, (0, 0, 0), 0.18),       // 4: SystemAccentDark1
+        mix_rgb(accent, (0, 0, 0), 0.38),       // 5: SystemAccentDark2
+        mix_rgb(accent, (0, 0, 0), 0.62),       // 6: SystemAccentDark3
+        accent,                                 // 7: Complement / reserved
+    ];
+    let mut out = [0u8; 32];
+    for (i, (r, g, b)) in shades.into_iter().enumerate() {
+        out[i * 4] = r;
+        out[i * 4 + 1] = g;
+        out[i * 4 + 2] = b;
+        out[i * 4 + 3] = 0;
+    }
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DwmColorizationParams {
+    clr_color: u32,
+    clr_afterglow: u32,
+    n_intensity: u32,
+    clr_afterglow_balance: u32,
+    clr_blur_balance: u32,
+    clr_glass_reflection_intensity: u32,
+    f_opaque: u32,
+}
+
+/// Applies live DWM colorization directly via `dwmapi.dll` (`DwmpGetColorizationParameters` #127 /
+/// `DwmpSetColorizationParameters` #131) in ~5 ms — same mechanism used by Wallpaper Engine —
+/// without broadcasting `WM_SETTINGCHANGE("ImmersiveColorSet")`, which stalls `WH_MOUSE_LL` hooks
+/// (>300 ms) and triggers Windows `win32k` mouse-move timeout beeps.
+fn apply_dwm_colorization_live(argb: u32) {
+    type GetFn = unsafe extern "system" fn(*mut DwmColorizationParams) -> i32;
+    type SetFn = unsafe extern "system" fn(*const DwmColorizationParams, u32) -> i32;
+
+    unsafe {
+        let dll = to_wide("dwmapi.dll");
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
+            return;
+        };
+        let p_get = GetProcAddress(hmod, PCSTR(std::ptr::without_provenance::<u8>(127)));
+        let p_set = GetProcAddress(hmod, PCSTR(std::ptr::without_provenance::<u8>(131)));
+        if let (Some(f_get), Some(f_set)) = (p_get, p_set) {
+            let get_params: GetFn = std::mem::transmute(f_get);
+            let set_params: SetFn = std::mem::transmute(f_set);
+            let mut params = DwmColorizationParams::default();
+            if get_params(&mut params) == 0 {
+                params.clr_color = argb;
+                params.clr_afterglow = argb;
+                let _ = set_params(&params, 0);
+            }
+        }
+    }
+}
+
 pub fn sync_windows_dwm(p: &SyncPalette) {
     let (r, g, b) = p.accent;
     let abgr: u32 = 0xFF00_0000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
     let argb: u32 = 0xC400_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-    if reg_read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor") == Some(abgr) {
+    if reg_read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor") == Some(abgr)
+        && reg_read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AutoColorization") == Some(0)
+    {
         return;
     }
+
+    let dark1 = mix_rgb(p.accent, (0, 0, 0), 0.18);
+    let start_abgr: u32 =
+        0xFF00_0000 | ((dark1.2 as u32) << 16) | ((dark1.1 as u32) << 8) | (dark1.0 as u32);
+    let palette = build_windows_accent_palette(p.accent);
+
+    reg_write_hkcu_sz("Control Panel\\Desktop", "AutoColorization", "0");
+    reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AutoColorization", 0);
     reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor", abgr);
     reg_write_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "ColorizationColor", argb);
     reg_write_hkcu_dword(
@@ -629,28 +724,18 @@ pub fn sync_windows_dwm(p: &SyncPalette) {
         "AccentColorMenu",
         abgr,
     );
-    unsafe {
-        let flags = SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG;
-        let _ = SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_DWMCOLORIZATIONCOLORCHANGED,
-            WPARAM(argb as usize),
-            LPARAM(1),
-            flags,
-            300,
-            None,
-        );
-        let imm = to_wide("ImmersiveColorSet");
-        let _ = SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(imm.as_ptr() as isize),
-            flags,
-            300,
-            None,
-        );
-    }
+    reg_write_hkcu_dword(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+        "StartColorMenu",
+        start_abgr,
+    );
+    reg_write_hkcu_binary(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+        "AccentPalette",
+        &palette,
+    );
+
+    apply_dwm_colorization_live(argb);
 }
 
 pub fn sync_windows_terminal(p: &SyncPalette) -> usize {

@@ -156,6 +156,75 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
+fn find_windres_exe() -> Option<PathBuf> {
+    if Command::new("windres.exe").arg("--version").output().is_ok() {
+        return Some(PathBuf::from("windres.exe"));
+    }
+    for cand in [
+        r"C:\msys64\mingw64\bin\windres.exe",
+        r"C:\msys64\ucrt64\bin\windres.exe",
+        r"C:\mingw64\bin\windres.exe",
+    ] {
+        let p = Path::new(cand);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn try_compile_with_rc(out_path: &Path) -> bool {
+    let Some(rc_exe) = find_rc_exe() else {
+        return false;
+    };
+    let res_path = out_path.join("aether_suite.res");
+    let output = Command::new(rc_exe)
+        .current_dir(out_path)
+        .args(["/nologo", "/fo", "aether_suite.res", "aether_suite.rc"])
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() && res_path.is_file() {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+            return true;
+        }
+    }
+    false
+}
+
+fn try_compile_with_windres(out_path: &Path) -> bool {
+    let Some(windres_exe) = find_windres_exe() else {
+        return false;
+    };
+    let obj_path = out_path.join("aether_suite_res.o");
+    let mut cmd = Command::new(&windres_exe);
+    cmd.current_dir(out_path).args([
+        "--use-temp-file",
+        "-i",
+        "aether_suite.rc",
+        "-O",
+        "coff",
+        "-o",
+        "aether_suite_res.o",
+    ]);
+    if let Some(bin_dir) = windres_exe.parent() {
+        if !bin_dir.as_os_str().is_empty() {
+            let cur_path = env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![bin_dir.to_path_buf()];
+            paths.extend(env::split_paths(&cur_path));
+            if let Ok(joined) = env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() && obj_path.is_file() {
+            println!("cargo:rustc-link-arg-bins={}", obj_path.display());
+            return true;
+        }
+    }
+    false
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let Ok(out_dir) = env::var("OUT_DIR") else {
@@ -167,26 +236,19 @@ fn main() {
         return;
     }
 
-    let Some(rc_exe) = find_rc_exe() else {
-        return;
-    };
-
     let rc_path = out_path.join("aether_suite.rc");
-    let res_path = out_path.join("aether_suite.res");
-    // Use relative filenames + current_dir so rc.exe handles non-ASCII (e.g. Cyrillic) user profile paths cleanly
+    // Use relative filenames + current_dir so rc.exe / windres.exe handles non-ASCII paths cleanly
     let rc_content = "1 ICON \"aether_suite.ico\"\n";
     if fs::write(&rc_path, rc_content).is_err() {
         return;
     }
 
-    let output = Command::new(rc_exe)
-        .current_dir(&out_path)
-        .args(["/nologo", "/fo", "aether_suite.res", "aether_suite.rc"])
-        .output();
-
-    if let Ok(out) = output {
-        if out.status.success() && res_path.is_file() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "gnu" {
+        if !try_compile_with_windres(&out_path) {
+            let _ = try_compile_with_rc(&out_path);
         }
+    } else if !try_compile_with_rc(&out_path) {
+        let _ = try_compile_with_windres(&out_path);
     }
 }

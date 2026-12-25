@@ -1975,7 +1975,7 @@ pub fn run_launcher(start_minimized: bool) {
 
     unsafe {
         let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
-        let app_icon_big = LoadImageW(
+        let mut app_icon_big = LoadImageW(
             hinst,
             PCWSTR(std::ptr::without_provenance::<u16>(1)),
             IMAGE_ICON,
@@ -1986,6 +1986,9 @@ pub fn run_launcher(start_minimized: bool) {
         .ok()
         .map(|h| HICON(h.0))
         .unwrap_or_default();
+        if app_icon_big.is_invalid() {
+            app_icon_big = build_suite_tray_icon().unwrap_or_default();
+        }
         let app_icon_sm = LoadImageW(
             hinst,
             PCWSTR(std::ptr::without_provenance::<u16>(1)),
@@ -1996,6 +1999,7 @@ pub fn run_launcher(start_minimized: bool) {
         )
         .ok()
         .map(|h| HICON(h.0))
+        .filter(|h| !h.is_invalid())
         .unwrap_or(app_icon_big);
 
         let cls = to_wide("AetherSuiteLauncherWindowClass");
